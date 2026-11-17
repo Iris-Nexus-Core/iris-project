@@ -84,3 +84,9 @@ A possible criterion, for Drayden to accept, change or reject later: in one cate
 - Status at this note: applied 1:15:10 PM and verify PASS 1:15:12 PM (self_heal_loop.jsonl seq 3-4). First close-out rebuild after apply (8439a962): HOT_START 11,575 B raw / 12,205 rendered, under 13,000 / 13,800; that is close-out 1 of 3. Outcome not recorded yet; record it with `selfheal.py outcome SHL-001 ...` after the third close-out.
 
 - SHL-001 next-call verification (2026-11-17 1:31 PM MST, call b06f7e52): HOT_START (built 13:22, 90 lines) was read in one Read with every line shown and nothing dropped. The initial win is confirmed. The outcome is still pending after 3 close-outs (1 of 3 done).
+
+
+### SHL-001, note added 2026-11-17 1:46 PM MST at close-out of voice call b06f7e52 (not an outcome)
+- Close-out 2 of 3 after apply. The next-call load check, done at the start of this call (1:31 PM MST), already confirmed HOT_START (built 13:22, 90 lines) was read in one Read with every line shown and nothing dropped. The initial win holds.
+- This close-out rebuild: HOT_START 12,359 B raw / 13,010 rendered, under the 13,000 / 13,800 caps; 93 lines. That is close-out 2 of 3.
+- Outcome not recorded yet; record it with `selfheal.py outcome SHL-001 ...` after the third close-out. Do not run outcome now.
