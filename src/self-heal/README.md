@@ -75,3 +75,10 @@ A possible criterion, for Drayden to accept, change or reject later: in one cate
 ## Environment (tests and staging)
 
 `SELF_HEAL_LOOP_DIR` (log and backups folder), `SELF_HEAL_LEGACY` (path to self_heal_log.py, or `off`), `CORE_GATE_MANIFEST` (core manifest), plus the older tool's `SELF_HEAL_LOG`, `SELF_HEAL_MD`, `SELF_HEAL_TRACKED`.
+
+## Notes on entries (append-only; selfheal.py has no note subcommand, so notes that are not outcomes go here)
+
+### SHL-001, note added 2026-11-17 1:22 PM MST at close-out of voice call 8439a962 (not an outcome)
+- Drayden's framing of his approval (PC log call-2026-11-17-08.txt, 1:15:46-1:15:59 PM MST, plus the inbound text of the same words): the approval "shouldn't break that chain of knowing that that was a self-healing exercise and I merely just didn't see anything wrong with it and didn't get in the way because I saw no red flags to catch." His yes counts as the gate doing its job, not as the fix being his rather than Iris's.
+- His staging of the result (1:16:27-1:16:48 PM MST): initial win now; the next call start verifies it (HOT_START loads in full in one Read); the longer stability test (3 close-outs) gives further reinforcement. Iris (1:16:51): "Next call confirms the load. Three close outs prove it holds."
+- Status at this note: applied 1:15:10 PM and verify PASS 1:15:12 PM (self_heal_loop.jsonl seq 3-4). First close-out rebuild after apply (8439a962): HOT_START 11,575 B raw / 12,205 rendered, under 13,000 / 13,800; that is close-out 1 of 3. Outcome not recorded yet; record it with `selfheal.py outcome SHL-001 ...` after the third close-out.
