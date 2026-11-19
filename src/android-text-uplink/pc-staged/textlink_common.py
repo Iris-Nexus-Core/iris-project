@@ -30,7 +30,11 @@ from zoneinfo import ZoneInfo
 NTFY_BASE = "https://ntfy.sh"
 MAX_AGE_S = 300
 
-TZ = ZoneInfo("America/Phoenix")
+try:
+    TZ = ZoneInfo("America/Phoenix")
+except Exception:  # Windows without the tzdata package; Phoenix has no DST, so UTC-7 is exact
+    from datetime import timezone, timedelta
+    TZ = timezone(timedelta(hours=-7), "MST")
 MAX_TEXT = 4000
 SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 TRACK_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
