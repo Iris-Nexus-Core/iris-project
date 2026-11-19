@@ -72,3 +72,21 @@ IrisCall, epicenter, HOT_START, memory files. No backups were needed because no 
    (it must answer pings and wait for the welcome before sending).
 5. Token provisioning to the phone (token_phone.txt) by a private route, plus revocation.
 6. First real test over the internet (latency, reconnect over mobile data, PC sleep behaviour).
+
+## Update 4:09 to 4:15 PM MST: sealed ntfy hand-off (approved by Drayden, call 6bf3be16, ~4:08 PM MST)
+Approved for this link only: sealed payloads only, HMAC-derived topics, no plaintext URL/token ever posted.
+Backups: `*.backup-2026-11-19-1609` (box), `*.backup-2026-11-19-1612` (PC folder).
+- `pc_relay.py`: with `publish_url_via_ntfy: true` posts sealed `start` url+/down to the box topic AND sealed `start`
+  url+/up to the phone topic (each sealed with its own token's keys), re-posts the phone one every 6 h
+  (`phone_republish_hours`), sealed `stop` to both at shutdown; publish results logged (never URL/token).
+  `--announce-url ws://127.0.0.1:<port>` is a tests-only hook.
+- `textlink_common.py`: `unseal(..., max_age)` (box keeps 5 min; phone 13 h), `fetch_announcements()`, `current_start()`.
+- `mock/mock_phone_sender.py --discover` (+ `--discover-poll`, `--rediscover-after`): polls the phone topic, follows
+  the newest un-stopped start, re-discovers on stop/newer start or 3 failed connects.
+- `PHONE_DISCOVERY.md`: exact spec for a real phone sender.
+- Tests: 16/16 pass (5 new: both sealed messages + stop, wrong token/tamper/foreign post, selection rules,
+  watcher + discovering mock end to end, re-discovery across a relay restart). `test-results/tests-2026-11-19-handoff.txt`.
+- Deployed: PC config `publish_url_via_ntfy: true`; relay restarted 4:14 PM MST; box `text_watcher.py` running on
+  real ntfy.sh (pid in `box/text_watcher.pid`, log `box/text_watcher.log`) and launched the receiver; old manual
+  receiver and the idle local mock relay stopped. Real E2E (box mock --discover via ntfy.sh -> PC relay -> box):
+  5/5 lines landed in order, no duplicates; 4 steady lines 138-157 ms sender-to-box, first 1151 ms (includes discovery + connect).
