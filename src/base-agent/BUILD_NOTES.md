@@ -87,5 +87,5 @@ Framework draft §7 item 5. Implement these before further interruption-trait te
 
 ## Open build list, loosely prioritized (started Thursday, November 19, 2026, about 1:14 PM MST, voice call 437dc851)
 Ranked by ease of implementation and perceived value together. The order is loose and open for Drayden to adjust. Nothing here is started unless he says go.
-1. **Audio pipe launcher fix.** Start the sender whenever a capture is alive and no sender is running, so a hangup and callback inside one capture still gets the pipe. Ease: very easy (one condition in pipe_launcher.py). Value: high (the pipe silently didn't run on call 70d43714). Awaiting Drayden's go.
+1. **Audio pipe launcher fix.** DONE (437dc851, approved 1:18:17 PM MST with the hangup-close test as one change). The launcher now starts the sender whenever a capture is alive and no sender is running, with a cap of a few restarts per call, so a hangup and callback inside one capture still gets the pipe. File patched, box simulation ALL PASS, hangup close verified 1:19:34–1:19:36 on this real call, launcher restarted 1:20:49 as pid 14232 on the new code. Capture, echo cancellation, close-on-hangup, and IrisCall were not touched.
 4. **Sequential contexts and continuity across conversations.** Still held for a separate strategy conversation.
