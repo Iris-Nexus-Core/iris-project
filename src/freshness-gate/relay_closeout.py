@@ -14,7 +14,7 @@ The block is marked "relay-only, PC log pending" until it is topped up from the 
         # '- Top-up of relay-<id8>: ...' and the PC log's sha256; resolves the pending mark.
   python3 relay_closeout.py pending                         # relay-only blocks still waiting for their PC log
 Then run unclosed_calls.py; it treats the relay block as a close-out and lists it as PENDING until topped up.
-Last step after summary or topup (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
+Immediately before the last step after summary or topup (since 2026-11-19, call 299d0f81): python3 /workspace/opentrain/epicenter.py close --call <id8>. LAST step (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
 Nothing here edits a raw transcript or rewrites SUMMARIES.md.
 """
 from __future__ import annotations
@@ -153,6 +153,7 @@ def cmd_summary(id8, src):
     print(f"APPENDED relay-only summary for call {id8} ({PENDING_TAG})")
     if os.environ.get("RELAY_CLOSEOUT_NO_FLAG") != "1":
         ac.close_flag_cmd(f"relay-{id8}", id8, e)
+    print("Before the last close-out step: python3 /workspace/opentrain/epicenter.py close --call " + id8)
     print("LAST close-out step (box, 2026-11-18): python3 /workspace/opentrain/ai-memory/build_digest.py "
           "(names relay-<id8> when no PC log is secured), then python3 /workspace/opentrain/archive_call.py digest-check")
     return 0
@@ -179,6 +180,7 @@ def cmd_topup(id8, log, src=None):
     print(f"TOPPED UP relay-{id8} with {log} ({r['kind']}, sha256 {r['sha256'][:12]}...)")
     if r["kind"] == "partial":
         print("NOTE: topped up from a partial snapshot; the final log still needs securing.")
+    print("Then: python3 /workspace/opentrain/epicenter.py close --call " + id8)
     print("Then rebuild the digest from the PC log (box): python3 /workspace/opentrain/ai-memory/build_digest.py && "
           "python3 /workspace/opentrain/archive_call.py digest-check")
     return 0
