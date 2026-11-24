@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Tests for the continuity layer (jobs/continuity). Plain unittest; no pytest needed.
-Run: python3 /workspace/opentrain/jobs/continuity/tests/test_continuity.py -v
+Run: python3 /workspace/iris/jobs/continuity/tests/test_continuity.py -v
 Every test works in a temporary tree (CONTINUITY_ROOT); the live ai-memory is never touched."""
 import hashlib, json, os, subprocess, sys, tempfile, textwrap, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent          # jobs/continuity
-OPENTRAIN = HERE.parent.parent                         # /workspace/opentrain
+OPENTRAIN = HERE.parent.parent                         # /workspace/iris
 PY = sys.executable
 
 LOG = """# Call capture log (Grok Bot)
@@ -250,7 +250,7 @@ class HotStart(Base):
 class ArchiveSummarySetsFlag(Base):
     def test_summary_sets_flag(self):
         sfile = self.t / "s.txt"
-        sfile.write_text("**Intent:** test (call 752fb9e4).\n**Decisions:** none\n**Open threads:** none\n**Personal/contentious:** none\n")
+        sfile.write_text("**Intent:** test (call 752fb9e4).\n**Decisions:** none\n**Open threads:** none\n**Feel of the call:** none\n**Side conversations:** none\n**Personal/contentious:** none\n")
         r = self.py(f"""
             import sys; sys.path.insert(0, {str(OPENTRAIN)!r})
             import archive_call as a
