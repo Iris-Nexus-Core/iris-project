@@ -11,9 +11,9 @@ import unclosed_calls as uc
 import relay_closeout as rc
 import archive_call as ac
 
-REAL_T = Path("/workspace/opentrain/ai-memory/transcripts")
+REAL_T = Path("/workspace/iris/ai-memory/transcripts")
 REAL_RELAY = Path("/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls")
-OLD_SUMMARIES = sorted(Path("/workspace/opentrain/backups").glob("closeout-2026-11-18-*/SUMMARIES.md"))
+OLD_SUMMARIES = sorted(Path("/workspace/iris/backups").glob("closeout-2026-11-18-*/SUMMARIES.md"))
 BASE_MS = 1795019008766  # 2026-11-18 9:23:28 AM MST
 
 
@@ -148,7 +148,7 @@ class RelayCloseout(Base):
 
     def good(self):
         f = self.tmp / "s.txt"
-        f.write_text("**Intent:** x\n**Decisions:** - y\n**Open threads:** - z\n**Personal/contentious:** none")
+        f.write_text("**Intent:** x\n**Decisions:** - y\n**Open threads:** - z\n**Feel of the call:** none\n**Side conversations:** none\n**Personal/contentious:** none")
         return str(f)
 
     def test_dump_is_readonly_hashed_and_never_overwritten(self):

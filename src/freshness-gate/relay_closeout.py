@@ -8,13 +8,13 @@ The block is marked "relay-only, PC log pending" until it is topped up from the 
   python3 relay_closeout.py dump <id8> --from-file f.txt    # or from text pulled with the transcript tools
         -> ai-memory/transcripts/relay/<id8>.relay.txt (hashed, read-only, never overwritten)
   python3 relay_closeout.py summary <id8> summary.txt|-     # appends '## relay-<id8> | start to end'
-        (same four fields as archive_call.py template; sets the close flag from the relay end time)
+        (same fields as archive_call.py template, including Feel of the call and Side conversations; sets the close flag from the relay end time)
   python3 relay_closeout.py topup <id8> <pc-log> [note.txt|-]
         # after archive_call.py sync secured the PC log: appends '## <pc-log> | ...' with
         # '- Top-up of relay-<id8>: ...' and the PC log's sha256; resolves the pending mark.
   python3 relay_closeout.py pending                         # relay-only blocks still waiting for their PC log
 Then run unclosed_calls.py; it treats the relay block as a close-out and lists it as PENDING until topped up.
-Immediately before the last step after summary or topup (since 2026-11-19, call 299d0f81): python3 /workspace/opentrain/epicenter.py close --call <id8>. LAST step (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
+Immediately before the last step after summary or topup (since 2026-11-19, call 299d0f81): python3 /workspace/iris/epicenter.py close --call <id8>. LAST step (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
 Nothing here edits a raw transcript or rewrites SUMMARIES.md.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, "/workspace/opentrain")
+sys.path.insert(0, "/workspace/iris")
 import archive_call as ac  # noqa: E402  (REQUIRED, SUMMARIES, secured_entry, now, close_flag_cmd)
 
 MST = timezone(timedelta(hours=-7))
@@ -153,9 +153,9 @@ def cmd_summary(id8, src):
     print(f"APPENDED relay-only summary for call {id8} ({PENDING_TAG})")
     if os.environ.get("RELAY_CLOSEOUT_NO_FLAG") != "1":
         ac.close_flag_cmd(f"relay-{id8}", id8, e)
-    print("Before the last close-out step: python3 /workspace/opentrain/epicenter.py close --call " + id8)
-    print("LAST close-out step (box, 2026-11-18): python3 /workspace/opentrain/ai-memory/build_digest.py "
-          "(names relay-<id8> when no PC log is secured), then python3 /workspace/opentrain/archive_call.py digest-check")
+    print("Before the last close-out step: python3 /workspace/iris/epicenter.py close --call " + id8)
+    print("LAST close-out step (box, 2026-11-18; source preference 2026-11-23): python3 /workspace/iris/ai-memory/build_digest.py "
+          "(names relay-<id8> when a relay dump exists, even if a PC log is also secured), then python3 /workspace/iris/archive_call.py digest-check")
     return 0
 
 
@@ -180,9 +180,9 @@ def cmd_topup(id8, log, src=None):
     print(f"TOPPED UP relay-{id8} with {log} ({r['kind']}, sha256 {r['sha256'][:12]}...)")
     if r["kind"] == "partial":
         print("NOTE: topped up from a partial snapshot; the final log still needs securing.")
-    print("Then: python3 /workspace/opentrain/epicenter.py close --call " + id8)
-    print("Then rebuild the digest from the PC log (box): python3 /workspace/opentrain/ai-memory/build_digest.py && "
-          "python3 /workspace/opentrain/archive_call.py digest-check")
+    print("Then: python3 /workspace/iris/epicenter.py close --call " + id8)
+    print("Then rebuild the digest from the PC log (box): python3 /workspace/iris/ai-memory/build_digest.py && "
+          "python3 /workspace/iris/archive_call.py digest-check")
     return 0
 
 
