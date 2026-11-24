@@ -7,7 +7,11 @@ prefs and audit behave as documented. Hermetic: everything runs in temp folders.
 import hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
-OT = Path("/workspace/iris")
+import importlib.util as _ilu  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+OT = PROJECT_ROOT
 PERC = OT / "perception"
 sys.path.insert(0, str(OT)); sys.path.insert(0, str(PERC))
 import perception_flag as pf  # noqa: E402
@@ -100,10 +104,10 @@ class StagedDigest(unittest.TestCase):
         code = f"""
 import os, sys
 from pathlib import Path
-sys.path.insert(0, '/workspace/iris/pc-new')
+sys.path.insert(0, {str(OT / 'pc-new')!r})
 import call_context as cc
 cc.LOG_DIR = Path({str(self.logs)!r})
-sys.path.insert(0, '/workspace/iris/pending-pc/perception-split')
+sys.path.insert(0, {str(OT / 'pending-pc' / 'perception-split')!r})
 import near_field_digest as nf
 nf.PERCEPTION_OUT = Path({str(self.perc)!r})
 sys.stdout.write(nf.build())
