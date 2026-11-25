@@ -23,7 +23,7 @@ What it is
     (new live-capture bytes, a new call file, a search-index write, a ping on run/TURN) or the
     manual sentinel run/FREEZE freezes the loop at once. A beat in progress checks the freeze
     between every line and chunk, aborts, and commits nothing. The loop resumes only after a
-    quiet period (default 20 s) with no activity, and never while run/FREEZE exists.
+    quiet period (default 2 s; was 20 s, shortened by Drayden 2026-11-24 10:29 PM MST) with no activity, and never while run/FREEZE exists.
   * Idle beats write nothing and print nothing. No model calls, no network, standard library only.
 """
 import copy
@@ -51,7 +51,7 @@ AIM = ROOT / "ai-memory"
 DEFAULTS = {
     "enabled": False,
     "beats_per_minute": 66.0,
-    "quiet_seconds_after_turn": 20.0,
+    "quiet_seconds_after_turn": 2.0,
     "freeze_poll_seconds": 0.25,
     "window_max_turns": 200,
     "window_max_chars_per_turn": 20000,

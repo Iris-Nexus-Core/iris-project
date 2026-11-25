@@ -809,3 +809,44 @@ At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 
 - The failing tests are identical to the baseline. The 32 new tests all pass, and the top-level suite passes 229 of 229.
 
 **Backup.** `CHANGELOG.md.backup-20261124-2207`. No other existing file was edited.
+
+## 2026-11-24, 10:16 PM to 10:26 PM MST: Thinking box v1 plumbing built, shipped OFF (voice call 8d6121ae)
+**Directed.** Drayden directed the build of version 1 of the thinking box (awareness bubble) at about 10:15 PM MST on call 8d6121ae. The scope is plumbing only: a scheduler, a perception window, and a handoff point. At 10:21 PM MST he changed the heartbeat control to beats per minute, with a default of 66 BPM that can be changed without a restart. The box was built on Iris's computer, where the turn data and summary files live. Drayden's PC was not touched.
+
+**Added (new files only).**
+- `jobs/thinking-box/thinking_box.py`, the module and CLI:
+  - A separate process with a clock-driven heartbeat. The default is 66 BPM (about 0.909 s per beat), clamped to 1 to 600 BPM. The config is reread about every half second and applied on the next beat.
+  - Each beat reads new live turns from both sides (voice-monitor `live-capture/day-*.jsonl`), finished call files (`voice-calls/call-*.json`, full spoken turns), new MANIFEST pointers, and changed summary files (SUMMARIES.md, CLOSEOUT_NOTES.md, HOT_START.txt, memory_focus.md, where_we_are.md, present_shape.md, near_field_digest.txt, epicenter.md, standing_goals.md).
+  - Byte offsets, seen-sets, and size/mtime cursors keep anything from being counted twice or dropped.
+  - Idle beats are stat-only. They read nothing, write nothing, print nothing, and log nothing.
+  - The perception window is bounded, newest first: 200 turns, 20,000 characters per turn, and 400,000 characters in total, plus the summary context.
+  - The handoff point is `handoff/perception_snapshot.json` together with `read_snapshot()`, which is read-only and has no reader yet. `ping_turn()` is the call a future turn loop could make when a turn starts.
+  - Preemption: a watcher thread checks every 0.25 s for any of these:
+    - new live-capture bytes,
+    - a new call file,
+    - a search-index write,
+    - a `run/TURN` ping,
+    - the `run/FREEZE` sentinel.
+  - State is crash-safe: temp file, fsync, atomic rename, folder fsync, and a `state.prev.json` fallback. A pid file and a flock prevent a second copy, and the debug log rotates (256 KB × 3).
+  - It makes no model, API, or network calls and uses the standard library only.
+- `jobs/thinking-box/tbox.py`, the short command. `bpm` shows the setting, and `bpm 66`, `bpm +10`, and `bpm -10` change it with an atomic config write, clamped and logged. It also has `status`, `freeze`, `thaw`, and `ping`.
+- `jobs/thinking-box/start.sh`, `jobs/thinking-box/stop.sh`, and `jobs/thinking-box/README.md`.
+- `config/thinking_box.json`: `enabled: false`, `beats_per_minute: 66`. The env override is `THINKING_BOX_ENABLED=1|0`, and a missing config means OFF.
+- `tests/test_thinking_box.py`: 27 tests.
+
+**Smoke run (10:22 to 10:24 PM MST, real sources read only, scratch state under `reviews/thinking-box-2026-11-24/smoke/`).**
+- At 66 BPM over 60 s, the process used 0.11 s of CPU (0.18% of one core) and about 25.7 MB of memory.
+- A turn ping froze it in 0.05 s.
+- When a simulated turn was appended to a scratch copy of today's live-capture file, the box froze in 0.20 s, resumed after the 3 s quiet period set for the smoke run, and ingested the turn exactly once.
+- While the sentinel was held, 0 beats were committed.
+- Nothing was printed. Both processes were stopped (exit 0), and the box is left stopped with the toggle OFF.
+
+**Tests.** The official runner was used with the scaffold at 0. Results are in `reviews/thinking-box-2026-11-24/suites/`.
+- Baseline at 10:16 PM: 1,698 run, 58 fail, 5 errors, 2 skipped.
+- After the build at 10:25 PM: 1,725 run, 58 fail, 5 errors, 2 skipped.
+- The failing tests are identical to the baseline.
+
+**Not changed.** Live calls, the voice loop, HOT_START, closeout.py, SUMMARIES.md, and the raw transcripts were not changed. No core file was touched, and `core_gate.py check` PASS shows 7 of 7 hashes. The wish list's thinking box entry got a dated decision note.
+
+
+## 2026-11-24 10:30 PM MST: thinking box quiet wait shortened

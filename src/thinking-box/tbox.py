@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""Short command for the thinking box: tbox.py bpm | bpm 66 | bpm +10 | bpm -10 | status | start | stop | freeze | thaw | ping."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import thinking_box  # noqa: E402
+sys.exit(thinking_box.main(sys.argv))

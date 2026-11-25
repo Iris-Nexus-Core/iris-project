@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Thinking box v1 plumbing (jobs/thinking-box/), directed by Drayden on voice call 8d6121ae,
+2026-11-24 about 10:15 PM MST. Hermetic: every test uses a temp tree and a temp config; the live
+sources are never read or written. Run: python3 /workspace/iris/tests/test_thinking_box.py -v"""
+import ast, io, json, os, signal, subprocess, sys, tempfile, time, unittest
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+
+import importlib.util as _ilu
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+MOD = _PR / "jobs" / "thinking-box"
+sys.path.insert(0, str(MOD))
+import thinking_box as tb  # noqa: E402
+
+NOW = 1795640000.0  # 2026-11-24 evening
+
+
+def item(eid, text, role="user", kind="relay", time_s="2026-11-24 22:00:00 MST"):
+    return json.dumps({"type": "item", "time": time_s, "role": role, "kind": kind, "entry_id": eid, "text": text, "call_id": None}) + "\n"
+
+
+class Tree(unittest.TestCase):
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in ("THINKING_BOX_CONFIG", "THINKING_BOX_ENABLED")}
+        os.environ.pop("THINKING_BOX_ENABLED", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        r = self.r = Path(self.tmp.name)
+        for d in ("live", "calls", "hot", "sum"):
+            (r / d).mkdir()
+        (r / "manifest.jsonl").write_text("")
+        (r / "sum" / "SUMMARIES.md").write_text("# S\n\n## block one\nold\n\n## block two\nnewest summary\n")
+        (r / "hot" / "HOT_START.txt").write_text("hot start text\n")
+        self.cfgfile = r / "cfg.json"
+        self.write_cfg()
+        os.environ["THINKING_BOX_CONFIG"] = str(self.cfgfile)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def write_cfg(self, **kw):
+        r = self.r
+        block = {"enabled": kw.pop("enabled", False), "heartbeat_seconds": kw.pop("heartbeat_seconds", 60),
+                 "quiet_seconds_after_turn": kw.pop("quiet", 20), "freeze_poll_seconds": 0.05,
+                 "backfill_hours_on_first_run": 1e6,
+                 "paths": {"state_dir": str(r / "state"), "run_dir": str(r / "run"), "log_dir": str(r / "logs"),
+                           "handoff_dir": str(r / "handoff"), "live_capture_dir": str(r / "live"),
+                           "voice_calls_dir": str(r / "calls"), "manifest": str(r / "manifest.jsonl"),
+                           "summary_files": [str(r / "sum" / "SUMMARIES.md"), str(r / "hot" / "HOT_START.txt"), str(r / "hot" / "nope.md")],
+                           "activity": [{"name": "live", "mode": "newest", "path": str(r / "live"), "glob": "day-*.jsonl"},
+                                        {"name": "calls", "mode": "dir", "path": str(r / "calls")},
+                                        {"name": "turn-ping", "mode": "file", "path": str(r / "run" / "TURN")}]}}
+        block.update(kw)
+        self.cfgfile.write_text(json.dumps({"thinking_box": block}))
+
+    def cfg(self):
+        return tb.load_config(self.cfgfile)
+
+    def live(self, text, name="day-2026-11-24.jsonl"):
+        with open(self.r / "live" / name, "a") as f:
+            f.write(text)
+
+
+class TestToggle(Tree):
+    def test_shipped_config_is_off(self):
+        os.environ.pop("THINKING_BOX_CONFIG")
+        self.assertFalse(tb.load_config(tb.DEFAULT_CONFIG)["enabled"])
+        c = tb.load_config(tb.DEFAULT_CONFIG)
+        self.assertEqual(c["beats_per_minute"], 66.0)  # Drayden, 10:21 PM MST
+        self.assertAlmostEqual(c["heartbeat_seconds"], 60 / 66, places=6)
+
+    def test_missing_config_is_off(self):
+        self.assertFalse(tb.load_config(self.r / "missing.json")["enabled"])
+
+    def test_env_override(self):
+        os.environ["THINKING_BOX_ENABLED"] = "1"
+        self.assertTrue(self.cfg()["enabled"])
+        os.environ["THINKING_BOX_ENABLED"] = "0"
+        self.write_cfg(enabled=True)
+        self.assertFalse(self.cfg()["enabled"])
+
+    def test_bpm_clamp_and_bad_values(self):
+        self.write_cfg(beats_per_minute=5000)
+        self.assertEqual(self.cfg()["beats_per_minute"], 600.0)
+        self.assertAlmostEqual(self.cfg()["heartbeat_seconds"], 0.1)
+        self.write_cfg(beats_per_minute=0)
+        self.assertEqual(self.cfg()["beats_per_minute"], 1.0)
+        self.write_cfg(beats_per_minute="x")
+        self.assertEqual(self.cfg()["beats_per_minute"], 66.0)
+        self.write_cfg(beats_per_minute=120)  # wins over a legacy heartbeat_seconds
+        self.assertAlmostEqual(self.cfg()["heartbeat_seconds"], 0.5)
+
+    def test_bpm_knob_show_set_relative_clamp(self):
+        self.write_cfg(beats_per_minute=66)
+        def run(*a):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = tb.cmd_bpm(*a, path=self.cfgfile)
+            return rc, out.getvalue()
+        self.assertIn("66 BPM (0.909 s per beat)", run(None)[1])
+        self.assertEqual(run("+10")[0], 0)
+        self.assertEqual(self.cfg()["beats_per_minute"], 76.0)
+        run("-30")
+        self.assertEqual(self.cfg()["beats_per_minute"], 46.0)
+        run("90")
+        self.assertEqual(self.cfg()["beats_per_minute"], 90.0)
+        rc, out = run("+1000")
+        self.assertIn("clamped", out)
+        self.assertEqual(self.cfg()["beats_per_minute"], 600.0)
+        run("-5000")
+        self.assertEqual(self.cfg()["beats_per_minute"], 1.0)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(run("fast")[0], 2)
+        self.assertEqual(self.cfg()["beats_per_minute"], 1.0)
+        raw = json.loads(self.cfgfile.read_text())["thinking_box"]
+        self.assertFalse(raw["enabled"])  # the knob touches only the BPM
+        self.assertNotIn("heartbeat_seconds", raw)
+        self.assertIn("BPM set by knob", (self.r / "logs" / "thinking_box.log").read_text())
+
+    def test_start_refuses_when_off(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(tb.cmd_start(), 3)
+        self.assertFalse((self.r / "run" / "thinking_box.pid").exists())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(tb.cmd_run(), 3)
+
+
+class TestIngest(Tree):
+    def test_live_turns_both_sides_newest_first_no_double_count(self):
+        self.live(item("a", "Drayden asks X") + item("b", "Iris answers X", role="assistant", kind="reply", time_s="2026-11-24 22:00:05 MST"))
+        st, stats = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(stats["live_turns"], 2)
+        turns = st["window"]["turns"]
+        self.assertEqual([t["text"] for t in turns], ["Iris answers X", "Drayden asks X"])
+        self.assertEqual(turns[0]["side"], "iris")
+        self.assertTrue(turns[1]["side"].startswith("drayden"))
+        again, stats2 = tb.beat(st, self.cfg(), now=NOW)
+        self.assertIsNone(again)
+        self.assertTrue(stats2["idle"])
+        self.live(item("c", "third", time_s="2026-11-24 22:01:00 MST"))
+        st2, s3 = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(s3["live_turns"], 1)
+        self.assertEqual(len(st2["window"]["turns"]), 3)
+
+    def test_partial_line_waits_until_complete(self):
+        line = item("p", "partial turn")
+        self.live(line[:20])
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(st["window"]["turns"], [])
+        self.assertEqual(st["live"]["offsets"]["day-2026-11-24.jsonl"], 0)
+        self.assertIsNone(tb.beat(st, self.cfg(), now=NOW)[0])  # still partial: no commit
+        self.live(line[20:])
+        st2, s = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(s["live_turns"], 1)
+        self.assertEqual(st2["window"]["turns"][0]["text"], "partial turn")
+
+    def test_truncated_file_is_reread_without_duplicates(self):
+        self.live(item("a", "one") + item("b", "two"))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        (self.r / "live" / "day-2026-11-24.jsonl").write_text(item("a", "one"))
+        st2, _ = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(len(st2["window"]["turns"]), 2)
+
+    def test_reconciled_call_id_attached(self):
+        self.live(json.dumps({"type": "reconciled", "entry_ids": ["a"], "call_id": "call-xyz"}) + "\n" + item("a", "hi"))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(st["window"]["turns"][0]["call_id"], "call-xyz")
+
+    def test_call_file_ingested_once_with_full_turns(self):
+        (self.r / "calls" / "call-1.json").write_text(json.dumps({"callId": "call-1", "startedAtMs": NOW * 1000, "turns": [
+            {"id": "t1", "speaker": "user", "text": "spoken by Drayden", "atMs": NOW * 1000},
+            {"id": "t2", "speaker": "assistant", "text": "spoken by Iris", "atMs": NOW * 1000 + 1000}]}))
+        st, s = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(s["call_turns"], 2)
+        self.assertEqual(st["window"]["turns"][0]["side"], "iris")
+        self.assertIsNone(tb.beat(st, self.cfg(), now=NOW)[0])
+
+    def test_half_written_call_file_retried(self):
+        p = self.r / "calls" / "call-2.json"
+        p.write_text('{"callId": "call-2", "turns": [')
+        st, s = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(s["call_turns"], 0)
+        p.write_text(json.dumps({"callId": "call-2", "turns": [{"id": "t", "speaker": "user", "text": "ok", "atMs": 1}]}))
+        st2, s2 = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(s2["call_turns"], 1)
+
+    def test_first_run_skips_old_backlog(self):
+        self.write_cfg(backfill_hours_on_first_run=1)
+        self.live(item("old", "old turn"))
+        p = self.r / "live" / "day-2026-11-24.jsonl"
+        os.utime(p, (NOW - 7200, NOW - 7200))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(st["window"]["turns"], [])
+        self.assertEqual(st["live"]["offsets"]["day-2026-11-24.jsonl"], p.stat().st_size)
+
+    def test_manifest_pointers_after_first_run(self):
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        with open(self.r / "manifest.jsonl", "a") as f:
+            f.write(json.dumps({"filename": "raw/call-x.txt", "kind": "final", "bytes": 5}) + "\n")
+        st2, s = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(s["raw_pointers"], 1)
+        self.assertEqual(st2["window"]["raw_transcripts"][0]["filename"], "raw/call-x.txt")
+
+    def test_summaries_read_only_when_changed(self):
+        st, s = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(sorted(s["summaries_changed"]), ["HOT_START.txt", "SUMMARIES.md"])
+        self.assertIn("newest summary", st["summaries"][str(self.r / "sum" / "SUMMARIES.md")]["excerpt"])
+        self.assertIsNone(tb.beat(st, self.cfg(), now=NOW)[0])
+        (self.r / "hot" / "HOT_START.txt").write_text("hot start changed\n")
+        st2, s2 = tb.beat(st, self.cfg(), now=NOW)
+        self.assertEqual(s2["summaries_changed"], ["HOT_START.txt"])
+
+    def test_big_summaries_tail_is_newest_block(self):
+        big = "# S\n" + "".join(f"\n## block {i}\n" + "x" * 3000 + "\n" for i in range(20)) + "\n## final block\nlast words\n"
+        (self.r / "sum" / "SUMMARIES.md").write_text(big)
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        e = st["summaries"][str(self.r / "sum" / "SUMMARIES.md")]
+        self.assertEqual(e["excerpt_part"], "tail")
+        self.assertTrue(e["excerpt"].startswith("## final block"))
+
+    def test_window_bounded_newest_first(self):
+        self.write_cfg(window_max_turns=5)
+        self.live("".join(item(f"e{i}", f"turn {i}", time_s=f"2026-11-24 22:{i:02d}:00 MST") for i in range(12)))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual([t["text"] for t in st["window"]["turns"]], [f"turn {i}" for i in (11, 10, 9, 8, 7)])
+
+    def test_per_turn_cap_marks_truncated(self):
+        self.write_cfg(window_max_chars_per_turn=10)
+        self.live(item("a", "y" * 50))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertEqual(len(st["window"]["turns"][0]["text"]), 10)
+        self.assertTrue(st["window"]["turns"][0]["truncated"])
+
+
+class TestState(Tree):
+    def test_atomic_save_load_and_prev_fallback(self):
+        sd = self.r / "state"
+        s1 = tb.fresh_state(); s1["beats_committed"] = 1
+        tb.save_state(sd, s1)
+        s2 = tb.fresh_state(); s2["beats_committed"] = 2
+        tb.save_state(sd, s2)
+        self.assertEqual(tb.load_state(sd)[0]["beats_committed"], 2)
+        (sd / "state.json").write_text('{"version": 1, "beats_comm')  # simulated torn write
+        st, src = tb.load_state(sd)
+        self.assertEqual((src, st["beats_committed"]), ("state.prev.json", 1))
+        self.assertEqual([p.name for p in sd.iterdir() if p.name.startswith(".")], [])
+
+    def test_handoff_snapshot_roundtrip(self):
+        self.live(item("a", "hello"))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        p = self.r / "handoff" / "perception_snapshot.json"
+        tb.atomic_write_json(p, tb.build_snapshot(st, self.cfg()))
+        snap = tb.read_snapshot(p)
+        self.assertTrue(snap["not_wired"])
+        self.assertEqual(snap["turns"][0]["text"], "hello")
+        self.assertIsNone(tb.read_snapshot(self.r / "none.json"))
+        os.utime(p, (time.time() - 1000, time.time() - 1000))
+        self.assertIsNone(tb.read_snapshot(p, max_age_seconds=10))
+
+
+class TestPreemption(Tree):
+    def test_sentinel_freezes_and_blocks_beat(self):
+        cfg = self.cfg()
+        pre = tb.Preemption(lambda: cfg)
+        self.assertFalse(pre.poll())
+        (self.r / "run").mkdir()
+        (self.r / "run" / "FREEZE").write_text("x")
+        self.assertTrue(pre.poll())
+        self.live(item("a", "x"))
+        with self.assertRaises(tb.Preempted):
+            tb.beat(tb.fresh_state(), cfg, pre, now=NOW)
+        (self.r / "run" / "FREEZE").unlink()
+        clock = [0.0]
+        pre2 = tb.Preemption(lambda: cfg, clock=lambda: clock[0])
+        pre2.poll()
+        self.assertFalse(pre2.is_frozen())
+
+    def test_new_turn_freezes_then_resumes_after_quiet(self):
+        cfg = self.cfg()
+        clock = [100.0]
+        pre = tb.Preemption(lambda: cfg, clock=lambda: clock[0])
+        self.live(item("a", "before"))
+        self.assertFalse(pre.poll())  # baseline: startup is not a turn
+        self.live(item("b", "a turn arrives"))
+        self.assertTrue(pre.poll())
+        clock[0] += 19.0
+        self.assertTrue(pre.poll())  # still inside the 20 s quiet period
+        clock[0] += 1.5
+        self.assertFalse(pre.poll())
+        self.assertEqual(pre.freezes, 1)
+
+    def test_turn_ping_freezes(self):
+        cfg = self.cfg()
+        pre = tb.Preemption(lambda: cfg)
+        pre.poll()
+        tb.ping_turn(cfg)
+        self.assertTrue(pre.poll())
+
+    def test_freeze_mid_beat_aborts_and_commits_nothing(self):
+        self.live("".join(item(f"e{i}", f"turn {i}") for i in range(50)))
+        cfg = self.cfg()
+
+        class FreezeAfter:
+            def __init__(self, n):
+                self.n = n
+            def check(self):
+                self.n -= 1
+                if self.n < 0:
+                    raise tb.Preempted("simulated turn")
+            def is_frozen(self):
+                return self.n < 0
+
+        state = tb.fresh_state()
+        snapshot = json.dumps(state)
+        with self.assertRaises(tb.Preempted):
+            tb.beat(state, cfg, FreezeAfter(10), now=NOW)
+        self.assertEqual(json.dumps(state), snapshot)  # caller's state untouched
+        st, s = tb.beat(state, cfg, now=NOW)  # after resume: everything, exactly once
+        self.assertEqual(s["live_turns"], 50)
+        self.assertEqual(len({t["key"] for t in st["window"]["turns"]}), 50)
+
+
+class TestDaemon(Tree):
+    """Real process: short heartbeat, a turn arrives, the loop freezes within a poll, resumes, stops on SIGTERM."""
+
+    def _log(self):
+        p = self.r / "logs" / "thinking_box.log"
+        return p.read_text() if p.exists() else ""
+
+    def _wait(self, cond, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_process_freeze_resume_hot_reload_and_stop(self):
+        self.write_cfg(enabled=True, heartbeat_seconds=0.5, quiet=1.0)
+        self.live(item("a", "first"))
+        env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
+        p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self._wait(lambda: "beat 1:" in self._log()), self._log())
+            snap = tb.read_snapshot(self.r / "handoff" / "perception_snapshot.json")
+            self.assertEqual(snap["turns"][0]["text"], "first")
+            time.sleep(1.2)
+            self.assertNotIn("beat 2:", self._log())  # idle beats: no commits, no log lines
+            t0 = time.time()
+            self.live(item("b", "a turn arrives"))
+            self.assertTrue(self._wait(lambda: "FREEZE" in self._log(), 3))
+            latency = time.time() - t0
+            self.assertLess(latency, 1.0)
+            self.assertTrue(self._wait(lambda: "RESUME" in self._log(), 5))
+            self.assertTrue(self._wait(lambda: "beat 2:" in self._log(), 5))
+            log = self._log()
+            self.assertLess(log.index("FREEZE"), log.index("beat 2:"))
+            self.assertLess(log.index("RESUME"), log.index("beat 2:"))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                tb.cmd_bpm("24", path=self.cfgfile)  # hot-apply, no restart
+            self.assertTrue(self._wait(lambda: "BPM changed 120.0 -> 24.0 (heartbeat 2.500s)" in self._log(), 5), self._log())
+            self.assertIsNone(p.poll())
+        finally:
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual((out, err), (b"", b""))  # nothing printed
+        self.assertIn("STOP", self._log())
+        self.assertFalse((self.r / "run" / "thinking_box.pid").exists())
+
+    def test_toggle_off_while_running_exits(self):
+        self.write_cfg(enabled=True, heartbeat_seconds=0.5)
+        env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
+        p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self._wait(lambda: "START" in self._log()))
+            self.write_cfg(enabled=False)
+            p.wait(timeout=10)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertIn("toggle is OFF: exiting", self._log())
+
+
+class TestNoNetwork(unittest.TestCase):
+    def test_no_network_or_model_imports(self):
+        tree = ast.parse((MOD / "thinking_box.py").read_text())
+        mods = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                mods |= {a.name.split(".")[0] for a in n.names}
+            elif isinstance(n, ast.ImportFrom):
+                mods.add((n.module or "").split(".")[0])
+        banned = {"socket", "urllib", "http", "requests", "httpx", "aiohttp", "ssl", "openai", "xai_sdk", "websocket", "websockets"}
+        self.assertEqual(mods & banned, set())
+        self.assertNotIn("XAI_API_KEY", (MOD / "thinking_box.py").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
