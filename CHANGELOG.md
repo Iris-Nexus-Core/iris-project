@@ -1094,3 +1094,38 @@ Completed recording only: `C:\Users\<PC_USER>\GrokBot-CallCapture\audio\call-202
 
 ### Risks of running it alongside capture
 The live capture process already has `base.en` loaded in its own venv. A second process will add about 166 MB of RAM and, while transcribing, about 38% of the machine's CPU at 2 threads. Default below-normal priority and 2-thread cap are there so capture and the live call keep the other cores. If both run heavy work at once, the real-time factor will get worse and capture transcription could slow. Do not point this at the live call recording, and do not start a live-mic loop from this folder while a call is being captured.
+
+## 2026-11-25, 12:31 AM to 12:39 AM MST: Nemotron streaming recognizer moved to the box and connected live (voice call cab8967e)
+
+**Approval.** Drayden first authorized mid-call live use at 12:23 AM MST, then at 12:31 AM MST directed that the Nemotron streaming recognizer run on Iris's computer, not on his PC. PCM fan-out is 127.0.0.1:18795. Port 8790 is box egress infrastructure and was not used.
+
+### PC unpack stopped
+- Killed only the model-unpack pids 7272 and 9584 on the PC. The `word-asr-stream` folder and the downloaded tarball were left in place; nothing was deleted. Capture (pid 4192) and turn_watcher (pid 15112) were not touched. audio-pipe and audio-features were not touched.
+
+### What was installed on the box
+- New folder `/workspace/iris/jobs/audio-enrich/word-asr-stream-box/` with its own `.venv` (Python 3.13.5): `sherpa-onnx` 2.0.1, `numpy` 2.5.5, `av` 19.0.2, `psutil` 7.2.2.
+- Model: `sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11` under `models/` (not dist/build/out/target/.cache). Official tarball SHA256 `c6bf5e0df765f9d5b43bc9e0536d4b4b3e7d40bdf5ecf13e45f134c51c05ae3a` (475,271,763 bytes). Extracted encoder 657,601,403 bytes, decoder 14,978,075, joiner 9,504,438, tokens.txt 131,440.
+- Scripts: `stream_box.py`, `requirements.txt`, `README.md`. Test audio (the finished `call-2026-11-24-29-you.opus`) is in `test-audio/`.
+
+### Offline timing test (partial)
+A 50-second real-time test on that finished recording was started at about 12:37 AM MST (2 threads, nice +10). The model loaded in 2.63 s at 949.5 MB RSS, and the 50 s window decoded in 0.38 s. The run was interrupted at 12:37 while it was feeding 100 ms chunks at real-time pace, before lag and RTF were written. No complete file-test lag numbers exist from that run.
+
+### Live, started 12:38 AM MST
+- Process pid **1781369**, connected to **127.0.0.1:18795** on the first attempt. It is not connected to 8790.
+- Words are being written to `/dev/shm/iris-audio/words.jsonl` (tmpfs, last ~5 minutes). Raw audio from the live feed is not written to disk.
+- After about the first half-minute, 33 finalized words had per-word emission lag median **0.463 s**, p95 **0.676 s**, max **0.756 s** (100% ≤ 1 s, well under the 1–2 s target). Peak RSS about **987 MB**. Two threads, nice +10.
+- Sample finals (word times are PC capture epoch, shown in MST / America/Phoenix):
+  - 12:38:49 AM: "Watching for the recognizer to pick up" (e.g. Watching 12:38:47.04–12:38:47.20, lag 0.65 s).
+  - 12:38:57 AM: "Are we gonna have to hang out the call, or is this something that you can switch on live" (e.g. gonna 12:38:53.73–12:38:53.81, lag 0.08 s; have lag 0.76 s).
+  - 12:39:00 AM: "Checking if it's live switchable".
+  - 12:39:02 AM: "Back yet".
+- The fan-out socket closed at 12:40:07 AM MST (the receiver process was replaced). The client was restarted at 12:41:28 AM MST as pid **1783214**, again on 127.0.0.1:18795, and auto-reconnect was added so a later drop will not kill it. Words resumed immediately (e.g. 12:41:39 AM: "Kind of a wall unit thing that's kind of noisy it's cold outside so it's been cycling on and off regularly"; 12:41:41 AM: "It's on right now").
+- The thinking box can read `/dev/shm/iris-audio/words.jsonl`. The recognizer was left running (pid 1783214).
+
+## 2026-11-25 12:23–12:45 AM MST — audio activation during call cab8967e, then RAW mode (Drayden's 12:31 AM override)
+- Activated: config backup, sync_enabled/audio_stream_enabled true; thinking box restarted with the key in env (model_enabled false).
+- PC quick tunnel hit trycloudflare HTTP 429; added tunnel-keeper retry (60→600 s backoff); tunnel came up 12:31:33 AM.
+- 12:31 AM override: PC now RAW send-only (`audio_features_pc.py --raw --tunnel`): int16 16 kHz mono PCM over the token door, no measurements/speech layer/measurement door on the PC. Tunnel adopted across restarts (tunnel_adopt.json; KEEP_TUNNEL marker).
+- Box `audio_receiver.py`: decodes raw PCM, runs the full DSP on the box, writes numbers-only lines to incoming/features-box-*.jsonl (ingest reads them), 30 s RAM ring, beats.json, PCM fan-out on 127.0.0.1:18795 (<f64 cap_t><u32 n><int16…>; lagging clients dropped; nothing while Guest's here). 8790 not used (box infrastructure).
+- Poller stopped, sync_enabled false. Clock: live tping/tpong offset over the WebSocket (PC doors echo), fallback audio_clock_correction_ms=-255.
+- Backups: backups/*-pre-raw, *-pre-clock (box and PC), config/thinking_box.json.backup-*-pre-activate/-pre-raw/-pre-clock. Tests: tests/test_raw_stream.py PASS; audio_stream 4/4, features_sync 8/8, audio_enrich 27/27.

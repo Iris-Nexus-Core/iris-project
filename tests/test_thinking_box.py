@@ -24,8 +24,9 @@ def item(eid, text, role="user", kind="relay", time_s="2026-11-24 22:00:00 MST")
 
 class Tree(unittest.TestCase):
     def setUp(self):
-        self._env = {k: os.environ.get(k) for k in ("THINKING_BOX_CONFIG", "THINKING_BOX_ENABLED")}
+        self._env = {k: os.environ.get(k) for k in ("THINKING_BOX_CONFIG", "THINKING_BOX_ENABLED", "XAI_API_KEY")}
         os.environ.pop("THINKING_BOX_ENABLED", None)
+        os.environ.pop("XAI_API_KEY", None)  # tests never reach the network, even by accident
         self.tmp = tempfile.TemporaryDirectory()
         r = self.r = Path(self.tmp.name)
         for d in ("live", "calls", "hot", "sum"):
@@ -1066,11 +1067,15 @@ class TestContemplationFocus(Tree):
         self.assertEqual((f["status"], len(f["thoughts"]), f["end_reason"]), ("done", 2, "max thoughts reached"))
 
     def test_pinned_item_in_snapshot_and_clear(self):
+        self.write_cfg(enabled=True, model_enabled=False, triage_focus_turns=1)  # load the focus only, no call
         tb.cmd_focus(["Q?"], self.cfg)
         b = tb.Box(self.cfgfile)
-        b.maybe_contemplate.__func__  # exists
-        b._focus_next = 1e18  # load only, no call
-        b.maybe_contemplate()
+        orig = mc.think
+        mc.think = lambda *a, **k: self.fail("model called")
+        try:
+            self.assertFalse(b.maybe_contemplate())
+        finally:
+            mc.think = orig
         snap = json.loads(tb.snapshot_path(b.cfg).read_text())
         self.assertEqual(snap["triage"]["relevant"][0]["ref"], "focus:pinned")
         tb.cmd_focus(["clear"], self.cfg)
@@ -1081,6 +1086,88 @@ class TestContemplationFocus(Tree):
         self.assertIn("first person", m[0]["content"])
         self.assertIn("uncertain", m[0]["content"])
         self.assertIn("1. (t1) first", m[1]["content"])
+
+
+class TestSummaryAge(unittest.TestCase):
+    """Stale-summary fix (2026-11-24 11:06 PM MST): write stamps, separate decay, supersede, ages in the prompt."""
+    CFG = dict(triage_top_n=20, triage_budget_ms=500.0, triage_focus_turns=1, triage_thread_terms=12,
+               triage_turn_half_life_hours=6.0, triage_turn_age_floor=0.35, triage_summary_half_life_hours=2.0,
+               triage_summary_age_floor=0.10, triage_supersede_min_terms=2, triage_supersede_factor=0.5)
+
+    def _state(self, now, sum_text, mtime, turns):
+        tt = [{"key": f"k{i}", "text": tx, "t": now - age, "time": "t", "side": "drayden", "kind": "voice"}
+              for i, (tx, age) in enumerate(turns)]
+        return {"window": {"turns": tt}, "summaries": {"/x/where_we_are.md": {
+            "name": "where_we_are.md", "excerpt": sum_text, "mtime_ns": int(mtime * 1e9), "sha256": "h"}}}
+
+    def test_stamps_parsed_and_mtime_fallback_labelled(self):
+        ws = tri.WS
+        now = time.time()
+        text = ("## WHERE\n" + ws.file_stamp("c.py", scope="partial: head", now=now - 600) + "\n"
+                "### Open threads\n" + ws.section_stamp(now=now - 600) + "\n- garden irrigation valve pending\n"
+                "### Design decisions\n- garden irrigation design kept\n")
+        secs = tri.summary_sections_aged({"name": "w", "excerpt": text})
+        by = {x["header"]: x for x in secs}
+        self.assertEqual(by["Open threads"]["src"], "section stamp")
+        self.assertAlmostEqual(by["Open threads"]["written"], int(now - 600), delta=1.5)
+        self.assertIsNone(by["Design decisions"]["written"])
+        self.assertIn("mtime", by["Design decisions"]["src"])
+        self.assertNotIn("Last written", by["Open threads"]["body"])  # stamp lines are not content or headers
+        whole = tri.summary_sections_aged({"name": "h", "excerpt": "# T\n" + ws.file_stamp("b.py", prefix="# ") + "\n## A\n- x y z\n"})
+        self.assertEqual(whole[-1]["src"], "file stamp")
+
+    def test_summaries_decay_faster_than_turns(self):
+        now = time.time()
+        body = "garden irrigation valve schedule pending repair notes"
+        st = self._state(now, "## S\n- " + body + "\n", now - 4 * 3600,
+                         [("garden irrigation valve schedule talk", 0), (body, 4 * 3600)])
+        cfg = dict(self.CFG, triage_supersede_min_terms=0)
+        r = tri.Triage().run(st, cfg, now=now)
+        sc = {x["kind"]: x["score"] for x in r["relevant"]}
+        self.assertGreater(sc["turn"], sc["summary"] * 2)  # same text, same age: the summary is penalised harder
+        s = [x for x in r["relevant"] if x["kind"] == "summary"][0]
+        self.assertIn("file mtime", s["age_src"])
+        self.assertAlmostEqual(s["age_s"], 4 * 3600, delta=2)
+
+    def test_half_life_knob_changes_score(self):
+        now = time.time()
+        st = self._state(now, "## S\n- garden irrigation valve schedule pending repair\n", now - 3 * 3600,
+                         [("garden irrigation valve schedule today", 0)])
+        a = tri.Triage().run(st, dict(self.CFG, triage_summary_half_life_hours=1.0), now=now)["relevant"][0]["score"]
+        b = tri.Triage().run(st, dict(self.CFG, triage_summary_half_life_hours=24.0), now=now)["relevant"][0]["score"]
+        self.assertLess(a, b)
+
+    def test_supersede_ranks_old_summary_below_newer_turns(self):
+        now = time.time()
+        st = self._state(now, "## Garden irrigation valve\n- garden irrigation valve broken, plan repair schedule soon\n",
+                         now - 600,
+                         [("garden irrigation valve fixed now", 0), ("garden irrigation valve fixed yesterday", 120)])
+        r = tri.Triage().run(st, dict(self.CFG, triage_summary_age_floor=1.0, triage_turn_age_floor=1.0), now=now)
+        ranks = [x["kind"] for x in r["relevant"]]
+        self.assertEqual(ranks, ["turn", "summary"])
+        self.assertIn("superseded by", r["relevant"][1]["why"])
+        off = tri.Triage().run(st, dict(self.CFG, triage_summary_age_floor=1.0, triage_turn_age_floor=1.0,
+                                        triage_supersede_min_terms=0), now=now)
+        self.assertNotIn("superseded", " ".join(x["why"] for x in off["relevant"]))
+
+    def test_prompt_carries_ages_and_outdated_instruction(self):
+        m = mc.build_messages(["x"], [{"label": "S", "text": "a", "kind": "summary", "age_s": 3.6 * 3600, "age_src": "section stamp"},
+                                      {"label": "M", "text": "b", "kind": "summary", "age_s": 7200, "age_src": "file mtime (no stamp)"},
+                                      {"label": "T", "text": "c", "kind": "turn", "age_s": 300}])
+        self.assertIn("(written 3.6 h ago)", m[1]["content"])
+        self.assertIn("by file date, may be older", m[1]["content"])
+        self.assertIn("(said 5 min ago)", m[1]["content"])
+        self.assertIn("may be outdated", m[0]["content"])
+
+    def test_knobs_clamped_and_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            p.write_text(json.dumps({"thinking_box": {"triage_summary_half_life_hours": -5, "triage_supersede_factor": 9}}))
+            c = tb.load_config(p)
+            self.assertEqual((c["triage_summary_half_life_hours"], c["triage_supersede_factor"]), (0.05, 1.0))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(tb.cmd_halflife(["summary", "3"], p), 0)
+            self.assertEqual(tb.load_config(p)["triage_summary_half_life_hours"], 3.0)
 
 
 class TestNoNetwork(unittest.TestCase):

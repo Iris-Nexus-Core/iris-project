@@ -122,7 +122,7 @@ DEFAULTS = {
     "price_in_per_million": 1.25,
     "price_out_per_million": 2.5,
 }
-BPM_MIN, BPM_MAX = 1.0, 3600.0  # raised from 600 by Drayden 2026-11-24 10:44 PM MST (30 Hz test)
+BPM_MIN, BPM_MAX = 1.0, 36000.0  # raised from 3600 by Drayden 2026-11-25 1:12 AM MST (600 Hz test); was 600 before 2026-11-24 10:44 PM
 DEFAULT_BPM = 66.0
 TURN_MODES = ("quiet", "freeze")
 FULL, QUIET, FROZEN = "full", "quiet", "frozen"
@@ -1428,6 +1428,12 @@ class Box:
                 if now >= due:
                     try:
                         new, stats = beat(self.state, self.cfg, self.pre)
+                        self._rate_n = getattr(self, "_rate_n", 0) + 1
+                        _t = time.monotonic()
+                        if _t - getattr(self, "_rate_t0", 0) >= 5.0:
+                            if getattr(self, "_rate_t0", 0):
+                                self.log.info("RATE full beats/s %.1f over %.1fs", self._rate_n / (_t - self._rate_t0), _t - self._rate_t0)
+                            self._rate_t0, self._rate_n = _t, 0
                         if new is not None:
                             self.commit(new)
                             dirty = False
@@ -1460,7 +1466,7 @@ class Box:
                         self.log.exception("triage error: %r", e)
                         self._triage_next = time.monotonic() + 5.0
             # floor 5 ms (was 50 ms, which silently capped the loop at 20 beats/s; 1800 BPM needs 33 ms)
-            self.stop.wait(max(0.005, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))
+            self.stop.wait(max(0.0005, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))  # floor 5 ms -> 0.5 ms, 600 Hz test 2026-11-25 1:12 AM MST
         self.stop.set()
         t.join(timeout=5)
         if dirty:

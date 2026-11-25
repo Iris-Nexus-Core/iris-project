@@ -146,3 +146,33 @@ These are left for Drayden:
 - Wiring the handoff into the turn loop, and having the turn loop call `ping_turn()`.
 - Whether THOUGHT calls continue after tonight's test, since the subscription-only rule was overridden for this test only.
 - Feeding its output back into presence.
+
+## Summary age (write stamps) and supersede (2026-11-24, 11:06 PM MST)
+Every script that writes a summary file now adds a real-time "Last written: YYYY-MM-DD HH:MM:SS MST" line (core/write_stamp.py). Sections rewritten on their own also get a "Section last written:" line. Triage dates each summary section in this order:
+1. its own stamp,
+2. else the whole-file stamp,
+3. else the file mtime, labeled as such.
+
+Content written before the stamps existed is never given a fake stamp.
+
+Knobs (config/thinking_box.json, hot-applied; `tbox.py halflife`, `tbox.py halflife summary 2`, `tbox.py halflife turn 6`):
+
+| knob | default | meaning |
+|---|---|---|
+| triage_summary_half_life_hours | 2 | summary recency half-life |
+| triage_summary_age_floor | 0.10 | least weight an old summary keeps |
+| triage_turn_half_life_hours | 6 | turn recency half-life |
+| triage_turn_age_floor | 0.35 | least weight an old turn keeps |
+| triage_supersede_min_terms | 2 | thread terms a newer turn must share to supersede a summary (0 = off) |
+| triage_supersede_factor | 0.5 | multiplier for a superseded summary, which also ranks below those turns |
+
+Score = (overlap + spreading + call bonus) x (floor + (1 - floor) x 0.5^(age / half-life)), then the supersede rule. THOUGHT prompts show each item's age and say that older notes may be outdated.
+
+## Contemplation focus (built, idle)
+`tbox.py focus "<question>" --minutes 6 [--every 60] [--max 6]` / `tbox.py focus clear` / `tbox.py focus`. While a focus is active:
+- it is pinned at the top of triage,
+- regular THOUGHTs pause,
+- one contemplation call runs per interval through the same budget and breaker,
+- each prompt carries the earlier contemplation thoughts.
+
+It clears itself at the end time or at the maximum number of thoughts. It needs model_enabled on. Drayden stopped it at 11:10 PM on 2026-11-24, so do not use it without his say-so.

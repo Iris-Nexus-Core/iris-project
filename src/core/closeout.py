@@ -133,6 +133,17 @@ class Refused(SystemExit):
 
 
 # ---------------------------------------------------------------- small helpers
+def _write_stamp():
+    """core/write_stamp.py, found next to this script's tree (stamps: real MST time at write, never backdated)."""
+    import importlib.util as _u
+    for _d in Path(__file__).resolve().parents:
+        _f = _d / "core" / "write_stamp.py"
+        if _f.is_file():
+            _s = _u.spec_from_file_location("iris_write_stamp", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+            return _m
+    raise ImportError("core/write_stamp.py not found")
+
+
 def now():
     return datetime.now().astimezone()
 
@@ -437,6 +448,9 @@ class Run:
         before = self.append_guard(key)
         p = self.p(key)
         old_tail = p.read_bytes()[-1:] if p.is_file() else b"\n"
+        if key == "summaries":  # stamp the NEW block only (append-only; older blocks are never touched)
+            t = text.strip("\n").split("\n")
+            text = "\n".join(t[:1] + [_write_stamp().block_stamp("core/closeout.py", prefix="# ")] + t[1:])
         with open(p, "a", encoding="utf-8") as f:
             f.write(("" if old_tail == b"\n" else "\n") + "\n" + text.strip("\n") + "\n")
         self.check_append(key, before)
@@ -669,6 +683,9 @@ class Run:
             raise Refused(f"where_we_are.md has no '{WWA_MARKER}' marker")
         tail = t[i:]
         head = fill(self.secs["WHERE_WE_ARE"], self.ctx).rstrip("\n") + "\n\n"
+        ws = _write_stamp()  # head sections get their own stamp; the tail keeps its bytes (and has none added)
+        head = ws.set_file_stamp(ws.stamp_sections(head), "core/closeout.py step 09",
+                                 scope="partial: head rewritten up to '### Design decisions'; unstamped sections may be older")
         p.write_text(head + tail, encoding="utf-8")
         if not p.read_text(encoding="utf-8").endswith(tail):
             raise Refused("where_we_are tail changed")
@@ -676,6 +693,7 @@ class Run:
 
     def do_present_shape(self):
         txt = fill(self.secs["PRESENT_SHAPE"], self.ctx).strip("\n") + "\n"
+        txt = _write_stamp().set_file_stamp(txt, "closeout.py")  # counted in the 2,048 B cap (HOT_START reads it whole)
         n = len(txt.encode())
         if n > PRESENT_SHAPE_CAP:
             raise Refused(f"present_shape is {n} B (> {PRESENT_SHAPE_CAP}); shorten it in the notes")
@@ -918,7 +936,8 @@ STAMP_PATTERNS = [
     (re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?[-+]\d{2}:\d{2}"), "<ISO>"),
     (re.compile(r"\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}(:\d{2})? ?[AP]M( MST)?"), "<STAMP>"),
 ]
-HEADER_ONLY = re.compile(r"^(- Source: transcripts/|- Summary appended: |# Close-out written |# Pointer written |# Built: )")
+HEADER_ONLY = re.compile(r"^(- Source: transcripts/|- Summary appended: |# Close-out written |# Pointer written |# Built: |"
+                         r"[#\- ]*Last written: |[#\- ]*Section last written: )")
 
 
 ROOT_ALIASES: list = []  # (root string -> live root string) replacements set by cmd_compare
