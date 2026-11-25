@@ -19,9 +19,11 @@ What it is
   * A bounded perception window (newest first) of recent turns plus summary context.
   * A handoff point: handoff/perception_snapshot.json plus read_snapshot(), which a turn loop
     COULD read later. Nothing reads it today.
-  * Hard preemption: a watcher thread polls cheap file stats every 0.25 s. Any sign of a turn
-    (new live-capture bytes, a new call file, a search-index write, a ping on run/TURN) or the
-    manual sentinel run/FREEZE freezes the loop at once. A beat in progress checks the freeze
+  * Preemption: a watcher thread polls every 0.25 s. Only Drayden's own turns trigger it
+    (Drayden, 10:34 PM MST): user-role relay/wrap-up lines in live-capture, user-role rows in the
+    search index (voice relays and his owner-chat messages), or a ping on run/TURN. Iris's replies
+    and system messages (call-ended notices, routine/background/tool text) are shed, never triggers.
+    In turn_mode "freeze", or while the manual sentinel run/FREEZE exists, the loop stops at once. A beat in progress checks the freeze
     between every line and chunk, aborts, and commits nothing. The loop resumes only after a
     quiet period (default 2 s; was 20 s, shortened by Drayden 2026-11-24 10:29 PM MST) with no activity, and never while run/FREEZE exists.
   * Turn mode (Drayden, 10:30 PM MST): by default a turn no longer stops the box. It QUIETS DOWN:
@@ -102,10 +104,11 @@ def default_paths():
         ],
         # Turn-activity signals for preemption. mode: file | dir | newest (newest match of glob in a dir)
         "activity": [
-            {"name": "live-capture", "mode": "newest", "path": "/workspace/voice-monitor/live-capture", "glob": "day-*.jsonl"},
-            {"name": "voice-calls", "mode": "dir", "path": str(VOICE_CALLS)},
-            {"name": "search-index-wal", "mode": "file", "path": str(AGENT_DIR / "search-index.db-wal")},
-            {"name": "search-index", "mode": "file", "path": str(AGENT_DIR / "search-index.db")},
+            # Drayden-only triggers (Drayden, 10:34 PM MST). System messages are shed, not triggers.
+            {"name": "live-capture", "mode": "user_lines", "path": "/workspace/voice-monitor/live-capture", "glob": "day-*.jsonl"},
+            {"name": "search-index", "mode": "user_index", "path": str(AGENT_DIR / "search-index.db"),
+             "agent_id": "4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82"},
+            # explicit ping a future turn loop would send ONLY when Drayden starts a turn
             {"name": "turn-ping", "mode": "file", "path": str(JOB / "run" / "TURN")},
         ],
     }
@@ -267,6 +270,174 @@ class Preempted(Exception):
     """Raised inside a beat when the conversation needs the floor. The beat commits nothing."""
 
 
+# ----------------------------------------------------------------- who is speaking
+# A user-role message is Drayden's own voice (a relay of what he said on the call, or his last
+# words at wrap-up) or his typed owner-chat message, UNLESS its text carries a system marker:
+# then it is noise that the box sheds. Assistant rows are Iris. Anything that cannot be
+# attributed is treated as "unknown": never a trigger.
+SYSTEM_PREFIXES = ("The call ended.", "[", "<", "background task", "routine ", "routine:", "subagent",
+                   "system:", "task completed", "task finished", "search results")
+SYSTEM_SUBSTRINGS = ("GROK_BOT_HIDDEN_PROMPT", "GROK_BOT_OWNER_VOICE_PROMPT", "<system", "[inbound]")
+WRAPUP_MARKER = "What the user said on the call:"
+
+
+def classify_text(role, text, kind=None):
+    """Return "drayden", "iris", "system" or "unknown"."""
+    t = (text or "").lstrip()
+    if role == "assistant":
+        return "iris"
+    if role != "user":
+        return "unknown"
+    low = t.lower()
+    if kind == "end" or any(low.startswith(p.lower()) for p in SYSTEM_PREFIXES) or any(x in t for x in SYSTEM_SUBSTRINGS):
+        if WRAPUP_MARKER in t and not t.startswith("The call ended."):
+            return "drayden"  # the caller's own last words, relayed at wrap-up
+        return "system"
+    if not t:
+        return "unknown"
+    return "drayden"
+
+
+def classify_live(rec):
+    kind = rec.get("kind")
+    if kind == "end":
+        return "system"
+    return classify_text(rec.get("role"), rec.get("text"), kind)
+
+
+class UserTail:
+    """Trigger detector for the live-capture files: reads only the new complete lines of the newest
+    day file (its own cursor, separate from ingestion) and reports Drayden-originated ones."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.name = None
+        self.off = None
+        self.shed = 0
+
+    def _newest(self):
+        p = self.spec["path"]
+        try:
+            names = sorted(e.name for e in os.scandir(p) if e.is_file() and Path(e.name).match(self.spec.get("glob", "*")))
+        except OSError:
+            return None, None
+        if not names:
+            return None, None
+        try:
+            return names[-1], os.stat(Path(p) / names[-1]).st_size
+        except OSError:
+            return None, None
+
+    def baseline(self):
+        self.name, self.off = self._newest()
+
+    def poll(self):
+        name, size = self._newest()
+        if name is None:
+            return []
+        if name != self.name:
+            self.name, self.off = name, 0
+        if size < (self.off or 0):
+            self.off = 0
+        if size == self.off:
+            return []
+        hits = []
+        with open(Path(self.spec["path"]) / name, "rb") as f:
+            f.seek(self.off)
+            data = f.read(min(size - self.off, 1 << 20))
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return []
+        self.off += cut + 1
+        for line in data[: cut + 1].splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("type") != "item":
+                continue
+            who = classify_live(rec)
+            if who == "drayden":
+                hits.append(rec.get("entry_id") or "?")
+            elif who == "system":
+                self.shed += 1
+        return hits
+
+
+class UserIndex:
+    """Trigger detector for the search index: when the db or its WAL changes (a stat), it reads the
+    recent user-role rows (last recent_ms, default 2 min), read-only, and reports Drayden-originated
+    entry ids it has not seen before. Row ids are NOT used: the index rebuilds itself and re-inserts
+    rows with new ids. Iris's replies (assistant rows) and system-marked rows never trigger."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.seen = set()
+        self.sig = None
+        self.shed = 0
+        self.errors = 0
+        self.ready = False
+
+    def _sig(self):
+        out = []
+        for suffix in ("", "-wal"):
+            try:
+                st = os.stat(str(self.spec["path"]) + suffix)
+                out.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _rows(self):
+        import sqlite3  # local file only; read-only URI
+        con = sqlite3.connect(f"file:{self.spec['path']}?mode=ro", uri=True, timeout=1)
+        try:
+            q = "SELECT entry_id, role, body FROM messages WHERE role = 'user' AND timestamp_ms >= ?"
+            args = [int(time.time() * 1000) - int(self.spec.get("recent_ms", 120000))]
+            if self.spec.get("agent_id"):
+                q += " AND agent_id = ?"
+                args.append(self.spec["agent_id"])
+            return con.execute(q, args).fetchall()
+        finally:
+            con.close()
+
+    def baseline(self):
+        self.sig = self._sig()
+        try:
+            self.seen = {r[0] for r in self._rows()}  # already there at start: not a new turn
+            self.ready = True
+        except Exception:
+            self.ready = False
+            self.errors += 1
+
+    def poll(self):
+        sig = self._sig()
+        if sig == self.sig:
+            return []
+        self.sig = sig
+        if not self.ready:
+            self.baseline()
+            return []
+        try:
+            rows = self._rows()
+        except Exception:
+            self.errors += 1
+            return []
+        hits = []
+        for eid, role, body in rows:
+            if eid in self.seen:
+                continue
+            self.seen.add(eid)
+            who = classify_text(role, body)
+            if who == "drayden":
+                hits.append(eid)
+            elif who == "system":
+                self.shed += 1
+        if len(self.seen) > 5000:
+            self.seen = {r[0] for r in rows}
+        return hits
+
+
 def _sig(spec):
     p = spec["path"]
     try:
@@ -303,6 +474,8 @@ class Preemption:
         self._lock = threading.Lock()
         self.freezes = 0
         self.quiets = 0
+        self._detectors = {}
+        self._hit_ids = set()
 
     @property
     def sentinel(self):
@@ -314,10 +487,29 @@ class Preemption:
         cfg = self._cfg()
         now = self._clock()
         with self._lock:
-            sigs = {a["name"]: _sig(a) for a in cfg["paths"]["activity"]}
-            changed = []
-            if self._last is not None:
-                changed = [k for k, v in sigs.items() if self._last.get(k, v) != v]
+            first = self._last is None
+            sigs, changed = {}, []
+            for a in cfg["paths"]["activity"]:
+                mode = a.get("mode", "file")
+                if mode in ("user_lines", "user_index"):
+                    key = (a["name"], mode, str(a["path"]))
+                    det = self._detectors.get(key)
+                    if det is None:
+                        det = self._detectors[key] = (UserTail(a) if mode == "user_lines" else UserIndex(a))
+                        det.baseline()  # starting up (or a new detector) is not a turn
+                    else:
+                        # the same relay shows up in the index first and in live-capture ~10 s later:
+                        # an entry id counts as a trigger once
+                        new = [h for h in det.poll() if h not in self._hit_ids]
+                        if new:
+                            self._hit_ids.update(new)
+                            if len(self._hit_ids) > 2000:
+                                self._hit_ids = set(list(self._hit_ids)[-1000:])
+                            changed.append(a["name"])
+                    continue
+                sigs[a["name"]] = _sig(a)
+            if not first:
+                changed += [k for k, v in sigs.items() if self._last.get(k, v) != v]
             self._last = sigs
             if changed:
                 self.last_activity = now
@@ -350,6 +542,9 @@ class Preemption:
                 self._full.set() if mode == FULL else self._full.clear()
                 self._frozen.set() if mode == FROZEN else self._frozen.clear()
             return mode
+
+    def shed_count(self):
+        return sum(getattr(d, "shed", 0) for d in self._detectors.values())
 
     def is_frozen(self):
         return self._frozen.is_set()
@@ -400,6 +595,12 @@ def _fmt(t):
 def _clip(text, cap):
     text = text if isinstance(text, str) else ("" if text is None else str(text))
     return (text[:cap], True) if len(text) > cap else (text, False)
+
+
+def _count(work, who):
+    c = work.setdefault("ingested", {"drayden": 0, "iris": 0, "system_shed": 0, "unknown_shed": 0})
+    k = who if who in ("drayden", "iris") else ("system_shed" if who == "system" else "unknown_shed")
+    c[k] = c.get(k, 0) + 1
 
 
 def _live_files(d):
@@ -458,8 +659,12 @@ def ingest_live(work, cfg, pre, now, first_run, deadline=None):
                     continue
                 seen.add(eid)
                 live["seen_ids"].append(eid)
-                kind, role = rec.get("kind"), rec.get("role")
-                side = "iris" if role == "assistant" else ("drayden (relayed by the call agent)" if kind == "relay" else "call system")
+                kind = rec.get("kind")
+                who = classify_live(rec)
+                _count(work, who)
+                if who not in ("drayden", "iris"):
+                    continue  # system notices and unattributable lines are shed, not kept as turns
+                side = "iris" if who == "iris" else ("drayden (relayed by the call agent)" if kind == "relay" else "drayden (last words at wrap-up)")
                 text, trunc = _clip(rec.get("text"), cap)
                 t = _mst_epoch(rec.get("time")) or now
                 new_turns.append({"key": "live:" + eid, "source": "live-capture", "file": name, "call_id": rec.get("call_id"),
@@ -511,9 +716,13 @@ def ingest_calls(work, cfg, pre, now, first_run):
             pre.check()
             t = (turn.get("atMs") or data.get("startedAtMs") or now * 1000) / 1000.0
             spk = turn.get("speaker")
+            who = "drayden" if spk == "user" else ("iris" if spk == "assistant" else "system")
+            _count(work, who)
+            if who == "system":
+                continue
             text, trunc = _clip(turn.get("text"), cap)
             out.append({"key": f"call:{cid}:{turn.get('id')}", "source": "voice-call-file", "file": name, "call_id": cid,
-                        "t": t, "time": _fmt(t), "side": "drayden" if spk == "user" else ("iris" if spk == "assistant" else str(spk)),
+                        "t": t, "time": _fmt(t), "side": who,
                         "kind": "spoken", "text": text, "truncated": trunc})
         calls["seen"][name] = sig
     if complete:
@@ -697,6 +906,7 @@ def light_beat(state, cfg, guard=None, now=None):
     work = dict(state)
     work["live"] = copy.deepcopy(state["live"])
     work["window"] = dict(state["window"])
+    work["ingested"] = dict(state.get("ingested", {}))
     deadline = time.monotonic() + cfg["quiet_beat_budget_ms"] / 1000.0
     live = ingest_live(work, cfg, guard, now, False, deadline=deadline)
     for t in live:
@@ -717,6 +927,7 @@ def build_snapshot(state, cfg):
             "not_wired": True,
             "note": "Read-only perception window from the thinking box (v1 plumbing). Nothing reads this yet.",
             "window_order": "newest first",
+            "ingested_totals": state.get("ingested", {}),
             "counts": {"turns": len(w["turns"]), "summary_files": len(state["summaries"]), "raw_transcripts": len(w["raw_transcripts"])},
             "turns": [{k: t[k] for k in ("time", "side", "kind", "source", "call_id", "text", "truncated")} for t in w["turns"]],
             "summary_context": [{k: s.get(k) for k in ("name", "path", "modified", "size", "sha256", "excerpt_part", "excerpt", "missing")}
