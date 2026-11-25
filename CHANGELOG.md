@@ -1,0 +1,788 @@
+# Iris Project Version Notes
+
+## 2026-11-24, 10:22 AM to 10:41 AM MST: Project tree cleanup, part one (voice call 946137bc)
+
+
+**Backup taken first.** `/workspace/pre-reorg-backup-2026-11-24-1028.tar.gz` (984,355,478 bytes, sha256 30fd79a6…7284e22). It holds opentrain, voice-agent, companion-app, local-ai, voice-monitor, and iris-project. Its listing was verified: the file counts match the disk (10,035 entries). Pre-edit copies of every edited file are in `/workspace/tree-cleanup-2026-11-24/pre-edit-copies/`.
+
+### Changes
+
+1. **Root renamed.** `/workspace/opentrain` became `/workspace/iris`, as a same-disk rename at 10:31 AM MST. A compatibility link, `/workspace/opentrain -> /workspace/iris`, was created in the same command.
+   - Reason: the live call's close-out watcher (pid 1301993), the hangup scripts, the routines, the memory notes, and the PC-side instructions all use `/workspace/opentrain/...`, and none of them could be changed mid-call. The watcher kept ticking after the rename (its log shows flags at 10:32, 10:35, and 10:38).
+   - Reason: they are not part of the project.
+4. **`apps/` folder of links** to the sibling project folders, so the tree shows the whole project: voice-agent, companion-app (IrisCall), local-ai, voice-monitor, single-instance-ai, agent-container, and grokbot-call-capture.
+   - Reason: voice-monitor is running live, and companion-app holds IrisCall (priority one). Moving either of them mid-call was not safe. The links leave them where they are.
+5. **Path strings updated** from `/workspace/opentrain` to `/workspace/iris`: 370 replacements in 135 files: 101 code and script files (96 .py, 5 .sh), 9 config and state JSON files, 10 files of the anti-interruption-toggle .venv (activate scripts, pip and pytest launchers, pyvenv.cfg), and 15 job READMEs. Two more were in `/workspace/voice-agent/src/voice_agent/scaffold_toggle.py`.
+   - The per-file list, with before and after hashes, is in `reviews/tree-cleanup-2026-11-24/path_edits.json`.
+   - `ai-memory/self_heal_tracked.json` was updated too. Reason: `self_heal_log.py` resolves real paths, so after the rename its old `/workspace/opentrain` keys would no longer match.
+6. **One edit reverted:** `jobs/memory-provenance/test_provenance.py`.
+   - Reason: its hash is pinned in `jobs/multi-instance/foundation/ORIGINAL_SHA256.txt`, and the path edit made the multi-instance suite fail. After the revert, that suite passes again. The file's old path still resolves through the link.
+
+### Deliberately not changed (they still say `/workspace/opentrain` and work through the link)
+
+- **`core_gate.py` and `ai-memory/core_files_manifest.json`.**
+  - Reason: these are the core-file gate and its hash records. They should change together, and only with Drayden's agreement. `core_gate.py check` still passes (7 of 7 box hashes match).
+- **Memory and identity files, HOT files, `pointers.json`, raw transcripts, `SUMMARIES.md`, close-out buffers (including the live 946137bc buffer), reports, logs, test results, backups, mirrors (iris-context/mirror, iris-portable, icloud-staging), self-heal staging snapshots, and the PC staging folders (pc, pc-new, pending-pc).**
+  - Reason: these are history or records, or they must stay at parity with the PC.
+
+### Tests (every suite, scaffold toggle at 1 and at 0, before and after the move)
+
+The results are identical before and after the move in both toggle positions: the same counts and the same failing test names.
+
+- Toggle 1: 1,620 run, 9 fail, 0 errors.
+- Toggle 0: 1,620 run, 97 fail, 5 errors.
+
+The move caused no failure. All the failures were there before it (decisions 4 and 5 from the code review, the scaffold toggle positions, and continuity T-4). Full details are in `reviews/Tree_Cleanup_2026-11-24.md`.
+
+## 2026-11-24, 10:47 AM to 10:50 AM MST: Core gate moved; iris_snapshot.py retired (voice call 946137bc)
+
+**Approval.** Drayden approved both items, spoken OK on voice call 946137bc at 10:47 AM MST.
+
+### 1. Core-file gate moved to /workspace/iris
+
+**Purpose.** The gate that protects the core identity files now points at the real project root, `/workspace/iris`. It no longer depends on the `/workspace/opentrain` link. Without this move, removing the link would have made `self_heal_log.py` and `jobs/self-heal/selfheal.py` stop recognising the core files as core, so self-heal could have written to them without the gate.
+
+**Changes**
+- `core_gate.py`: 2 lines changed (44 `MEMORY`, 61 deliverables copy path).
+- `ai-memory/core_files_manifest.json`: 7 path strings changed.
+- No hash changes. `init-manifest --force` was not used. Before and after the edit, the manifest's hashes and `generated_at` are identical.
+- A note was appended to `ai-memory/core_change_log.md`.
+
+**Backups.** `core_gate.py.backup-2026-11-24-1047-pre-gate-move` and `ai-memory/core_files_manifest.json.backup-2026-11-24-1047-pre-gate-move`.
+
+**Verification**
+- `core_gate.py check`: PASS, 7 box hashes match the manifest.
+- `archive_call.py core-check`: PASS.
+- Core recognition: `self_heal_log.is_core` and `selfheal.is_core` both return core for all 7 core paths under `/workspace/iris`, and non-core for `hot_tables.py`. The gate matches the new paths by plain string comparison, so it no longer needs the link.
+- Tests: all 22 suites in both scaffold positions match the baseline exactly. Toggle 1: 1,620 run, 9 fail, 0 errors. Toggle 0: 1,620 run, 97 fail, 5 errors. The top-level tests pass 153 of 153, self-heal passes 21 of 21, and continuity passes 11 of 12 (the T-4 failure, already known).
+- Self-heal log:
+  - `core_gate.py` acknowledged as SH-20261124-001.
+  - The earlier path edit to `jobs/base-agent/self_heal_log.py` acknowledged as SH-20261124-002.
+  - Chain OK (11 entries).
+  - Still flagged, as before today and not part of this work: `archive_call.py`, `interruption_pass.py`, `pinned_layer.py`.
+
+### 2. iris_snapshot.py retired (kept, not deleted)
+
+**Why it was used.** It was created on October 23, 2026 (call fd39d325) as the rolling backup for OneDrive `Iris_Context`. It rebuilt `iris-context/Iris_Master_Context.txt`, appended to `Iris_Change_Log.txt`, and staged redacted mirror copies in `iris-context/mirror/` for manual upload.
+
+**Why it was pulled**
+- It has been inactive since October 23. The two November 17 log entries were accidental `--help` runs.
+- The systems inventory of November 13 marked it MERGE.
+
+**Change.** A guard was added after the imports, plus a check at the start of `main()`. Any run, including `--help` or an import followed by `main()`, prints a retired notice and exits with code 0 without writing anything. This was verified: no file under `iris-context/` changed. The rest of the code is unchanged, so the feature can be revived by setting `RETIRED = False`.
+
+**Backup.** `iris_snapshot.py.backup-2026-11-24-1047-pre-retire.txt`. It is named `.txt` so a `*.py` glob does not treat it as live code (code review S-4).
+
+### 3. For Drayden's awareness (not touched)
+
+
+## 2026-11-24, 11:02 AM to 11:09 AM MST: Project-root constant, paths.py (code review Stage 2, voice call 946137bc)
+
+**Purpose.** Scripts named the project folder by its literal path, so every folder move meant editing hundreds of lines (this morning's move edited 370). This change adds one file, `paths.py`, that holds the project root, and converts the safe group of scripts to read the root from it. Drayden approved this on voice call 946137bc at 10:58 AM MST. The Git half of Stage 2 stays deferred under decision D-01, so no Git work was done.
+
+**Terms.**
+- *Project root* is the folder that holds the Iris project, today `/workspace/iris`. The old name `/workspace/opentrain` is a symlink (a pointer) to it.
+- *Hard-coded root* means a script that spells out `/workspace/iris` or `/workspace/opentrain` in a string its code uses, rather than asking `paths.py`.
+- *Scaffold positions* are the two settings of `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` (1 and 0). Every suite run here was done in both.
+
+### What paths.py holds
+- `PROJECT_ROOT` is the folder that contains `paths.py`, resolved through symlinks, so it reads `/workspace/iris` whether a script is reached by the new or the old name. It is computed, not typed in, so a later move needs no edit at all.
+- `IRIS_PROJECT_ROOT`, when set to a non-empty path, overrides the root. This lets a test point scripts at a scratch copy. An empty value is ignored.
+- `AI_MEMORY`, `TRANSCRIPTS`, `HOT` and `JOBS` are derived from the root, because many scripts share those folders.
+
+### How a script loads it, and why
+- A script in the project's top folder adds its own folder to the import path and runs `from paths import PROJECT_ROOT`. This is the pattern `archive_call.py` already uses for its neighbours.
+```
+import importlib.util as _ilu, pathlib as _pl
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+```
+- There is no fallback to the old literal path. If `paths.py` cannot be found, the script stops with an error, because a silent fallback would bring the hard-coded root back.
+
+### Batches (every edited file was backed up first as `<file>.backup-2026-11-24-<HHMM>-pre-paths`)
+3. Six test files: `tests/test_epicenter.py`, `tests/test_hot_overflow.py`, `tests/test_perception_split.py`, `jobs/bug-003-silence/tests/test_playback_watch.py`, `jobs/self-heal/tests/test_selfheal.py`, `jobs/anti-interruption-toggle/tests/test_scaffold_toggle.py`.
+
+In every converted file, docstrings, comments and prose text (for example the wording inside a generated PDF) were left as written, because they describe the system rather than locate files.
+
+### Counts (live Python, same scan before and after)
+- Before: 286 occurrences in 109 files (224 in code strings, 58 in docstrings, 4 in comments).
+- After, not counting the two new files: 229 occurrences in 82 files (167 code, 58 docstring, 4 comment). 57 code occurrences were removed and 27 files no longer name the root at all. The new files add 6 on purpose (the `paths.py` docstring, and tests that compare against the old literal and the symlink).
+- Shell scripts were not converted, by design: 7 files, 10 occurrences (2 of them still say `/workspace/opentrain`). Documentation files were not touched.
+
+### Left for a later batch, after the call (and why)
+- The call-start and hangup path, because a call is live and its hangup depends on these scripts: `archive_call.py`, `post_interaction_capture.py`, `observable_log.py`, `epicenter.py`, `hot_tables.py`, `context_map.py`, `ai-memory/build_digest.py` and `digest_lib/perception_flag.py`, `perception/`, `jobs/continuity/`, `jobs/freshness-gate/`, `jobs/closeout-buffer/`, `jobs/call-start-watcher/`, and `jobs/self-heal/selfheal.py` (27 files, 81 code occurrences).
+- The live voice loop, because nothing is changed there without a discussion: `jobs/base-agent/` and the toggle copy in `jobs/anti-interruption-toggle/src/` (8 files, 11 code occurrences). `/workspace/voice-agent`, `/workspace/voice-monitor` and IrisCall were not touched.
+
+### Tests
+- Baseline (before any edit, all 22 suites): toggle 1, 1,620 run, 9 fail, 0 errors; toggle 0, 1,620 run, 97 fail, 5 errors. This matches the earlier summaries.
+- After each batch, the affected suites were rerun in both positions with no new failure. After the last batch, all 22 suites were run in both positions: toggle 1, 1,629 run, 9 fail, 0 errors; toggle 0, 1,629 run, 97 fail, 5 errors. The failing tests are exactly the same ones as in the baseline. The 9 extra tests are the new `tests/test_paths.py`.
+- Logs, the edit ledger (every file and its backup), and the before and after scans are in `reviews/paths-constant-2026-11-24/`.
+
+## 2026-11-24, 11:28 AM to 11:29 AM MST: Scattered-backups archive built and verified; __pycache__ folders removed (voice call 946137bc)
+
+**Approval.** Drayden approved two steps, spoken OK on voice call 946137bc at 11:26 AM MST, November 24, 2026: (1) build and verify the archive named in the Backup Cleanup Plan, without removing any originals; (2) delete the `__pycache__` folders listed in `delete_pycache.csv`. The special exception for `iris_snapshot.backup-2026-10-23-1354.py` was not approved and was not included.
+
+**Purpose.** Put the 673 files proposed for ARCHIVE into one dated, verified `tar.gz`, and clear regenerable bytecode caches, so that the later decision to remove the ARCHIVE originals can be made against a checked copy.
+
+### 1. Archive (originals left in place)
+
+- File: `/workspace/iris/backups/iris-scattered-backups-archive-2026-11-24.tar.gz`
+- Size: 16,040,088 bytes (15.3 MB). Uncompressed payload: 27,337,862 bytes (26.1 MB).
+- Members: 673 files, 0 directories or other entries. Member paths are relative to `/` (for example `workspace/iris/...`, `workspace/companion-app/...`, `workspace/voice-monitor/...`). Restore with `tar -xzf <archive> -C /`.
+- sha256: `b3e729361b7fd81e9ee2e1854b79b856835b8df106f7583168ab711322168ed0`
+- Checksum file: `/workspace/iris/backups/iris-scattered-backups-archive-2026-11-24.tar.gz.sha256` (a copy is also in `reviews/backup-inventory-2026-11-24/`).
+- Manifest: `reviews/backup-inventory-2026-11-24/archive_manifest.csv`
+
+**Pre-check.** Each of the 673 paths in `archive.csv` still existed and still matched the inventory size and sha256. Drift: none. The unapproved `iris_snapshot.backup-2026-10-23-1354.py` was not in the list and remains in place at the project root.
+
+**Verification.** The archive was listed (673 file members, none missing or extra), extracted into a temporary directory under `/tmp`, and every extracted member's sha256 was compared with the original file. All 673 matched. The temporary directory was then deleted. After the build, all 673 originals were still present and still matched the inventory hashes.
+
+### 2. __pycache__ folders removed
+
+The 136 folders listed in `delete_pycache.csv` were re-listed first. All 136 were real directories named exactly `__pycache__`. None were skipped. They were deleted as folders only. No process was killed or restarted.
+
+- Removed: 136 folders, 1,181 files, 16,033,520 bytes (15.3 MB).
+- After the deletion, none of the 136 listed paths remained.
+- Report: `reviews/backup-inventory-2026-11-24/pycache_deletion_report.csv`
+
+### Tests
+
+The top-level suite, `python3 -B -m unittest discover -s tests -p "test_*.py"` from `/workspace/iris`, was run once in each scaffold position after the deletion (with `XAI_API_KEY` and `BASE_AGENT_BETA_LIVE_SMOKE` unset). Nothing broke.
+
+- Toggle 1: 162 run, 0 fail, 0 errors, OK (6.572s).
+- Toggle 0: 162 run, 0 fail, 0 errors, OK (6.123s).
+
+The 162 tests are the previous 153 plus the 9 tests in `tests/test_paths.py` added earlier today. Logs are in `reviews/backup-inventory-2026-11-24/tests-after-pycache/`.
+
+### Not done
+
+
+## 2026-11-24, 11:41 AM MST: provenance.py documented as parked, not retired (code review Stage 6, voice call 946137bc)
+
+**Purpose.** Stage 6 asks that each retired or duplicate item be decided and its reason recorded. This entry records the decision for the two copies of `provenance.py`. It is a notes-only change; no code was edited.
+
+- **History.** `provenance.py` was built on November 18, 2026 to capture a behavior in code: tracking where each piece of data came from.
+- **Drayden's assessment.** The noticing behavior it tried to capture now happens on its own, through better awareness, so it is not used in the live path.
+- **Why it is kept.** It is the foundation of the multi-instance prototype and of the Android window, so it is parked, not retired.
+- **Duplicates.** The two copies (`jobs/memory-provenance/` and `jobs/multi-instance/foundation/`) are identical, and one will be folded into a shared copy during later multi-instance or Android work.
+- **Recorded in.** D-06 in `reviews/Code_Review_Decisions_2026-11-24.md`, and a dated note in `jobs/multi-instance/ARCHITECTURE.md`. `PROVENANCE_DESIGN.md` was deliberately left unedited, because its hash is pinned in `foundation/ORIGINAL_SHA256.txt` and an edit would fail the multi-instance tests. Backups `.backup-2026-11-24-1141`.
+
+## 2026-11-24, 11:31 AM to 11:45 AM MST: Stage 1, "Make the tests honest" (code review Stage 1, voice call 946137bc)
+
+**Approval.** Drayden approved Stage 1 of the Code Review Roadmap on voice call 946137bc at 11:31 AM MST, together with decisions D-04 and D-05 (reviews/Code_Review_Decisions_2026-11-24.md).
+
+**Purpose.** A failing test suite cannot prove that a later change broke nothing. Stage 1 removes failures that came from out-of-date tests, not from faults in the code, so that the suites can be used as evidence for the stages that follow. Only test files were changed. No behavior, configuration, or source file was edited, and no process was stopped or restarted.
+
+**Terms.**
+- *Scaffold position:* the setting of the anti-interruption scaffold toggle during a test run, set with `ANTI_INTERRUPTION_SCAFFOLD_ENABLED=1` (on) or `=0` (off).
+- *Allow-list:* a named exception to the forbidden-strings test.
+
+### Backups (taken before each edit)
+
+- `jobs/base-agent-beta/tests/test_job_budget.py.backup-2026-11-24-1132-pre-stage1`
+- `jobs/base-agent-beta/tests/test_phase1.py.backup-2026-11-24-1132-pre-stage1`
+- `jobs/continuity/tests/test_continuity.py.backup-2026-11-24-1138-pre-stage1`
+- `CHANGELOG.md.backup-2026-11-24-1142-pre-stage1` and `reviews/Code_Review_Decisions_2026-11-24.md.backup-2026-11-24-1142-pre-stage1`
+
+### Changes
+
+2. **D-05, job-budget tests** (`jobs/base-agent-beta/tests/test_job_budget.py`, lines 68 to 98). The configuration check now expects the budget on, with step caps 12 and 16 (lines 77 to 79). The module's built-in defaults are still checked as built (off). `test_off_by_default_does_not_close_or_write_a_packet` became `test_on_by_default_budget_is_running` (lines 81 to 88) and `test_off_when_disabled_does_not_close_or_write_a_packet` (lines 90 onward), which keeps the original off-position checks, so the setting stays tested in both positions. Reason: Drayden's direction to match the current configuration.
+3. **Continuity date dependence** (`jobs/continuity/tests/test_continuity.py`, lines 166 to 175, in `test_add_bump_render_and_caps`). *Root cause:* the test added a memory dated 2026-11-16 11:57 PM MST and then ran `memory_weight.py render`, which always measures distance from the current time and has no `--at` option. Distance is calls/3 + days/7, and the fixture holds one call after that date. Distance therefore reached 1.0 at about 2026-11-21 5:00 PM MST (calculated: 0.994 at 3:00 PM, 1.006 at 5:00 PM). From then on the memory rendered as a gist, not verbatim, and the verbatim check failed by date alone. The code behaves as designed. *Fix:* the memory's time is now set one hour before the run. Reason: the cause lay entirely in the test, and the change keeps the test's intent (a recent, high-importance memory renders verbatim).
+
+### Tests (all 22 suites, `reviews/tree-cleanup-2026-11-24/run_suites.py`, both scaffold positions)
+
+| Position | Before (latest baseline) | After Stage 1 |
+|---|---|---|
+| On (1) | 1,629 run, 9 fail, 0 errors | 1,630 run, 5 fail, 0 errors |
+| Off (0) | 1,629 run, 97 fail, 5 errors | 1,630 run, 93 fail, 5 errors |
+
+One test was added (the off-position job-budget test). Four failures were resolved in each position: the two job-budget tests, the forbidden-strings test, and the continuity test. No new failure appeared. Logs: `reviews/stage1-honest-tests-2026-11-24/` (the first pass, before the continuity fix) and `reviews/stage1-honest-tests-2026-11-24/final/`.
+
+### Remaining failures (not fixed; outside the approved scope)
+
+- **Off (93 fail, 5 errors), by class:**
+  - *Environment:* none found.
+- **Proposed fixes (not applied):**
+  1. Mark the scaffold-feature tests as on-position tests, by pinning `ANTI_INTERRUPTION_SCAFFOLD_ENABLED=1` in those test classes, and add short off-position tests that check the plain behavior instead.
+  3. Run the conduct evaluations with the scaffold pinned on, since they score the scaffold, and add an off-position profile.
+
+### Related finding (recorded, not acted on)
+
+
+### Not changed
+
+
+## 2026-11-24, 11:47 AM MST: Standing behavior decision D-08, plain failure message always on (voice call 946137bc)
+
+**Purpose.** This entry records a behavior decision so that future changes respect it. No code was changed.
+
+- **Decision (Drayden).** When the model fails, the agent always returns the plain "something went wrong" message instead of an empty reply, even with the anti-interruption scaffold off. It applies across all suites and agents.
+- **Status.** Recorded in D-08 of `reviews/Code_Review_Decisions_2026-11-24.md`. The `conduct.py` source fix and the test confirmation in both positions are pending as a separate approved batch. Backups `.backup-2026-11-24-1147`.
+
+## 2026-11-24, 11:48 AM MST: D-09, budget-cap status mismatch archived as historical (voice call 946137bc)
+
+**Purpose.** This entry keeps a complete record of a known inconsistency so it is not rediscovered as a new fault. No code was changed.
+
+- **Status.** Archived as historical, non-urgent legacy, in D-09 of `reviews/Code_Review_Decisions_2026-11-24.md`. Both copies are left as they are. Backups `.backup-2026-11-24-1148b`.
+
+## 2026-11-24, 11:49 AM to 11:52 AM MST: D-10, streaming-asr-research filed and removed (code review Stage 6, voice call 946137bc)
+
+**Purpose.** The November 18 streaming ASR research write-up is kept as a historical note in the research layer, and the leftover folder is removed, so the upcoming audio tone and quality work starts from a clean slate for this item.
+
+**What the research was.** The report, written about 9:50 PM MST on November 18, 2026, during voice call c772f89e, compared streaming speech-to-text options meant to replace the PC capture's faster-whisper `base.en` CPU worker, which lagged the spoken log by about twenty seconds because recognition waited on queued clips. It recommended trying xAI `grok-voice-transcribe-2.0` first, with Deepgram Nova-3 as the best cloud alternative and sherpa-onnx streaming Zipformer as the best local fallback. The work was research only; nothing was installed or wired into the live path.
+
+**Reason (Drayden).** The idea went nowhere because processing audio on Iris's machine (the box) trumps the streaming-ASR approach.
+
+
+**Archive and restore.** The folder is fully inside `/workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz` (sha256 a581dca9b847d8c088a3b98b63e33eafb3218a969fc0a59359340dad67169e61). Both files were re-hashed against the archive members and matched. Restore: `tar --absolute-names -xzf /workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz /workspace/streaming-asr-research`.
+
+**Folder removed.** `/workspace/streaming-asr-research` was removed at 11:52:46 AM MST, America/Phoenix. No test suite referenced the folder. The other five Stage 6 leftovers were left in place. Backups of the decision file and this changelog: `.backup-2026-11-24-1152`. The document-layer manifest backup is `reviews/OneDrive_Document_Layer_2026-11-24.md.backup-2026-11-24-1151`.
+
+## 2026-11-24, 11:48 AM to 11:53 AM MST: Archived backup originals removed (voice call 946137bc)
+
+**Approval.** Drayden gave the second OK on voice call 946137bc at 11:45 AM MST, November 24, 2026, to remove the 673 original files that had already been packed and verified in `/workspace/iris/backups/iris-scattered-backups-archive-2026-11-24.tar.gz`.
+
+**Pre-check.** The archive's sha256 was recomputed and matched `b3e729361b7fd81e9ee2e1854b79b856835b8df106f7583168ab711322168ed0` as recorded at the earlier verification. Each of the 673 originals was then compared with the hash of the corresponding archived member. `lsof` is not installed on this machine; open files were checked through `/proc/*/fd` and `fuser`. No original was missing, changed, or held open by a running process.
+
+**Removal.** 673 files were deleted, 0 were skipped, and 27,337,862 bytes (26.1 MB) were freed. Only regular files on the 673-member list whose current hash matched the archived member were removed. The archive itself was left in place and still has the same sha256. No directories were removed: the plan did not list backup-only folders as directory units to remove. New November 24 safety copies (`*-pre-stage1`, `*-1141`, and `*-pre-paths`) were not in the list and remain on disk. `iris_snapshot.backup-2026-10-23-1354.py` was not in the list and remains at the project root. Voice-monitor (pid 2026) and the live close-out watcher (pid 1301993) were not signalled and kept running.
+
+**Restore spot-check.** Five members, chosen with seed 20261124, were extracted into `/tmp/restore-check`. All five restored hashes matched the archive. The originals of those five were already gone, as expected. The scratch directory was then removed.
+
+**Tests.** The top-level suite and all 22 suites (`reviews/tree-cleanup-2026-11-24/run_suites.py`) were run in both scaffold positions through the `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` environment override. The live configuration was not edited. The results match Stage 1 exactly.
+
+- Top-level tests, toggle 1: 162 run, OK.
+- Top-level tests, toggle 0: 162 run, OK.
+- All 22 suites, toggle 1 (on): 1,630 run, 5 fail, 0 errors, 2 skipped. Same totals and the same failing tests as Stage 1.
+- All 22 suites, toggle 0 (off): 1,630 run, 93 fail, 5 errors, 2 skipped. Same totals and the same failing tests as Stage 1.
+
+**Ledger.** `reviews/backup-inventory-2026-11-24/originals_removed_2026-11-24.csv` records every path, size, sha256, and the deleted-or-skipped reason. Test logs are in `reviews/backup-inventory-2026-11-24/tests-after-originals-removed/`.
+
+## 2026-11-24, 11:51 AM to 11:56 AM MST: D-11, call_context.py copies consolidated (code review Stage 6, option A, voice call 946137bc)
+
+**Approval.** Drayden approved option A at 11:51 AM MST, November 24, 2026, on voice call 946137bc, and gave discretion to keep whatever captures fully and is most efficient for Iris's operation. The audit is `reviews/Call_Context_Copies_Audit_2026-11-24.md`.
+
+**History (recorded at Drayden's direction).** The script began as a two-hour wall-clock window, then became a size cap (about 100 KB of the most recent spoken text), then gained a lean start view on November 13, 2026. The near-field digest was approved on November 14 as the call-start stand-in, and on November 18 that digest was moved to Iris's computer (the box).
+
+**Kept.** `ai-memory/digest_lib/call_context.py` is the single canonical copy on the box (18,882 bytes, sha256 42f090f236b288f28e38bc747b8e8cb31b8caedf508dd83f095e836523172ef8). Its code was not changed. `build_digest.py` still imports it.
+
+**Changed.** Import paths only, after backups:
+- `tests/test_perception_split.py` now loads `ai-memory/digest_lib` instead of `pc-new`. Backup: `tests/test_perception_split.py.backup-2026-11-24-1152-pre-call-context-retarget`.
+- `jobs/context-regression/test-2026-11-18/build/simulate_start.py` was retargeted the same way. Backup: `jobs/context-regression/test-2026-11-18/build/simulate_start.py.backup-2026-11-24-1152-pre-call-context-retarget`.
+
+**Archived, then removed.** `/workspace/iris/backups/call-context-copies-archive-2026-11-24.tar.gz` (6,374 bytes, sha256 fd8051f13f2466ef5c6a78f544535af847d20986a1c180a5b4a2c8284f671b93; checksum file beside it). Members: `pc-new/call_context.py` and `jobs/canonical-move/pc-src/call_context.py`, each verified by hash against the original (same sha256 as digest_lib) before the originals were removed. The two folders were kept, because they still hold other referenced files. Restore: `tar -xzf /workspace/iris/backups/call-context-copies-archive-2026-11-24.tar.gz -C /workspace/iris`.
+
+**References.** No live code or runner still points at the removed files. The historical path-edit ledger `reviews/paths-constant-2026-11-24/batch3.py` still mentions the old `pc-new` import and was left unchanged.
+
+**Fourth fork, read-only.** `/workspace/grokbot-call-capture/call_context.py` was not changed and was not copied to or from the PC. Diff against digest_lib: the only difference is the November 13 start-view feature (no `start` command, no `hot_window_start.txt`; `write_hot_window` writes only the 100 KB window). Parser, size cap, search, and lookup match. That fork is the box snapshot of the PC capture tool that rebuilds the 100 KB hot window at call start and handles older-speech search.
+
+**Tests.** `tests.test_perception_split`: 13 run, OK. Full suites in both scaffold positions (`reviews/tree-cleanup-2026-11-24/run_suites.py`, `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` override only; live configuration not edited). Logs: `reviews/call-context-retarget-2026-11-24/`.
+- Toggle 0 (off), 11:55:05 to 11:56:00 AM MST: 1,609 run, 93 fail, 5 errors, 2 skipped. The 21-test drop is a separate cause: another executor removed `/workspace/iris/jobs/bug-003-silence` after the on-position run (present at 11:55:05 AM MST, gone at 11:56:00 AM MST; runner: `NOT RUN: [Errno 2] No such file or directory`). Fail and error counts otherwise match the baseline (93 fail, 5 errors). This work added no new failures. Top-level tests (162) passed in both positions.
+
+**Recorded in.** D-11 in `reviews/Code_Review_Decisions_2026-11-24.md`. Backups of the decision file and this changelog: `.backup-2026-11-24-1157-pre-d11`. IrisCall, the live voice loop, and the grokbot-call-capture fork were not touched.
+
+## 2026-11-24, 11:50 AM to 11:58 AM MST: D-12, bug-003-silence filed and removed (code review Stage 6, voice call 946137bc)
+
+**Purpose.** The BUG-003 playback-confirmation and silence-watchdog notes are kept as historical research documents, and both leftover folders are removed, so this Stage 6 item no longer sits in the live tree or in the official test runner.
+
+**What it was.** The job was staged on November 18, 2026, after call ab077de1, when a queued vault search result never became speech and a long Bot silence ran through his check-ins. It could flag that case and write a recommendation only. It was never wired into the live voice loop and was never started on the PC. The pending-PC copy was not pushed.
+
+**Reason (Drayden).** We've evolved past the silence-capture strategies from that era and have different approaches now.
+
+
+**Archive and restore.** Both folders are inside `/workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz` (sha256 a581dca9b847d8c088a3b98b63e33eafb3218a969fc0a59359340dad67169e61). All 13 regular source, note, test, and test-result files were re-hashed against the archive members and matched. Restore: `tar --absolute-names -xzf /workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz /workspace/iris/jobs/bug-003-silence /workspace/iris/pending-pc/bug-003-silence`.
+
+**Runners.** Official runner going forward: `reviews/tree-cleanup-2026-11-24/run_suites.py` (the Stage 1 runner). The suite line was removed after backup `run_suites.py.backup-2026-11-24-1155-pre-d11`. Historical runners `/workspace/tree-cleanup-2026-11-24/run_suites.py` and `reviews/paths-constant-2026-11-24/run_suites_subset.py` were left in place with the suite line commented and a dated note. Logs were not rewritten.
+
+**Folders removed.** `/workspace/iris/jobs/bug-003-silence` and `/workspace/iris/pending-pc/bug-003-silence` were removed at 11:55:18 AM MST, America/Phoenix.
+
+**Tests.** Official suites, both scaffold positions, environment override only. Logs: `reviews/stage6-bug003-removed-2026-11-24/`.
+- On: 1,609 run, 5 fail, 0 errors, 2 skipped (Stage 1 was 1,630 run, 5 fail).
+- Off: 1,609 run, 93 fail, 5 errors, 2 skipped (Stage 1 was 1,630 run, 93 fail, 5 errors).
+The 21-test drop is the removed bug-003 suite, which had passed in Stage 1. Failure counts are unchanged. Backups of the decision file and this changelog: `.backup-2026-11-24-1158`. The document-layer manifest backup is `reviews/OneDrive_Document_Layer_2026-11-24.md.backup-2026-11-24-1154`.
+
+## 2026-11-24, 12:04 PM to 12:09 PM MST: D-13, asr-box, audio-pipe, and opus-capture filed and removed (code review Stage 6, chat)
+
+**Purpose.** Three Stage 6 audio-pipeline leftovers that were not on the live path are kept as historical research notes and removed from the tree, so the upcoming audio tone and quality work starts from a clean slate for these items. `/workspace/silence-threshold` was left in place, because the scaffold toggle tests still depend on it.
+
+**What they were.** `asr-box` (November 18, 2026) was a box-only sherpa-onnx streaming recognizer, step one of a planned audio pipe. `audio-pipe` (November 18, 2026, voice call c772f89e) was the later PC-to-box live speech-to-text pipe; it last ran on November 20 and was not used for this call. `opus-capture` (November 15, 2026, voice call 76887a7d) was Phase 1 raw Opus capture, built and tested offline and never made active.
+
+**Reason (Drayden).** On the 12:04 PM MST chat he said "Yes, on the whole thing," approving these remaining leftovers except silence-threshold. The earlier Stage 6 direction on voice call 946137bc was to keep only what is currently in use for the live audio path, because the audio tone and quality build starts from a clean slate.
+
+
+**Archive and restore.** All three folders are inside `/workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz` (sha256 a581dca9b847d8c088a3b98b63e33eafb3218a969fc0a59359340dad67169e61). All 2,786 regular files and four venv symlinks were re-hashed against the archive members and matched. Restore: `tar --absolute-names -xzf /workspace/iris/backups/audio-pipeline-leftovers-archive-2026-11-24.tar.gz /workspace/asr-box /workspace/audio-pipe /workspace/opus-capture`.
+
+**Folders removed.** `/workspace/asr-box`, `/workspace/audio-pipe`, and `/workspace/opus-capture` were removed at 12:07:25 PM MST, America/Phoenix. `/workspace/silence-threshold` was not removed. call-start-watcher was not edited.
+
+**Tests.** Official suites, both scaffold positions, environment override only. Logs: `reviews/stage6-audio-leftovers-removed-2026-11-24/`.
+- On: 1,609 run, 5 fail, 0 errors, 2 skipped.
+- Off: 1,609 run, 93 fail, 5 errors, 2 skipped.
+These totals match the post-D-12 baseline exactly. The anti-interruption-toggle suite still passed. No new failure appeared. Backups of the decision file and this changelog: `.backup-2026-11-24-1209`. The document-layer manifest backup is `reviews/OneDrive_Document_Layer_2026-11-24.md.backup-2026-11-24-1206`.
+
+## 2026-11-24, 1:02 PM to 1:05 PM MST: Usage study filed as historical research (voice call 870460f1)
+
+**Purpose.** The November 17 usage study is kept as historical study material for the future usage system design. It is not part of the code review.
+
+**Reason (Drayden).** On this call, at about 1:02 PM MST, he said the scheduled-pull decision is dropped: this has nothing to do with the code review and will be used later as reference when designing the whole usage system.
+
+**What was filed.** The November 17, 2026 study, built from Cursor / Grok CSV exports covering 1–17 November 2026. Its headline finding is that inferred strict conversation accounted for 2.0% of event tokens in that window. Today's usage-CSV automation research note is filed beside it as a companion reference, not as an approved pull or routine.
+
+
+**Email check.** All three files were scanned before upload; none contained an email address. Raw usage CSVs were not copied into the bucket and were not uploaded; they remain on this computer only.
+
+**No OneDrive deletes or moves.** A backup of the document-layer manifest was taken first: `reviews/OneDrive_Document_Layer_2026-11-24.md.backup-2026-11-24-1305`. Changelog backup: `CHANGELOG.md.backup-2026-11-24-1305`.
+
+## 2026-11-24, 1:02 PM to 1:08 PM MST: D-08, plain failure message always on (voice call 870460f1)
+
+**Approval.** Drayden approved the fix on voice call 870460f1 at 1:01 PM MST, on Iris's recommendation (decision D-08 in reviews/Code_Review_Decisions_2026-11-24.md).
+
+**Purpose.** When the model fails, the agent must give the plain "something went wrong" statement instead of an empty reply, whether the anti-interruption scaffold is on or off. Before this change, the statement came only through the scaffold's stall rule, so turning the scaffold off left the user with silence after a model failure or a hard budget cap.
+
+**Terms.**
+- *Plain failure statement:* the one-sentence-per-part message "State: … Cause: … Corrective actions: … Stand-by: …", in which the cause is stated only with evidence and is otherwise "unknown."
+- *Stall rule extras:* the scaffold features that stay off with the scaffold: one statement per stall with repeat suppression, and the check for looping reassurance.
+
+### Backups (taken first)
+
+- `jobs/base-agent-beta/backups/d08-2026-11-24-1302/conduct.py`
+- Both match the pre-edit file (sha256 d6b830a0…). They were placed in the backups folders, not beside the source, so that no extra file sits inside either package.
+- `CHANGELOG.md.backup-2026-11-24-1306-pre-d08` and `reviews/Code_Review_Decisions_2026-11-24.md.backup-2026-11-24-1306-pre-d08`
+
+### Change (the same in both files; 18 lines added, none removed)
+
+- `conduct.py`, after line 290: a constant `PLAIN_FAILURE_STALLS = ("model-", "job-budget-")`, which names the stall ids used by the two failure paths in `loop.py` (`_model_failed` and the hard budget cap).
+- `conduct.py`, `Conduct.stall`, scaffold-off branch (new lines 569 to 582): for those stall ids only, the plain failure statement is composed in the same format as before and logged under the existing `stall_statement` action, with `scaffold="off"`. The no-interrupt core still applies: if the user is mid-turn, the statement is held as an active fault and not spoken. Every other stall still logs `stall_rule_disabled` and returns nothing when the scaffold is off.
+- Reason for this shape: it is the smallest change that keeps the plain statement in the always-on core without touching `loop.py`, the scaffold toggle, or the scaffold-on path. With the scaffold on, behavior is unchanged.
+
+### Tests
+
+
+|---|---|---|
+| On (1) | 17 of 17 pass | 17 of 17 pass |
+| Off (0) | 17 of 17 pass | 17 of 17 pass |
+
+A first version logged a new action name, and two tests that count `stall_statement` events still failed with the scaffold off. The log line was changed to use the existing `stall_statement` action, and all 34 then passed.
+
+**Official suites** (`reviews/tree-cleanup-2026-11-24/run_suites.py`, all 22 suites; logs in `reviews/d08-plain-failure-2026-11-24/`):
+
+| Position | Baseline (after D-13) | After D-08 |
+|---|---|---|
+| On (1) | 1,609 run, 5 fail, 0 errors | 1,609 run, 5 fail, 0 errors |
+| Off (0) | 1,609 run, 93 fail, 5 errors | 1,609 run, 58 fail, 5 errors |
+
+
+### Records not updated (for Drayden's attention)
+
+
+## 2026-11-24, 1:01 PM to 1:07 PM MST: Feature snapshot folders archived; stray iris_snapshot backup moved; copy-based retention rule written down (voice call 870460f1)
+
+**Approvals.** Drayden approved three related steps on voice call 870460f1:
+
+- At 12:57 PM MST: after the who-initiated trace of the ten feature snapshot folders, archive them out of `/workspace/iris/backups/`. His words: they don't need to be live, built and unzipped where they are; put them somewhere archived; keep them intact and retrievable.
+- At 12:59 PM MST, Decision 7: move `/workspace/iris/iris_snapshot.backup-2026-10-23-1354.py` out of the project root into `/workspace/iris/archive/` in a non-importable form. His words: not live code, just an old duplicate.
+- At 1:01 PM MST, Decision 1: write the retention rule from the backup-cleanup plan's section 6 into `ai-memory/RETENTION_POLICY.md` as a new appended section on copy-based backups. Write it down only; do not apply the rule (no pruning). Do not change the October 21 transcript rules.
+
+**Who initiated the ten folders.** None of the ten was created because he asked to freeze or snapshot that folder. He asked for the underlying feature work; Iris made each folder under the standing "back up before every edit" practice, or as a close-out or filing copy. The table, dates, quotes, and restore commands are in `/workspace/iris/archive/README.md`.
+
+**Feature snapshot archive.** `/workspace/iris/archive/feature-snapshots-2026-11-24.tar.gz` is 565,863 bytes, with 122 file members and sha256 `30b2688e0e67c02e24ec33eee2b5b9641e713f0f61d730751c66cd328ca03a77`. Member paths are the folder names as they stood under `backups/`. Every member's hash matched the original before the ten folders were removed. `lsof` is not installed; open files were checked through `/proc/*/fd`. None of the listed files was open or changed. All ten original folders were then removed from `backups/`. Nothing else in `backups/` was removed.
+
+**Restore spot-check.** Three members, chosen with seed 20261124, were extracted into `/tmp/feature-snapshot-restore-check`. All three restored hashes matched the archive, and the originals of those three were already gone. The scratch directory was then removed.
+
+Restore: `tar -xzf /workspace/iris/archive/feature-snapshots-2026-11-24.tar.gz -C /workspace/iris/backups`
+
+**Decision 7.** A search found no Python `import` or `from` of `iris_snapshot.backup-2026-10-23-1354`. The file (11,998 bytes, sha256 `f5cd929d0f7af2d3005742721c73c48d9aa0110641d76bd0b4354ef195626bf0`) was packed as the non-importable member `iris_snapshot.backup-2026-10-23-1354.py.txt` in `/workspace/iris/archive/iris_snapshot.backup-2026-10-23-1354.tar.gz` (5,303 bytes, sha256 `60a90adaf901be9ce8502bef167fc8e29e1e4afc0b15d7b03f4bf51b14943096`). The packed member's hash matched, and the root copy was then removed. The live `iris_snapshot.py` and the other two backups, `iris_snapshot.py.backup-2026-10-23-1215` and `iris_snapshot.py.backup-2026-11-24-1047-pre-retire.txt`, were not touched. A restore of the packed member also matched.
+
+**Decision 1 (written down only).** `RETENTION_POLICY.md` is not listed in `jobs/multi-instance/foundation/ORIGINAL_SHA256.txt` (that pin file lists only the four provenance files) and is not among the six core identity files in `ai-memory/core_files_manifest.json` or governed by `core_gate.py`. The file was backed up first (`ai-memory/RETENTION_POLICY.md.backup-2026-11-24-1303-pre-copy-rule`), re-read, and a new section, "Copy-based Backup Retention Policy," was appended, dated 2026-11-24, approved by Drayden 1:01 PM MST, call 870460f1. A diff against the backup shows only the appended lines; the October 21 transcript rules are unchanged. The rule keeps the newest three copies of each file, plus the first copy from each of the last seven days, plus the weekly zips named in the plan; November 24 safety copies and core-file backups stay as standing keeps; raw transcripts and `SUMMARIES.md` are never touched. The newest-three / seven-day thinning was not applied. No backup was pruned under this write.
+
+**Tests.** Official suites (`reviews/tree-cleanup-2026-11-24/run_suites.py`) were run in both scaffold positions through the `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` environment override. The live configuration was not edited. Logs: `reviews/backup-inventory-2026-11-24/tests-after-feature-archive/`.
+
+- Toggle 0 (off): 1,609 run, 58 fail, 5 errors, 2 skipped. Same totals as the post-D-08 baseline recorded earlier this hour. Compared with Stage 1 (1,630 run, 93 fail, 5 errors), the 21-test drop in the run count is the approved D-12 removal of `bug-003-silence`, and the 35 cleared off-position failures are the D-08 plain-failure-statement change, not this archive work. No new failure appeared. Top-level tests: 162 run, OK, in both positions.
+
+Voice-monitor (pid 2026) was not signalled and kept running. The earlier close-out watcher (pid 1301993, for call 946137bc) was no longer listed by the time this work ran; nothing was signalled to stop or restart it.
+
+**Records.** Archive README and checksums: `/workspace/iris/archive/`. Changelog backup: `CHANGELOG.md.backup-2026-11-24-1307-pre-feature-archive-retention`. Plan status: section 12 of `reviews/Backup_Cleanup_Plan_2026-11-24.md`.
+
+
+**Approval.** Drayden approved the update on voice call 870460f1 at 1:07 PM MST.
+
+
+
+**Change.** In `verify/manifest.json`, line 21, the `base/base_agent_beta/conduct.py` entry changed from `d6b830a0…dbda6b9a5` to `574cfbe0f0ace601a20f7597e689d11595275251a03ecdc90ba82d78c4a143c8`. The hash was recomputed from the file with `sha256sum` (33,708 bytes); it was not copied from an earlier note. The manifest stores hashes only, not sizes. Nothing else in the file changed, and it still parses as JSON. `sweep/config.json` was not touched, because updating it is not approved.
+
+**Verification.** `verify_install.py --no-fix --out /tmp/cr/verify` was run with `XAI_API_KEY` unset. `--no-fix` keeps step 0 from rewriting any file, and the reports went to `/tmp`. The script confirmed that the package was untouched by the run. `conduct.py` no longer appears among the changed files. Remaining findings, reported and not fixed:
+- FAIL (integrity): `STATUS.md` and `sweep/config.json` differ from the November 18 build manifest.
+- WARN: `X_CORRIDOR_DESIGN_HELD_2026-11-19.md` is not in the manifest.
+- WARN: a `backups/` folder is present in the package.
+- WARN (suites): the same 5 known conduct-eval failures (open decision TT-05).
+- The other checks passed: forbidden-name repair, clean start, scripted conversation, restart and persistence.
+
+- On: overlay 198/198, copy of base 328/328, conduct-eval 26/31 (5 known).
+- Off: overlay 198/198, copy of base 15 failures and 2 errors (scaffold-feature tests), conduct-eval 22/31 (9 known).
+These match the post-D-08 results.
+
+
+**Approval.** Drayden approved "fixing whatever's needed for a clean slate" on voice call 870460f1 at 1:09 PM MST.
+
+
+**Backups.**
+- The CHANGELOG backup is `CHANGELOG.md.backup-2026-11-24-1312-pre-clean-slate`.
+
+**Findings and fixes.**
+1. **`STATUS.md` (re-pinned, content kept).**
+   - The November 18 copy pinned by the manifest is `backups/bookkeeping-2026-11-18-1426/STATUS.md`; its hash matches the pin exactly.
+   - The current file adds only the legitimate "November 18, 2:10–2:26 PM MST" section, written five minutes after the manifest was built. Today a dated section recording this work was appended.
+   - Manifest entry: `8059394c…` changed to `7eab1a80f152fc703bd9402100c2190d076064fd796155b7ac176e9975102117`.
+2. **`sweep/config.json` (re-pinned, content kept).**
+   - The pinned November 18 copy is `backups/bookkeeping-2026-11-18-1426/config.json`; its hash also matches.
+   - The later change is the approved bookkeeping from November 18 at 2:26 PM MST: new hashes for the three forbidden-name test edits that Drayden approved at 2:20 PM MST. That content is current, so the file was not reverted or edited.
+   - Manifest entry: `80dc7be5…` changed to `37a60fb70f5f8c6ea3f8962b58996457514474349fbdada245c43b9a707b7291`.
+   - Not changed: its approved hash for `conduct.py` (`797d6b3a…`) predates the November 18 toggle job and D-08. The release sweep, which is a separate check from the install check, will keep flagging it until that entry is approved for an update.
+3. **`backups/` warning (moved out of the package).**
+   - The verify script has no exclusion setting; it warns whenever the folder exists. Moving the folder was therefore the less disruptive option, compared with editing the verify script.
+   - No script or configuration file reads that path. The only code reference is an exclusion in `tests/test_forbidden_name.py`, which is harmless when the folder is absent.
+4. **Verify history note (corrected).**
+   - `verify/baseline.json` said the live base still fails the two job-budget tests. It now says the live base received the same correction on November 24 (D-05) and passes them.
+   - Confirmed: `tests.test_job_budget` in `jobs/base-agent-beta` returns OK.
+   - `verify/` files are not covered by the manifest, so no re-pin was needed.
+5. **`X_CORRIDOR_DESIGN_HELD_2026-11-19.md` (left in place, not added to the manifest).**
+   - It was not moved, because hot memory points to its current path.
+   - The verify script reports it as a warning only. Moving it out of the package is raised for Drayden's decision.
+6. **TT-05 conduct-evaluation failures (5): left alone**, pending Drayden's decision.
+
+**Verification.**
+- `verify_install.py --no-fix --out /tmp/cr/verify2`, run with `XAI_API_KEY` unset, exits 0 with **OVERALL: PASS with warnings**.
+- Steps 0, 1, 3 and 4 pass.
+- Step 2 warns: the 5 known TT-05 failures.
+- Step 5 warns: the X_CORRIDOR file is unlisted. The package matches the manifest otherwise, and the backups warning is gone. The script confirmed the package was untouched by the run.
+
+- On: overlay 198/198, copy of base 328/328, conduct-eval 26/31 (5 known).
+- Off: overlay 198/198, copy of base 15 failures and 2 errors (scaffold-feature tests), conduct-eval 22/31 (9 known).
+These are unchanged from the earlier runs today.
+
+
+## 2026-11-24, 1:23 PM to 1:26 PM MST: D-11 addendum, dormant call_context.py copies restored and marked (voice call 870460f1)
+
+**Approval.** At 1:23 PM MST, November 24, 2026, on voice call 870460f1, Drayden revised D-11: do not lose detail, keep live things working, and park the rest for later analysis.
+
+**Live copy, untouched.** `ai-memory/digest_lib/call_context.py` was not edited. sha256 confirmed 42f090f236b288f28e38bc747b8e8cb31b8caedf508dd83f095e836523172ef8. The two tests retargeted under D-11 still import digest_lib.
+
+**Restore.** `pc-new/call_context.py` and `jobs/canonical-move/pc-src/call_context.py` were restored from `backups/call-context-copies-archive-2026-11-24.tar.gz` (archive sha256 fd8051f13f2466ef5c6a78f544535af847d20986a1c180a5b4a2c8284f671b93, kept). Each restored file matched its archived member: sha256 42f090f236b288f28e38bc747b8e8cb31b8caedf508dd83f095e836523172ef8 (18,882 bytes).
+
+**Sidecar notes.** `call_context.DORMANT.md` was written beside each dormant copy, including the fourth fork, so the `.py` files stayed byte-identical.
+- `pc-new/`: staging copy that two tests used until November 24; dormant.
+- `jobs/canonical-move/pc-src/`: snapshot from the November 18 digest move; nothing used it.
+- `/workspace/grokbot-call-capture/`: box snapshot of the PC capture tool from November 17; a different job (100 KB window and search, no start view); kept for comparison with the live PC copy. sha256 unchanged: cd03959926724edbb687d40423ce9b7fcc0cbf3a0b9142a90136a873be208ecf.
+
+**Tests.** Official suites, environment override only. Logs: `reviews/call-context-d11-addendum-2026-11-24/`.
+- On, 1:24:51 PM to 1:25:50 PM MST: 1,609 run, 5 fail, 0 errors, 2 skipped.
+- Off, 1:25:50 PM to 1:26:45 PM MST: 1,609 run, 58 fail, 5 errors, 2 skipped.
+These match the latest baseline. No new failure appeared.
+
+**Recorded in.** D-11 addendum in `reviews/Code_Review_Decisions_2026-11-24.md`. Backups: `.backup-2026-11-24-1327-pre-d11-addendum`. No deletions. The archive was kept. Drayden's PC was not accessed. IrisCall and the live voice loop were not touched.
+
+
+
+
+**Backups.**
+
+**1. Held X-corridor design moved.**
+- Pointers updated to the new path:
+  - `ai-memory/hot/HOT_OVERFLOW.md`: three lines.
+- No pointer exists in `HOT_START.txt`, `where_we_are.md`, the digest, or `pointers.json`.
+- None of the edited files is a core file. `core_gate.py check` passes: 7 box hashes match.
+- Left as written, by instruction or because they are records:
+  - `ai-memory/transcripts/summaries/SUMMARIES.md` (four mentions).
+  - Raw transcripts, the chat export, and the epicenter experiment snapshots.
+  - `reviews/backup-inventory-2026-11-24/tarball_members_redacted.txt`, a historical list.
+  - All `.backup-*` and `backups/` copies, and earlier CHANGELOG entries.
+
+**2. Sweep fingerprint.**
+- The sweep's other Nov 18 finding (`scaffold_toggle.py` is not on its approved list) was not in this approval and remains. The sweep was not run, because it writes reports inside the package.
+
+**3. TT-05 archived as decision D-14** in `reviews/Code_Review_Decisions_2026-11-24.md` (appended).
+- Verify's `baseline.json` already listed the five; its reason text now cites D-14. The script has no way to hide a known set, so it still prints one known-failures warning.
+- The sweep has no allow list.
+
+**Install manifest re-pinned.**
+- `STATUS.md`: `7eab1a80…` changed to `e5c69bd0692e69f48a4cc8e43d3117640b0eb8632e24ac77204cd4b0fcd8ff67`.
+- `sweep/config.json`: `37a60fb7…` changed to `cab85f1ba6f65282390b500e9321cae40cbbc65eb65ce6ae2de216dc4f041c75`.
+- The corridor doc was never in the manifest, so the manifest count stays 136.
+
+
+**Verification.**
+- `verify_install.py --no-fix`, run with `XAI_API_KEY` unset (reports in `/tmp/cr/verify4`), exits 0: **OVERALL PASS with warnings**.
+- Steps 0, 1, 3, 4 and 5 pass. Step 5 is now a clean PASS: the package matches the manifest, no unlisted files, no backups folder, and no forbidden name.
+- Step 2 warns only for the five D-14 archived failures. The script confirmed the package was untouched by the run.
+
+- On: overlay 198/198, copied base 328/328, conduct-eval 26/31.
+- Off: overlay 198/198, copied base 15 failures and 2 errors (scaffold-feature tests), conduct-eval 22/31.
+These are unchanged from earlier today.
+
+
+
+
+
+**Changes.**
+- **`verify/manifest.json` re-pinned:**
+  - `sweep/config.json`: `cab85f1b…` changed to `9aa37984f1389c40512e44922c27f52ef79fa6b671a835671e1aac92af1c4897`.
+  - `STATUS.md`: `e5c69bd0…` changed to `1e1dbca8524cd79140f76183afa52c181ca36678b87331b6a208fd65321f64c4`.
+- **Decisions file:** "D-14 addendum" appended to `reviews/Code_Review_Decisions_2026-11-24.md`.
+- `scaffold_toggle.py` itself, the live scaffold configuration, the PC, IrisCall and running processes were not touched.
+
+**Verification.**
+- **Install check** (`verify_install.py --no-fix`, `XAI_API_KEY` unset, reports in `/tmp/cr/verify5`): exit 0, OVERALL PASS with warnings. Steps 0, 1, 3, 4 and 5 pass. The forbidden-name scan (case-insensitive) finds nothing. The only warning is step 2, the five D-14 known failures.
+- **Release sweep:** run against temporary copies of the package (`/tmp/cr/sweep_before` and `/tmp/cr/sweep_after`), so the package's own `sweep/reports/` is unchanged; its latest report is still November 18.
+  - Before: 6 of 8, with copy integrity failing only on `scaffold_toggle.py`.
+  - After: 7 of 8, and copy integrity passes (14 approved exceptions, 3 approved additions).
+  - The remaining fail is the evaluation's own tests at 26/31, the D-14 archived failures. The sweep has no allow list for them.
+
+## 2026-11-24, 2:03 PM to 2:20 PM MST: paths.py post-call batch, partly done and paused because a call started
+
+**Purpose.** This continues the project-root constant from the 11:02 AM entry. It converts the scripts that were held back during the morning call, so that they read the project root from `paths.py` instead of naming `/workspace/iris`. Drayden approved it in chat at 2:03 PM MST, on the understanding that no call was live.
+
+**Method.** The method is the same as in batches 1 to 4. Each file was backed up first as `<file>.backup-2026-11-24-<HHMM>-pre-paths`. Only plain path strings that start with the root were changed, and each new expression gives exactly the same string as before. Docstrings, comments and printed help text were left as written. After each batch, the official runner was run in both scaffold positions (set by environment variable only) and compared with a fresh baseline. That baseline was taken at 2:03 PM: toggle 1 gave 1,609 run and 5 failures; toggle 0 gave 1,609 run, 58 failures and 5 errors.
+
+**Batch P1 (done, 2:06 PM).** `epicenter.py`, `context_map.py`, `hot_tables.py`, `perception/perception.py`, `ai-memory/build_digest.py` (8 literals). Both positions matched the baseline exactly.
+
+**Batch P2 (done, 2:11 PM).** `archive_call.py`, `jobs/continuity/continuity_common.py`, `jobs/continuity/hot_section.py`, and `jobs/freshness-gate/` `eval_existing_digest_check.py`, `freshness_gate.py`, `relay_closeout.py`, `unclosed_calls.py` and `tests/test_unclosed_calls.py` (13 literals). Both positions matched the baseline exactly.
+
+**Batch P3 (rolled back, 2:17 PM).** This batch covered the closeout-buffer and call-start-watcher scripts. At 2:16:16 PM a closeout-buffer watcher started for call 08ff8c7d, which means a call had begun, so the batch's test run was stopped and its 7 files were restored from their backups. Each restored file was confirmed byte-identical to its backup. Those backups already contained another session's 2:14 PM edits to `icb_lib.py`, `call_start_watcher.py` and its test, so that work is kept. The rule behind this rollback is that scripts a live call's hangup depends on are not changed during the call. The running watcher was not touched.
+
+**Not started.** Batch P4 has not been started: `jobs/self-heal/selfheal.py` and, in `jobs/base-agent/`, `interruption_pass.py`, `pinned_layer.py` and `self_heal_log.py`. Nine portable modules are held back on purpose: `post_interaction_capture.py`, `observable_log.py`, both `perception_flag.py` files, the three `scaffold_toggle.py` copies and both `stall_rule.py` files. These modules are designed to be copied to and run on another machine, where `paths.py` does not exist. The current loader would stop with an error there, so they need a fallback design that Drayden should discuss first. `jobs/continuity/between_calls.py` and `tests/test_continuity.py` mention the root only in documentation, so they need no change.
+
+**Checks.** The `--help` output of `archive_call.py` and `context_map.py` is identical to the backed-up versions. For `build_digest.py`, it is identical apart from the program name and line wrapping. `build_digest.py --stdout` writes nothing, and its output was byte-identical between the old and new versions (9,437 bytes). For `epicenter.py`, the only difference is a new `open` subcommand, which another session added at 2:14 PM on top of this conversion. The `--help` of `call_start_watcher.py` and `seal_buffer.py` (both unchanged after the rollback) exits with code 0.
+
+**Note.** `epicenter.py` now contains that other session's 2:14 PM change. Restoring `epicenter.py` from its `-1406-pre-paths` backup would therefore remove that change. To undo this conversion, edit back the four snippet lines and the `MEM` line instead.
+
+**Still to do after the call.** Rerun P3, run P4, acknowledge the changed tracked files (`archive_call.py`, and later `interruption_pass.py`, `pinned_layer.py` and `self_heal_log.py`) in the self-heal log, and decide how the portable modules should handle a missing `paths.py`.
+
+## 2026-11-24, 2:13 PM to 2:19 PM MST: Mid-call snapshot helper and epicenter open/close snapshot (fixes 1 and 2)
+
+**Approval.** Drayden approved building diagnosis fixes 1 and 2 at 2:07 PM MST on 2026-11-24 (message t2571u: "Build it the way you want to build it"). Fix 3 (audio-pipe) was not built.
+
+**Purpose.** On call 870460f1, mid-call PC snapshots never arrived even though `pc_snapshot_due.json` was written, and the epicenter buffer was never opened for the new call, so close refused because the live file was still the closed 40e5bfba snapshot. This build adds a box-side helper that honors the due flag without talking to the PC, and an epicenter open/close-and-package path so the next call is not pointed at 40e5bfba.
+
+**Toggles (defaults and live config all OFF).** Nothing new is active on a live call until Drayden okays it after the build. The anti-interruption scaffold live config was not edited; official suites used the `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` environment override only.
+
+| Toggle | Live file | Default | Live | When on |
+|---|---|---|---|---|
+| `snapshot_due_helper_enabled` | `jobs/closeout-buffer/config.json` | false | false | `snapshot_due_helper.py check` may exit 2 and list the parent PC steps; `ingest` acknowledges the due flag only after a successful box-side ingest. |
+| `epicenter_open_at_notify` | `jobs/call-start-watcher/config.json` | false | false | After a successful `start_buffer.sh` on the notify path, run `epicenter.py open --call <call8>`. No turn is added. |
+| `epicenter_package_snapshot_at_close` | `jobs/epicenter-lifecycle/config.json` | false | false | Close-out runs `close_and_snapshot.py <call8>`: close only a matching buffer and package `snapshot_<call8>.txt`; a mismatch records a gap and does not close the wrong buffer. |
+
+**Toggle dependency.** `mid_call_pc_snapshots` stays ON and is what writes due flags; the helper only honors them when its own toggle is on. The three new toggles are independent of each other and of the scaffold. The useful pair, once approved, is open-at-notify plus close-and-snapshot. Full analysis: `reviews/midcall-helpers-2026-11-24/TOGGLE_ANALYSIS.md`. Exact enable steps: `reviews/midcall-helpers-2026-11-24/HOW_TO_ENABLE.md`.
+
+**Backups (taken first, 2:13 PM MST).** `/workspace/iris/reviews/midcall-helpers-2026-11-24/pre-edit-copies/`, including `CHANGELOG.md`, `epicenter.py`, `epicenter_README.md`, `tests/test_epicenter.py`, `jobs/closeout-buffer/config.json`, `icb_lib.py`, `pc_snapshot_steps.md`, `README.md`, and `jobs/call-start-watcher/config.json`, `call_start_watcher.py`, `tests/test_call_start_watcher.py`, `README.md`.
+
+**Change (live code and configs were already written at 2:13–2:15 PM MST, before call 08ff8c7d started at 2:16; they were left as-is during that call, with all new toggles OFF).**
+
+1. `jobs/closeout-buffer/snapshot_due_helper.py` (new). Box-side only. `check` / `ingest`. Never calls ListMachines, never runs `archive_stage.py`, never talks to the PC, never touches IrisCall, never kills or restarts capture. Acknowledges `pc_snapshot_due.json` only after ingest status is `accepted`. When the toggle is off, `check` exits 0 even if a due flag is present, and `ingest` is refused. The parent command, once enabled, is `python3 /workspace/iris/jobs/closeout-buffer/snapshot_due_helper.py check --call <call8>` (exit 2 = due), then the existing ListMachines + `archive_stage.py` + CopyToBox steps, then `... ingest <call8> <zip>`. Off the spoken turn path.
+2. `epicenter.py`: new `open --call <call8>` command. Starts a live buffer for that call without adding a turn. Idempotent if already live for that call. A different call is ledger-pointed and replaced.
+3. `jobs/call-start-watcher/call_start_watcher.py`: after a successful buffer start on the notify path (and on a later notify if the buffer was already started), optionally opens the epicenter. Skipped entirely when the toggle is off. Not invoked when `start_buffer.sh` fails.
+4. `jobs/epicenter-lifecycle/close_and_snapshot.py` (new): close-out helper described above. When the toggle is off, diagnosis only; no writes.
+5. Docs: `pc_snapshot_steps.md`, closeout-buffer and call-start-watcher READMEs, `epicenter_README.md`, and the reviews notes above.
+6. `icb_lib.py` default_config gained `snapshot_due_helper_enabled: False` only. The due-flag writer was not changed.
+
+This build does not touch IrisCall, does not run anything on the PC, and does not change audio-pipe (fix 3). `MEMORY_BOOTSTRAP.md` was not changed. Per-turn `epicenter.py turn` is still not auto-wired into the live voice loop. `hot/epicenter.md` was not written (still the closed 40e5bfba buffer, sha256 e9c069dc…, 641 B, 1:31:45 AM MST November 23).
+
+**Tests.** On and off behavior is covered for both fixes: `jobs/closeout-buffer/tests/test_snapshot_due_helper.py` (9), additions in `tests/test_epicenter.py` (5 `open` cases), `tests/test_close_and_snapshot.py` (5), and four new cases plus off-path checks in `jobs/call-start-watcher/tests/test_call_start_watcher.py`. Target tests all passed before the official suites.
+
+**Official suites** (`reviews/tree-cleanup-2026-11-24/run_suites.py`, all 21 suites, both scaffold positions through the environment override only; logs in `reviews/midcall-helpers-2026-11-24/logs-tog1/` and `logs-tog0/`). Compared with the post-paths-constant baseline (`reviews/paths-constant-2026-11-24/post/logs-p1/`, which matches the stated 1,609 run / 5 fail / 2 skip on, and 1,609 run / 58 fail / 5 errors / 2 skip off):
+
+| Position | Baseline | After this build |
+|---|---|---|
+| On (1), 2:17:02 to 2:17:56 PM MST | 1,609 run, 5 fail, 0 errors, 2 skipped | 1,641 run, 5 fail, 0 errors, 2 skipped |
+| Off (0), 2:18:11 to 2:19:06 PM MST | 1,609 run, 58 fail, 5 errors, 2 skipped | 1,641 run, 58 fail, 5 errors, 2 skipped |
+
+The +32 run count is only the new tests: closeout-buffer 12→21, call-start-watcher 33→46, top-level 162→172 (all passing in both positions). The failing test names are identical to the baseline in both positions. No new failure. No rollback.
+
+Top-level tests: 172 run, OK, in both positions (the previous 162 plus the 10 new epicenter `open` and close-and-snapshot tests).
+
+**During call 08ff8c7d (started 2:16 PM MST).** The closeout-buffer watcher for that call was left running. No process was restarted or killed. After the call was known to be live, no further edits were made to watcher, closeout-buffer, epicenter, seal/stop, or config files. The new behavior stayed toggled OFF and inert. This CHANGELOG entry was staged at `reviews/midcall-helpers-2026-11-24/CHANGELOG_ENTRY.md` and is to be appended to `CHANGELOG.md` after hangup (another session wrote a 2:03–2:20 PM paths-batch note at the end of the file during the same window).
+
+
+## 2026-11-24, 2:50 PM to 3:07 PM MST: paths.py post-call batch finished (P3 rerun, P4, self-heal acknowledgements)
+
+**Purpose.** This entry finishes the project-root constant work that was paused at 2:20 PM when call 08ff8c7d started. That call ended at 2:49 PM, and its closeout-buffer watcher had stopped. Drayden then approved finishing the batch.
+
+**Baseline.** A fresh baseline was taken at 2:51 PM with the official runner (`reviews/tree-cleanup-2026-11-24/run_suites.py`). With the scaffold toggle at 1, 1,641 tests ran, with 5 failures, 0 errors and 2 skips. With the toggle at 0, 1,641 tests ran, with 58 failures, 5 errors and 2 skips. This matches the figures in the approval.
+
+**Batch P3 (2:55 PM).** These 7 files were converted, 35 literals in all: `jobs/closeout-buffer/icb_lib.py`, `ingest_pc_partial.py`, `seal_buffer.py`, `watcher.py` and `tests/test_icb.py`, and `jobs/call-start-watcher/call_start_watcher.py` and its test. Each file was backed up first as `*.backup-2026-11-24-1455-pre-paths`. Both scaffold positions matched the baseline exactly, with no new failure.
+- `epicenter.py open` is still present and its help runs. It was not restored from the 1406 backup.
+- The notify hook in `call_start_watcher.py` (`epicenter_open_at_notify`) is still present.
+- The three capture-fix flags are still OFF: `snapshot_due_helper_enabled`, `epicenter_open_at_notify` and `epicenter_package_snapshot_at_close`.
+
+**Batch P4 (3:00 PM).** These 4 files were converted, one literal each: `jobs/self-heal/selfheal.py`, and `jobs/base-agent/interruption_pass.py`, `pinned_layer.py` and `self_heal_log.py`. Each was backed up first as `*.backup-2026-11-24-1500-pre-paths`. Each file's `--help` exits 0. Both scaffold positions matched the baseline exactly, with no new failure.
+
+**Self-heal log (3:06 PM).** Four of the converted files are tracked by the self-heal log. That log flags any change to a tracked file that has no log entry, so each change was logged with `self_heal_log.py acknowledge` as SH-20261124-003 to -006 (`archive_call.py`, `interruption_pass.py`, `pinned_layer.py`, `self_heal_log.py`). The log and tracked list were backed up first (`*-1506-pre-paths`). The chain verifies (15 entries), and `check` passes. For the first three files, the old baseline hash already differed from the pre-paths backup. That means each had an earlier unlogged change, which had been flagged before today. Each entry says so. The diff in each entry covers only the paths change, so those earlier changes are still unexplained, even though acknowledging re-baselined the files.
+
+**Not changed.** The 9 portable modules that are meant to run on the PC stay untouched, as approved. No process was started, stopped or restarted. No new call started during the work: the voice-calls folder's newest file was still the 08ff8c7d record at every check.
+
+## 2026-11-24, 3:42 PM to 3:53 PM MST: paths.py for the 9 formerly PC-held scripts, batch P5 rolled back, stopped
+
+**Purpose.** This batch was meant to convert the nine scripts that had been held back as "PC-held", now that IRI-32 found they are box-only. Drayden approved it on call 69468a95. The method is the same as before: back up each file first, then run the official runner in both scaffold positions and compare against a fresh baseline. The scaffold stays OFF.
+
+**Baseline (3:45 PM).** With the toggle at 1: 1,641 tests run, 5 failures, 2 skipped. With the toggle at 0: 1,641 run, 58 failures, 5 errors, 2 skipped.
+
+**Held while call 69468a95 was live (not edited).** These are the files the live call path loads:
+- `post_interaction_capture.py` is imported by `epicenter.py` and `archive_call.py`.
+- `observable_log.py` is imported by `archive_call.py` at hangup.
+- `perception/perception_flag.py` is imported by `epicenter.py` and `post_interaction_capture.py`.
+- `ai-memory/digest_lib/perception_flag.py` is imported by `build_digest.py` at close-out.
+- `jobs/base-agent/scaffold_toggle.py` is imported by `pinned_layer.py`, which runs at call start, and by `interruption_pass.py`.
+
+**Batch P5 (3:48 PM, rolled back at 3:50 PM).** P5 converted the four copies that no call-path script imports:
+- `jobs/anti-interruption-toggle/src/scaffold_toggle.py`
+- `jobs/base-agent/staged-stall-rule/scaffold_toggle.py`
+- `jobs/base-agent/staged-stall-rule/stall_rule.py`
+- `jobs/base-agent/stall_rule.py`
+
+Each file was backed up first as `*-1548-pre-paths`. The batch added one failure in both scaffold positions: `test_scaffold_toggle.TestMasterToggle.test_missing_file_defaults_on`. That test copies `scaffold_toggle.py` into a temporary folder and imports it there. The paths.py loader finds no project root above that folder, so the import stops with `StopIteration`. This shows that these modules are expected to keep working when copied away from the project. Under the rule "any new failure means revert that batch and stop," all four files were restored from their backups (each confirmed byte-identical to its backup), and work stopped. No further files were converted after the call ended at 3:51 PM.
+
+
+**What these modules need (for Drayden to decide).** The nine portable modules need a loader that does not stop when `paths.py` cannot be found. One option is to fall back to the module's own lookup chain, for example `MASTER_PATH = None` and a search of the config folder, as the `base_agent_beta` copy already does. That is a design change to the toggle and perception modules, not a value-identical path swap, so it should be discussed before it is built.
+
+## 2026-11-24, 3:54 PM to 4:08 PM MST: paths.py fallback loader for the 9 portable modules (Drayden, t2607u)
+
+**Purpose.** The 3:48 PM attempt to convert these modules was rolled back. It failed because a module copied outside the project could no longer import: the paths.py loader found no project root above the copy and stopped with an error. Drayden asked for the approach judged best, and the decision was a fallback loader. Each module now asks `paths.py` for the project root first. If `paths.py` cannot be found above the file, or cannot be loaded, the module falls back to its own folder or config search, the way the `base_agent_beta` copy already does. Inside the project the values are exactly the same as before.
+
+**Terms.** A *fallback loader* is a small function, `_iris_project_root()`. It returns the project root from `paths.py`, or `None` instead of raising an error. A *portable module* is one that is expected to keep working when copied out of the project, for example by a test into a temporary folder.
+
+**Files converted (all 9, at 3:55 PM).** Each file was backed up first as `*.backup-2026-11-24-1555-pre-paths`. Before each file, the script checked that no call was live: no closeout-buffer watcher running, no live session in `ai-memory/closeout-buffer/_auto/current.json`, and no new voice-call record. No call started during the work.
+- The three `scaffold_toggle.py` copies (`jobs/anti-interruption-toggle/src/`, `jobs/base-agent/`, `jobs/base-agent/staged-stall-rule/`): outside the project, `MASTER_PATH` becomes `None`. The existing `config/` folder search then decides the value, exactly as in the `base_agent_beta` copy.
+- The two `stall_rule.py` copies (`jobs/base-agent/`, `jobs/base-agent/staged-stall-rule/`): outside the project, the default ledger is `stall_events.jsonl` beside the file. A stray copy therefore never writes into the live memory folder. The `STALL_LEDGER` override still wins.
+- The two `perception_flag.py` copies (`perception/`, `ai-memory/digest_lib/`): outside the project, `MASTER_PATH` is the sibling `perception_split.json`. That file was already the last place the module looked.
+- `post_interaction_capture.py` and `observable_log.py`: outside the project, the default folder is `ai-memory/warm` or `ai-memory/observable` under the module's own folder. The `IRIS_WARM_DIR` and `IRIS_OBS_DIR` overrides still win.
+- Inside the project, all 9 constants were checked and equal their old values.
+
+
+**New tests.** `tests/test_paths_fallback.py` adds 6 tests, each covering all 9 modules:
+- In place, the module uses `paths.py`.
+- Copied outside the project, it falls back.
+- Copied into another project that has its own `paths.py`, it uses that root.
+- With a `paths.py` that raises an error, it falls back.
+- A scaffold copy outside the project finds `config/` through the folder search.
+- A perception copy outside the project uses its sibling file.
+
+**Tests (official runner, both scaffold positions, compared with the 3:45 PM baseline).**
+- After the conversion, before the new tests were added: toggle 1 gave 1,641 run, 5 failures, 2 skipped. Toggle 0 gave 1,641 run, 58 failures, 5 errors, 2 skipped. This is an exact match to the baseline, with the same failing tests. `test_missing_file_defaults_on` passes in both positions.
+- With the new tests: toggle 1 gave 1,647 run, 5 failures, 0 errors. Toggle 0 gave 1,647 run, 58 failures, 5 errors. The failing tests are the same as the baseline, and the top-level tests pass 178 of 178.
+- One intermediate run (p6t, about 4:00 PM) showed an import error in `test_hot_overflow` in the toggle-1 pass only. The cause was a transient `SyntaxError` in `hot_tables.py`, which another session's close-out was writing at 3:59:46 PM. That file is not part of this change, it compiles now, and the full rerun (p6t2) was clean in both positions.
+
+## 2026-11-24, 4:08 PM to 4:16 PM MST: Pre-build cleanup pass; no approved item remained, so nothing was removed (message t2609u)
+
+**Approval.** Drayden gave the go at 4:07 PM MST (message t2609u) to run the cleanup ahead of the clean build. The pass was limited to the approved cleanup plan (`reviews/Backup_Cleanup_Plan_2026-11-24.md` and the copy-based retention section of `ai-memory/RETENTION_POLICY.md`) and the code-review cleanup items already decided.
+
+**Purpose.** Before the clean build, carry out any approved cleanup item that was still outstanding, archiving and verifying before any removal.
+
+**Live-call checks.** Before each step, three conditions were checked: no closeout-buffer or call-start watcher running, no live session in `ai-memory/closeout-buffer/_auto/current.json`, and no new voice-call record. All checks were clear from 4:10 PM to 4:16 PM MST. The newest record remained call 69468a95, which ended with a hangup. No process was started, stopped, or restarted.
+
+**Result: nothing was removed or archived, and no archive was built.** Every approved item was already complete. The on-disk state was confirmed:
+- **673 scattered backups:**
+  - The archive `backups/iris-scattered-backups-archive-2026-11-24.tar.gz` is present, and its sha256 matches the recorded value.
+  - Of the 673 originals, 672 are absent. The one present path, `ai-memory/hot/context_map.json.prev`, is a new rolling file that live tooling rewrote at 3:57 PM MST. Its hash differs from the archived member, so it was left in place.
+- **Ten feature snapshot folders:** archived and absent from `backups/`. `archive/feature-snapshots-2026-11-24.tar.gz` matches its recorded sha256.
+- **Stray `iris_snapshot` backup (Decision 7):** absent from the root. Its archive matches its recorded sha256.
+- **Retention rule (Decision 1):** written down. The 136 listed `__pycache__` folders were deleted at 11:26 AM MST.
+
+**Skipped, because they are not clearly approved:**
+- **Today's backup copies beside live files.** There are 190 dated November 24, a standing keep under retention rule 1. A rough read-only count found about 108 copies (3.8 MB) that a newest-three and first-of-day rule would thin if November 24 copies were not exempt. Thinning them needs Drayden's decision to lift rule 1, plus the archive-then-separate-go-ahead step of rule 13.
+- **Nine `__pycache__` folders** regenerated since 11:26 AM MST (about 240 KB, including `jobs/closeout-buffer/` and `ai-memory/digest_lib/`). Rule 11 allows deletion only with explicit approval, and the earlier approval covered the listed 136 folders.
+- **Forty close-out folders (November 18 to 20).** Rule 7 keeps them inside the seven-day window, which has not yet passed.
+- **Deferred by instruction:** the Stage 7 folder layout, the Stage 8 live-loop items, the anti-interruption `.venv`, any scaffold change (it stays off), and the `/workspace/opentrain` symlink, which is still present.
+
+**Tests (official runner `reviews/tree-cleanup-2026-11-24/run_suites.py`, `ANTI_INTERRUPTION_SCAFFOLD_ENABLED` override only, `XAI_API_KEY` unset).** Logs are in `reviews/pre-build-cleanup-2026-11-24/`. Both positions match the 3:45 PM MST baseline plus the 6 fallback tests exactly, so nothing regressed and no restore was needed.
+
+**Not touched:** raw transcripts, `SUMMARIES.md`, the PC, OneDrive, USB D, IrisCall, capture, the live scaffold configuration, and the call-path files.
+
+CHANGELOG backup: `CHANGELOG.md.backup-2026-11-24-1615-pre-prebuild-cleanup`.
+
+## 2026-11-24 5:01 PM MST: Stage 7 trunk layout applied (clean build)
+- Approved by Drayden on call 5e743237 (4:34 PM and 4:36 PM): Stage 7 rolled into the clean build, with no further approval gates, and executed between calls after a clean scratch dry run.
+- Compatibility links were left at every old path. Their later removal needs the reference rewrite listed in MOVE_PLAN.md and a check of routine prompts.
+- Verify: CLEAN. Scaffold on: 1647 run, 5 fail, 0 errors. Scaffold off: 1647 run, 58 fail, 5 errors (identical to baseline). 599 refs checked, 0 stale.
+- Backup: /workspace/backups-stage7-2026-11-24-165923.tar (8451 entries, sha256 a819b9d989f8cd5c...). Rollback: stage7_rollback.sh.
+- Also logged: the 5e743237 close-out changed hot_tables.py at 4:42 PM (22,407 to 22,401 B) without leaving a side backup.
+- Out of scope: the close-out driver, the usage report, the status script, Stage 8 and the scaffold.
+
+## 2026-11-24 5:21 PM to 5:23 PM MST: Stage 7 compatibility links retired (reference rewrite)
+- Approved by Drayden in chat at 5:03 PM (rewrite the link-dependent references, then remove the links), run between calls.
+- Kept 8 root links plus /workspace/opentrain: archive_call.py and build_portable_self.py (hangup routine and PC scripts and notes), epicenter.py (the per-turn call rule in standing memory), and hot_tables.py, context_map.py, daily_catchup.py, check_calls.py and call_gap_check.py (routines whose prompts could not be read from here). HOT_START.txt was left as is: its 5 lines name kept links, and it is at 12,934 of 13,000 bytes.
+- Verify: CLEAN. Scaffold on: 1647 run, 5 fail, 0 errors. Scaffold off: 1647 run, 58 fail, 5 errors. Top level: 178/178 (identical to baseline, suite by suite). Sweep: 0 live references to a removed link. All 29 call-path checks pass, 0 broken links.
+- Backup: /workspace/backups-stage7-linkrm-2026-11-24-172118.tar (8565 entries, sha256 fa3a992b16671b3e...). Per-file backups and the journal are in reviews/stage7-link-removal-2026-11-24/apply-2026-11-24-172118/. Rollback: linkrm_rollback.py (file level) or linkrm_tar_restore.sh (whole tree).
+
+## 2026-11-24 5:30 PM to 5:47 PM MST: Close-out driver (E-1) and overflow search (E-2), shipped OFF (roadmap Decision 7, D-07)
+
+**Approved.** Drayden approved this build in chat at 5:05 PM MST (t2623u). The two close-outs will run side by side on the next 2 or 3 calls (t2624u, t2626u). The build was run between calls. It started after the Stage 7 link removal reported CLEAN (5:23 PM).
+
+- **Added `core/closeout.py`.** `run <call8> --notes notes.md` does every mechanical close-out step, in the order taken from the manual close-outs of 5e743237, 69468a95 and 08ff8c7d:
+  - preflight and backups, then the relay dump
+  - SUMMARIES addenda, the SUMMARIES block through `archive_call.py summary`, and the relay pointer
+  - the close flag
+  - Wins, overflow add, where_we_are, present_shape, LAST_CALL_RECAP, the journal, observations and warm
+  - the HOT_START build, then **epicenter close**, then **build_digest.py (last write)**
+  - verify: digest-check, core_gate check, unclosed_calls, hot_tables check, context_map verify, self_heal check, plus its own checks (append-only prefixes, raw transcripts unchanged, close flag, digest name, the HOT_START cap)
+
+  Other subcommands are `compare` (side by side against a manual close-out folder), `deps` and `template`.
+  - An epicenter that still holds an older call is recorded as a GAP and does not fail the run.
+  - It refuses to run for real when the close-out buffer watcher or an app call record shows a live call for a different call.
+  - No usage report or status script was built. Nothing was wired into the live voice loop.
+- **Added `hot_tables.py overflow find <words> [--any]`.** It is read-only and prints only the HOT_OVERFLOW.md blocks that match. Backup: `core/hot_tables.py.backup-2026-11-24-1731-pre-overflow-find`. hot_tables.py is not in the core-file manifest, so `core_gate.py` cannot queue it; `core_gate.py check` PASSes before and after.
+- **Added toggle `config/closeout_driver.json`, enabled=false.** With the toggle OFF:
+  - a live run is refused before anything is written, including the event log
+  - shadow runs (`--scratch`, or `--root <copy> --shadow`) work, and they write only to their copy
+  - the manual close-out is unchanged
+- **Added docs and tests.** Docs: `jobs/closeout-driver/README.md`. Tests: `tests/test_closeout_driver.py` (19 tests).
+- **Suites (run_suites.py).**
+  - Scaffold on: 1666 run, 5 fail, 0 errors.
+  - Scaffold off: 1666 run, 58 fail, 5 errors.
+  - Top level: 197/197.
+  - Against the baseline (1647/5/0, 1647/58/5, 178/178), the only change is +19 new passing tests at the top level. Every other suite is identical.
+- **Dry run on a scratch copy.**
+  - The test used already-closed call 5e743237, with notes rebuilt from its outputs and the tree reset to its pre-edit copies.
+  - Result: OK-WITH-GAPS, with one GAP (epicenter still holds 40e5bfba, the same gap the manual close-out recorded).
+  - All 13 compared artifacts MATCH the manual result after stamps are normalized. HOT_START is 12,934 B and the digest is 8,083 B on both sides.
+  - It took about 2 seconds, and no live file was written.
+  - Evidence: `reviews/closeout-driver-2026-11-24/`.
+
+## 2026-11-24, 5:57 PM to 6:01 PM MST: Redundant backups, scratch copies, and Stage 7 archives removed (voice call f6b18054)
+
+**Approved.** Drayden asked on voice call f6b18054 at 5:56 PM MST to delete the listed redundant files, keeping only what is needed and losing nothing active. He accepted that deleting the two Stage 7 archives means today's folder move can no longer be rolled back in a single step.
+
+- **Removed.** Manifest: `reviews/redundant-cleanup-2026-11-24/DELETE_MANIFEST.md`. Ordinary `rm`, no secure wipe.
+  - Group A: 68 loose top-level backup copies (2,083,382 bytes). 29 CHANGELOG.md.backup-* files, 1 Phone AI Setup.txt backup, and 38 dated script backups. Every original was confirmed intact in `core/` (or at the root for CHANGELOG.md and Phone AI Setup.txt) before deletion.
+  - Group B: 2 practice copies, 350,329,794 bytes. `/workspace/stage7-scratch` (142,981,808 bytes) and `/workspace/closeout-scratch/5e743237-dryrun` (104,285,225 bytes). `/workspace/closeout-scratch/96bf4d05-20261124-175538` was left in place.
+  - Group C: 6 Stage 7 archive files, 4,027,781,489 bytes. `backups-stage7-2026-11-24-165923.tar` and its `.sha256`; `backups-stage7-linkrm-2026-11-24-172118.tar`, its `.sha256`, the `-memory-index.tar`, and its `.sha256`.
+  - Combined: 74 files + 2 directories, 4,380,194,665 bytes (4.08 GiB) apparent. Filesystem free space rose by 4,319,887,360 bytes (4.02 GiB).
+- **Rollback note.** `stage7_rollback.sh` and `linkrm_tar_restore.sh` can no longer do a one-step whole-tree restore, because their tarballs are gone. File-level link-removal rollback still works.
+- **Verification.** Before and after: `core_gate.py check` PASS (7 box hashes match). Top-level suite 197/197. After deletion: 0 broken symlinks under `/workspace/iris` (`find -xtype l`). Compatibility links still resolve. No Git. No IrisCall or live voice process was touched.
+- **CHANGELOG backup** (not at the root): `reviews/redundant-cleanup-2026-11-24/CHANGELOG.md.pre-redundant-cleanup`.
+
+## 2026-11-24 6:26 PM MST: Open build list item 4 removed
+At Drayden's direction (call 83465010, 6:26 PM), removed item 4 (sequential contexts and continuity across conversations) from the Open build list in jobs/base-agent/BUILD_NOTES.md; he regards it as a high-level idea, not a build item. The full entry earlier in BUILD_NOTES.md and wish list item 1 are unchanged. Backup: BUILD_NOTES.md.backup-2026-11-24-1826-pre-item4-removal.
+
+## 2026-11-24, 6:23 PM to 6:26 PM MST: Pre-merge parity check practice put in place (voice call 83465010)
+
+**Approved.** Drayden approved the build of Open build list item 2 on voice call 83465010 at 6:23 PM MST. The practice was put in place only. The check itself was not run.
+
+- **Added** `jobs/base-agent/parity-check/PROCEDURE.md`, `GAP_TABLE_TEMPLATE.md`, and `MERGE_PATH_CHECKLIST.md`. The procedure defines the terms, the three sort categories, the presence classes taken from the November 17, 2026 audit method, the order (audit, decide, integrate), the inputs and outputs, and the rule that Drayden decides each gap and nothing changes automatically. The template copies that audit's table shape and adds the decision columns. Ease: easy. Value: high. Base framework practice.
+- **Merge-path checklist.** No general merge-path checklist existed. The only earlier merge-path document was the one-time wiring order in `proposals/Iris_Integration_Deployment_PROPOSAL_2026-11-17.md`. The new checklist lives with the practice. A dated addendum was appended to that proposal; the November 17 steps were not rewritten.
+- **Updated** `jobs/base-agent/BUILD_NOTES.md` item 2 to record that the practice is built, with the date, the call, and the file paths. The rating is unchanged.
+- **Backups.** `jobs/base-agent/BUILD_NOTES.md.backup-2026-11-24-1825`; `proposals/Iris_Integration_Deployment_PROPOSAL_2026-11-17.md.backup-2026-11-24-1825`; `reviews/parity-check-2026-11-24/CHANGELOG.md.pre-parity-check`.
+- **Not done.** The check was not run. No core file was changed. No Git. The live call, capture, and the audio-copy job were not touched.
+
+## 2026-11-24, 6:25 PM to 6:32 PM MST: Speaker-attribution design package staged (voice call 83465010)
+
+**Approved.** Drayden approved staging build-list item 3, speaker attribution on a shared device, on voice call 83465010 at 6:25 PM MST. Preparation only. No production code. Nothing was shipped or sent.
+
+- **Added** `branches/base-agent-beta/update-staging/` as a placeholder for pre-split base-branch update packages, with `combined-update-pending/speaker-attribution/` holding `DESIGN_NOTES.md`, `HONESTY_RULE_SPEC.md`, `TEST_PLAN_OUTLINE.md`, `EPICENTER_ALIGNMENT.md`, and README files. Every document is marked not built and not shipped. Design and tests still require Drayden's agreement before any code path exists.
+- **Not done.** No production code. The test plan was not turned into tests and was not run as a check. The live third-branch package, the live call, capture, and other running jobs were not touched.
+
+## 2026-11-24 6:33 PM MST: Open build list item 4 added (rationale comments and ADRs)
+At Drayden's direction (call 83465010), added item 4 to the Open build list in jobs/base-agent/BUILD_NOTES.md: rationale comments and short decision records for core changes, going forward plus a retroactive pass, packaged as its own batch for the next build. Not started. Backup: BUILD_NOTES.md.backup-2026-11-24-1833-pre-adr-item.
+
+## 2026-11-24 7:24 PM MST: IrisCall deletion halted; capture-venv migration plan written, not executed (call 83465010)
+During call 83465010 Drayden ordered IrisCall deleted. Iris started to remove it, then stopped: GrokBot Call Capture is running on IrisCall's .venv and Whisper model (three live processes, including that call; five path files plus the HKCU Run key "GrokBot Call Capture Watcher"). Nothing was deleted. A transcript safety zip was written at `%TEMP%\iriscall-memory-2026-11-24.zip` on the PC. The migration plan is at jobs/capture-venv-migration/PLAN.md (PLAN ONLY, drafted 6:41 PM MST during the call). It is not executed. IrisCall must not be deleted until capture has its own environment, a real test call passes, and Drayden says so. At hangup he said he wants to think about how to proceed. This close-out did not run the plan and did not delete IrisCall.
+
+## 2026-11-24 7:26 PM MST: close-out driver turned ON
+At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 13/13. config/closeout_driver.json enabled=true; backup closeout_driver.json.backup-20261124-1926-pre-on. Manual side-by-side close-outs end.
