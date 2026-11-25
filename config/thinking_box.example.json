@@ -30,7 +30,11 @@
   "model_timeout_seconds": 20,
   "model_items_max": 5,
   "price_in_per_million": 1.25,
-  "price_out_per_million": 2.5
+  "price_out_per_million": 2.5,
+  "contemplation_via_beat_loop": true,
+  "contemplation_beats_per_minute": 3600.0,
+  "contemplation_beats_per_unit": 1,
+  "contemplation_walk_timeout_seconds": 30
  },
  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turned ON by Drayden at 10:35 PM MST on call 8d6121ae (66 BPM, turn_mode quiet, 2 s return). Still not wired into live calls, HOT_START, close-out or the voice loop; no model calls. Rollback: set enabled false (a running box exits within about a second) or run jobs/thinking-box/stop.sh.",
  "audio_enrich": {
@@ -58,5 +62,6 @@
   "_activated": "sync_enabled and audio_stream_enabled set true 2026-11-25 ~12:27 AM MST, Drayden's authorization at 12:23 AM MST on live call cab8967e. guest_here stays false. model_enabled stays false. | 2026-11-25 ~12:37 AM MST: RAW mode (Drayden's 12:31 AM override, call cab8967e): PC only captures and sends int16 PCM; box receiver does all processing and writes features-box-*.jsonl to incoming/; poller off (sync_enabled false); PCM fan-out on 127.0.0.1:18795.",
   "audio_clock_correction_ms": -255,
   "_audio_clock_correction_ms": "fallback ms added to PC capture times until the live tping/tpong estimate answers (PC measured ~255-260 ms fast vs time.google.com, Drayden 12:38 AM MST Nov 25)"
- }
+ },
+ "_contemplation_beat_loop": "Post-call contemplation through the beat loop, Drayden's approval on live call cab8967e, 2026-11-25 about 1:22 AM MST. contemplation_via_beat_loop true: close-out step 12 (core/closeout.py) hands the filled JOURNAL text to the box (handoff/contemplation/), the box walks it one unit (sentence or line) per full beat at contemplation_beats_per_minute (3600 = 60 Hz; contemplation_beats_per_unit beats per unit) with a perception brief beside each unit, writes the per-beat trace to ai-memory/contemplation/beats/, and hands back the identical text, which the driver appends to contemplation/journal.md exactly as before. Content and depth unchanged; no model calls. Needs a box started with the new code (run/capabilities.json); until then, or on timeout (contemplation_walk_timeout_seconds + 3x the expected walk), the driver writes the same text directly and warns. Rollback: set contemplation_via_beat_loop false (hot-reloaded; restores the old direct write)."
 }

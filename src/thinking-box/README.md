@@ -176,3 +176,16 @@ Score = (overlap + spreading + call bonus) x (floor + (1 - floor) x 0.5^(age / h
 - each prompt carries the earlier contemplation thoughts.
 
 It clears itself at the end time or at the maximum number of thoughts. It needs model_enabled on. Drayden stopped it at 11:10 PM on 2026-11-24, so do not use it without his say-so.
+
+## Post-call contemplation through the beat loop (Drayden, call cab8967e, 2026-11-25 about 1:22 AM MST)
+
+The close-out's contemplation (the notes' `=== JOURNAL ===` section) gets a pulse:
+
+1. `core/closeout.py` step 12 fills the JOURNAL text as before. It then writes `handoff/contemplation/<call8>-<time>-<pid>.request.json` with the text split into sentence/line units (their join is byte-identical).
+2. On a full beat the box renames the request to `.walking.json` and walks it **one unit per beat** (`contemplation_beats_per_unit`) at `contemplation_beats_per_minute` (3600 = 60 Hz) for the length of the walk, then returns to `beats_per_minute`. Each unit is recorded with a perception brief: mode, top 3 triage items, and the ambient and audio summary, refreshed about once a second. If Drayden takes a turn, the box quiets and the walk pauses.
+3. When it finishes, the box writes the trace to `ai-memory/contemplation/beats/<call8>-<time>.beats.jsonl` and `handoff/contemplation/<id>.result.json` (walked text + sha256 + beats, seconds, Hz).
+4. The driver checks that the text is identical and appends it to `contemplation/journal.md` through its normal append-only path. **The box never writes the journal.**
+
+Keys (hot-reloaded by the box): `contemplation_via_beat_loop` (true), `contemplation_beats_per_minute` (3600), `contemplation_beats_per_unit` (1). The driver also reads `contemplation_walk_timeout_seconds` (30).
+
+At start the box writes `run/capabilities.json` (pid + features). The driver uses the beat loop only when that pid matches `run/thinking_box.pid` and is alive. A box started before 2026-11-25 1:24 AM MST does not have the code, so it needs one restart. Without the capability, or on a timeout, the driver writes the same text directly and warns. Rollback: set `contemplation_via_beat_loop` false. Code: `contemplation_walk.py`. Tests: `tests/test_thinking_box.py` `TestContemplationBeatLoop`.

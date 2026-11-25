@@ -33,6 +33,13 @@ What it is
     no call files, no disk writes. Two seconds after the last activity it returns to the full beat.
     turn_mode "freeze" restores the old full stop on a turn. run/FREEZE is always a hard stop.
   * Idle beats write nothing and print nothing. No model calls, no network, standard library only.
+  * Post-call contemplation through the beat loop (Drayden, call cab8967e, 2026-11-25 about 1:22 AM MST;
+    toggle contemplation_via_beat_loop): the close-out driver hands the JOURNAL text it is about to append to
+    handoff/contemplation/; on full beats the box walks it one unit (sentence or line) per beat at
+    contemplation_beats_per_minute (3600 = 60 Hz), with a perception brief beside each unit, writes the per-beat
+    trace to ai-memory/contemplation/beats/, and hands the identical text back. The driver then appends it to the
+    journal as before. The box never writes the journal. See contemplation_walk.py. At start the box writes
+    run/capabilities.json so the driver knows the running process has this code.
 """
 import copy
 import hashlib
@@ -52,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import budget as budget_mod  # noqa: E402  thinking budget: ready but unused (10:51 PM MST)
 import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
 import model_client  # noqa: E402  THOUGHT calls (10:58 PM MST); fires only when model_enabled
+import contemplation_walk as cwalk  # noqa: E402  post-call contemplation through the beat loop (2026-11-25 1:22 AM MST)
 import queue  # noqa: E402
 
 
@@ -121,6 +129,13 @@ DEFAULTS = {
     "model_items_max": 5,
     "price_in_per_million": 1.25,
     "price_out_per_million": 2.5,
+    # post-call contemplation through the beat loop (Drayden, call cab8967e, 2026-11-25 about 1:22 AM MST):
+    # the close-out hands the JOURNAL text to the box, which walks it one unit per beat at
+    # contemplation_beats_per_minute (3600 = 60 Hz) and hands the identical text back. Off = old direct write.
+    "contemplation_via_beat_loop": False,
+    "contemplation_beats_per_minute": 3600.0,
+    "contemplation_beats_per_unit": 1,
+    "contemplation_trace_dir": str(AIM / "contemplation" / "beats"),
 }
 BPM_MIN, BPM_MAX = 1.0, 36000.0  # raised from 3600 by Drayden 2026-11-25 1:12 AM MST (600 Hz test); was 600 before 2026-11-24 10:44 PM
 DEFAULT_BPM = 66.0
@@ -247,6 +262,15 @@ def load_config(path=None):
     qb = _num(cfg["quiet_beats_per_minute"])
     cfg["quiet_beats_per_minute"] = clamp_bpm(qb if qb is not None else DEFAULTS["quiet_beats_per_minute"])
     cfg["quiet_heartbeat_seconds"] = 60.0 / cfg["quiet_beats_per_minute"]
+    cfg["contemplation_via_beat_loop"] = cfg["contemplation_via_beat_loop"] is True
+    cb = _num(cfg["contemplation_beats_per_minute"])
+    cfg["contemplation_beats_per_minute"] = clamp_bpm(cb if cb is not None else DEFAULTS["contemplation_beats_per_minute"])
+    cfg["contemplation_heartbeat_seconds"] = 60.0 / cfg["contemplation_beats_per_minute"]
+    try:
+        cfg["contemplation_beats_per_unit"] = min(600, max(1, int(cfg["contemplation_beats_per_unit"])))
+    except (TypeError, ValueError):
+        cfg["contemplation_beats_per_unit"] = DEFAULTS["contemplation_beats_per_unit"]
+    cfg["contemplation_trace_dir"] = str(_resolve(str(cfg["contemplation_trace_dir"] or DEFAULTS["contemplation_trace_dir"])))
     qms = _num(cfg["quiet_beat_budget_ms"])
     cfg["quiet_beat_budget_ms"] = min(1000.0, max(1.0, qms if qms is not None else DEFAULTS["quiet_beat_budget_ms"]))
     try:
@@ -1129,6 +1153,8 @@ class Box:
         self._model_q = queue.Queue()
         self._think_now_mtime = self._think_now_sig()
         self.focus, self._focus_sig, self._focus_next, self._focus_check = None, None, 0.0, 0.0
+        self.walker = cwalk.Walker(self.cfg["paths"]["handoff_dir"], self.cfg["contemplation_trace_dir"], self.log)
+        self._walk_tr, self._walk_tr_t = None, None
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1185,6 +1211,10 @@ class Box:
             bs = self.budget.status()
         except Exception as e:
             bs = {"error": repr(e)}
+        atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, self._perception_tr(), bs))
+
+    def _perception_tr(self):
+        """Triage result plus focus and ambient/audio items: what the snapshot calls 'triage'."""
         tr = self.triage.result if self.cfg["triage_enabled"] else None
         if self.focus and self.focus.get("status") == "active":
             tr = dict(tr or {"thread_terms": []})
@@ -1193,7 +1223,37 @@ class Box:
             tr["contemplation_focus"]["thoughts"] = len(self.focus.get("thoughts", []))
         if _audio_hook is not None:  # ambient items (audio-enrich); returns tr untouched unless audio_enrich_enabled
             tr = _audio_hook.merge(tr, self.cfg_path, self.cfg["triage_top_n"])
-        atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, tr, bs))
+        return tr
+
+    # ------------------------------------------------------------- contemplation through the beat loop
+    def _hb(self):
+        """Seconds per full beat: contemplation_beats_per_minute while a contemplation walk is active."""
+        if self.walker.active:
+            return self.cfg["contemplation_heartbeat_seconds"]
+        return self.cfg["heartbeat_seconds"]
+
+    def write_capabilities(self):
+        try:
+            atomic_write_json(Path(self.cfg["paths"]["run_dir"]) / "capabilities.json",
+                              {"pid": os.getpid(), "features": [cwalk.CAPABILITY], "started": _fmt(time.time()),
+                               "note": "written at box start; the close-out driver hands the post-call contemplation to the "
+                                       "beat loop only when this pid matches run/thinking_box.pid"})
+        except Exception as e:
+            self.log.error("capabilities write failed: %r", e)
+
+    def contemplation_beat(self):
+        """Full beats only. Picks up a close-out request when the toggle is on, then walks one unit per beat."""
+        w = self.walker
+        if not w.active:
+            if not self.cfg["contemplation_via_beat_loop"] or not w.poll():
+                return False
+            self._walk_tr_t = None
+        now = time.monotonic()
+        if self._walk_tr_t is None or now - self._walk_tr_t >= 1.0:  # perception refreshed about once a second
+            self._walk_tr, self._walk_tr_t = self._perception_tr(), now
+        brief = cwalk.perception_brief(self._walk_tr, self.pre.mode, self.cfg["contemplation_beats_per_minute"],
+                                       self.state.get("beats_committed"), now - self._walk_tr_t)
+        return w.step(brief, self.cfg["contemplation_beats_per_unit"])
 
     # ------------------------------------------------------------- THOUGHT calls
     def _think_now_sig(self):
@@ -1386,6 +1446,7 @@ class Box:
         self.log.info("START pid=%s bpm=%s heartbeat=%.3fs turn_mode=%s quiet_bpm=%s quiet_after=%ss poll=%ss nice=%s",
                       os.getpid(), c["beats_per_minute"], c["heartbeat_seconds"], c["turn_mode"],
                       c["quiet_beats_per_minute"], c["quiet_seconds_after_turn"], c["freeze_poll_seconds"], c["nice"])
+        self.write_capabilities()
         last_full = time.monotonic() - c["heartbeat_seconds"]  # first beat right away
         last_light = 0.0
         dirty = False  # light-beat progress held in memory, persisted by the next full beat
@@ -1419,8 +1480,8 @@ class Box:
                     due = last_light + self.cfg["quiet_heartbeat_seconds"]
             else:
                 deferred = False
-                due = last_full + self.cfg["heartbeat_seconds"]
-                if now >= due and self.cfg["heartbeat_seconds"] < self.cfg["freeze_poll_seconds"]:
+                due = last_full + self._hb()
+                if now >= due and self._hb() < self.cfg["freeze_poll_seconds"]:
                     # at fast rates a beat could read a Drayden turn before the 0.25 s watcher sees it:
                     # check the triggers first (stats; the index is only queried when it changed)
                     if self.pre.poll() != FULL:
@@ -1450,7 +1511,12 @@ class Box:
                     except Exception as e:
                         self.log.exception("beat error: %r", e)
                         last_full = time.monotonic()
-                    due = last_full + self.cfg["heartbeat_seconds"]
+                    if self.pre.mode == FULL:  # contemplation walk: one unit on this beat (paused while quiet)
+                        try:
+                            self.contemplation_beat()
+                        except Exception as e:
+                            self.log.exception("contemplation walk error: %r", e)
+                    due = last_full + self._hb()
                 # triage: full state only, after the file check, only when dirty (none while quiet)
                 if self.pre.mode == FULL:
                     try:

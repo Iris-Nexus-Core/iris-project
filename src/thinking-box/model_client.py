@@ -21,7 +21,9 @@ import urllib.request
 API_URL = "https://api.x.ai/v1/chat/completions"
 SYSTEM = ("You are the quiet background 'thinking box' of Iris, an AI companion. You see items that were just "
           "marked relevant to the current conversation thread. In 1 to 3 short sentences, note privately what "
-          "connects them and what might matter next. This is an internal thought, never a reply to anyone.")
+          "connects them and what might matter next. This is an internal thought, never a reply to anyone. "
+          "Each item shows its age: older notes and summaries may be outdated, and a newer turn overrides an older "
+          "note on the same topic.")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _DIGITS = re.compile(r"\b\d[\d\s-]{6,}\d\b")
 
@@ -31,10 +33,24 @@ def redact(text):
     return _DIGITS.sub("[number]", _EMAIL.sub("[email]", text or ""))
 
 
+def age_note(it):
+    """' (written 3.6 h ago)' for summaries, ' (said 12 min ago)' for turns; '' when the age is unknown.
+    A summary aged by file mtime (no write stamp) says so."""
+    a = it.get("age_s")
+    if a is None:
+        return ""
+    a = float(a)
+    span = f"{a / 60:.0f} min" if a < 5400 else (f"{a / 3600:.1f} h" if a < 172800 else f"{a / 86400:.1f} days")
+    if it.get("kind") == "turn":
+        return f" (said {span} ago)"
+    src = it.get("age_src") or ""
+    return f" (written {span} ago{', by file date, may be older' if 'mtime' in src else ''})"
+
+
 def build_messages(thread_terms, items, per_item_chars=300):
     lines = ["Thread terms: " + ", ".join(thread_terms[:12]), "", "Newly marked items:"]
     for i, it in enumerate(items, 1):
-        lines.append(f"{i}. [{it.get('label', it.get('ref'))}] {redact(it.get('text', ''))[:per_item_chars]}")
+        lines.append(f"{i}. [{it.get('label', it.get('ref'))}]{age_note(it)} {redact(it.get('text', ''))[:per_item_chars]}")
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n".join(lines)}]
 
 
