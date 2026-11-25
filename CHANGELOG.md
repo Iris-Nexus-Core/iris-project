@@ -1017,3 +1017,80 @@ All test results are on synthetic signals.
 - Turning on `audio_enrich_enabled` or `speech_enabled`. Guest's consent is needed for the speech layer.
 - Restarting the box to load the hook.
 - A copy schedule from the PC to the box.
+
+## 2026-11-24, 11:41 PM to 11:59 PM MST: Audio enrichment turned on, "Guest's here" switch, measurement sync and compressed-audio door (voice call 8d6121ae)
+
+**Approvals.** Drayden, on the call:
+- 11:40 PM: the "Guest's here" switch, turning the box toggles on, the box restart, the PC copy and the probe and selftest.
+- 11:42 PM: measurement sync every 30 s.
+- 11:46 PM: rule change. Compressed Opus audio, about 16 kbps, may cross from the PC to the box. Raw audio still never does.
+
+### Changes
+1. **"Guest's here" switch.** It's a plain flag, with no voiceprint and no speaker ID.
+   - On the box: `ingest.py guest on|off|status` sets `audio_enrich.guest_here`.
+   - On the PC: a `GUEST_HERE` flag file, set and cleared by `guest_on.bat` and `guest_off.bat`, checked about once a second.
+   - While it's on, the speech layer and the audio stream pause on both sides, and the ambient measurements continue.
+2. **Box config** (backups `thinking_box.json.backup-2026-11-24-2341-pre-guest`, `-pre-sync` and `-pre-stream`):
+   - `audio_enrich_enabled` and `speech_enabled` are now true.
+   - New keys: `guest_here` false, `sync_enabled` false, `poll_seconds` 30, `audio_stream_enabled` false, `audio_ring_seconds` 30.
+   - `model_enabled` is still false.
+3. **Thinking box restarted** at 11:42:44 PM MST as pid 1749880, from a shell that has XAI_API_KEY. Its environment does contain the key; I checked the name only and never printed the value.
+   - Model calls are off, and the snapshot hook is loaded.
+   - `ingest.py run` started as pid 1750043.
+   - The hook's new `audio` section only loads at the box's next restart.
+4. **New files** (described in the README update):
+   - Box side: `features_poller.py`, `audio_receiver.py`, and `jobs/audio-enrich/.venv` (system site packages plus websockets 17.4).
+   - PC side: `pc/doors.py`, `pc/audio_stream.py`, `pc/af_common.py`, `pc/features_server.py`, `pc/start_features.bat`, `pc/stop_features.bat`, `pc/guest_on.bat`, `pc/guest_off.bat`.
+   - Tests: `tests/test_features_sync.py`, `tests/test_audio_stream.py`.
+   - The features token (`secrets/features_token.txt`) is new and is not the audio pipe's token.
+   - Backups are in `jobs/audio-enrich/backups/`.
+5. **PC.**
+   - Created `C:\Users\<PC_USER>\GrokBot-CallCapture\audio-features\` and copied the files and the token there. The sha256 hashes match.
+   - Created that folder's own `.venv` (numpy 2.5.5, sounddevice 0.5.6, av 19.0.2, websockets 17.4). The call-capture venv was only used read-only, for the import check.
+   - Ran `--probe` and `--selftest` only. **No live mic capture, server or tunnel was started.**
+   - Capture (pids 8632 and 2700), the audio-pipe sender (13300), the launcher (14232) and its cloudflared (12040) were not touched and are still running.
+
+### Results
+- **audio-enrich tests:** 39 pass with the venv Python. With the system Python, 39 run and the 4 stream tests are skipped.
+- **Thinking-box tests:** 76 pass.
+- **Official suite** (`reviews/audio-enrich-2026-11-24/run_suites2.out`): 58 failures and 5 errors, the same as the baseline.
+- **Stream over localhost**, synthetic speech:
+  - latency from the end of a packet's audio to decoded on the box: 1.7 ms median and 2.0 ms at the 95th percentile on the box; 2.7 ms and 4.0 ms on the PC loopback
+  - 65 to 69 bytes per 30 Hz beat, including the 8-byte header
+  - encoding cost 21 ms of CPU per second of audio on the box and 42 to 47 ms on the PC; decoding plus the signal processing cost 31 ms on the box
+  - zero packets were sent while "Guest's here" was on
+- **No tunnel test was run.** The real tunnel's latency is not measured yet.
+
+### Waiting for Drayden, after hangup
+The exact steps are in the README and in the report: start the PC side, switch on `sync_enabled` and `audio_stream_enabled`, start the poller and the receiver, and restart the box.
+
+## 2026-11-24, 11:44 PM to 11:59 PM MST: Local word-level ASR installed in its own PC folder (voice call 8d6121ae)
+
+**Approval.** Drayden approved, spoken on voice call 8d6121ae at 11:44 PM MST, installing a local speech recognizer on his Windows PC with word-level timestamps, for the perception system's per-word acoustic slices. It had to be local, with no cloud and no metered APIs, and light enough to run alongside capture. The live microphone was left off.
+
+**Choice.** `faster-whisper` 1.2.1 with CTranslate2 `int8` on CPU, English `base.en`, `word_timestamps=True`. The capture stack already uses this exact model and compute type. The 148 MB snapshot is already on disk at `C:\Users\<PC_USER>\IrisCall-Windows\models\models--Systran--faster-whisper-base.en\snapshots\3d3d5dee26484f91867d81cb899cfcf72b96be6c`, so nothing large was downloaded. `tiny.en` was not chosen because it is not cached (it would have needed a download during the live call) and its word boundaries are a bit worse. `sherpa-onnx` was left as a later option for streaming; it would have needed a new model. The PC is an AMD A8-9600 (4 cores at 3.1 GHz, Radeon R9 M360, no CUDA, 16 GB RAM with about 7.7 GB free, 864 GB free on C:). The wrapper defaults to 2 CPU threads and below-normal priority so capture can keep the other cores.
+
+### What was installed
+- New folder only: `C:\Users\<PC_USER>\GrokBot-CallCapture\word-asr\`, with its own `.venv` (Python 3.13.17). About 280 MB.
+- Packages: `faster-whisper` 1.2.1, `ctranslate2` 4.9.0, `av` 19.0.2, `onnxruntime` 1.31.1, `tokenizers` 0.23.3, `huggingface_hub` 2.4.0, `numpy` 2.5.5, `psutil` 7.2.2.
+- Scripts (mirrored to the box at `jobs/audio-enrich/pc/word-asr/`, without the model or the venv): `word_asr.py` (file in, JSON words out, plus a chunked mode), `run_offline_test.py`, `requirements.txt`, `README.md`.
+- The live capture process, its files, its venv, `audio-pipe`, and `audio-features` were not touched. Capture pids 2700 and 11240 were still running after the test, unchanged. No microphone was opened. No model cache was created under `word-asr` or the user Hugging Face hub.
+
+### Offline test (11:55 PM to 11:58 PM MST)
+Completed recording only: `C:\Users\<PC_USER>\GrokBot-CallCapture\audio\call-2026-11-24-29-you.opus`, a 50-second window starting 20 minutes in. The live call stem `call-2026-11-24-30` was refused. Raw audio did not leave the PC. The compact report is `jobs/audio-enrich/pc/word-asr/test-results/summary.json`.
+
+**File mode (the whole 50 s window).** Word timestamps work.
+- 113 words in 12.2 s wall time. Real-time factor **0.243**.
+- Peak RAM 166 MB. Process CPU 153%, which is 38% of all 4 cores, with 2 threads. Model load took 11.2 s.
+- Timestamps were monotonic, with no overlaps and all 113 words inside the window.
+- Sentence-final pauses of 0.5 to 1.7 seconds lined up with the punctuation (after "package?", "item?", "built.").
+- First 15 words, start–end in seconds: update 0.00–0.44, so 0.44–0.78, can 0.78–1.08, we 1.08–1.28, can 1.28–2.08, we 2.08–2.26, design 2.26–2.62, it 2.62–2.94, or 2.94–3.10, do 3.10–3.24, it 3.24–3.40, can 3.40–3.62, you 3.62–3.80, do 3.80–3.94, as 3.94–4.08.
+- Known limitation: a few low-confidence words smear. One "concrete" was stretched over 3.5 s at probability 0.08, and a neighboring "a" had zero duration. High-confidence words look tight.
+
+**Chunked mode (2.0 s windows, no overlap), lag estimate.**
+- 25 chunks. Median wall **3.2 s** per chunk, mean 4.0 s, 95th percentile 9.8 s, max 11.2 s. Mean real-time factor 1.98. Peak RAM 164 MB.
+- This does not reliably meet the 1–2 second lag target on this CPU. Short Whisper windows have a high per-call overhead. A streaming `sherpa-onnx` transducer is the follow-up if tighter lag is required. Batch/file mode is already well under real time, so alignment after a short buffer is fine for tonight's tests.
+- Live recognition was not started.
+
+### Risks of running it alongside capture
+The live capture process already has `base.en` loaded in its own venv. A second process will add about 166 MB of RAM and, while transcribing, about 38% of the machine's CPU at 2 threads. Default below-normal priority and 2-thread cap are there so capture and the live call keep the other cores. If both run heavy work at once, the real-time factor will get worse and capture transcription could slow. Do not point this at the live call recording, and do not start a live-mic loop from this folder while a call is being captured.
