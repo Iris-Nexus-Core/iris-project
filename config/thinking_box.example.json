@@ -1,0 +1,16 @@
+{
+  "_comment": "Thinking box (awareness bubble) v1 plumbing, jobs/thinking-box/. Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Separate process beside the turn loop: clock-driven heartbeat, perception window, freeze on any turn, no model or network calls. NOT wired into live calls, HOT_START, close-out or the voice loop. Missing or unreadable config means OFF. Env override: THINKING_BOX_ENABLED=1|0; config path override: THINKING_BOX_CONFIG. Every value below is hot-reloaded by a running process (checked about once a second); setting enabled false makes a running process exit cleanly.",
+  "thinking_box": {
+    "enabled": false,
+    "heartbeat_seconds": 60,
+    "quiet_seconds_after_turn": 20,
+    "freeze_poll_seconds": 0.25,
+    "window_max_turns": 200,
+    "window_max_chars_per_turn": 20000,
+    "window_max_total_chars": 400000,
+    "summary_excerpt_chars": 4000,
+    "backfill_hours_on_first_run": 24,
+    "debug_log_idle_beats": false
+  },
+  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Running it continuously or wiring it in is Drayden's decision."
+}

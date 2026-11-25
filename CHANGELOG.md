@@ -786,3 +786,26 @@ During call 83465010 Drayden ordered IrisCall deleted. Iris started to remove it
 
 ## 2026-11-24 7:26 PM MST: close-out driver turned ON
 At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 13/13. config/closeout_driver.json enabled=true; backup closeout_driver.json.backup-20261124-1926-pre-on. Manual side-by-side close-outs end.
+
+## 2026-11-24, 10:01 PM to 10:09 PM MST: Cognitive-architecture Findings 1, 3 and 7 built, shipped OFF (voice call 8d6121ae)
+**Approved.** Drayden approved Findings 1, 3 and 7 of the wish list's "Cognitive architecture findings" for build at about 10:00 PM MST on call 8d6121ae. Findings 2, 4, 5, 6, 8, 9 and 10 are deferred, with no build without a talk first. None of them was built.
+
+**Added (new files only).**
+- `jobs/cognitive-arch/activation.py`:
+  - **Finding 1: ACT-R base-level activation** computes the memory weight. The formula is B = ln Σ (D_j+1)^-0.5 over each use or anchor, then D_eff = e^(-(B+S)/0.5) − 1, weight = (1+2·I_eff)/(1+D_eff), and a retrieval threshold of A ≥ ln(1/5).
+  - It keeps the existing distance D, the 90-day importance half-life, and the steps from focus with the HIGH/MID override.
+  - With one use and no spreading, it reproduces `memory_weight.assess()` exactly.
+  - **Finding 3: spreading activation.** S_i = Σ (W/n)·max(0, 2 − ln fan_j) over the focus cues, capped at 1.0. It also supports cross-links from memories already in focus, and `primed()` ranks what the recall trigger should look up first.
+- `jobs/cognitive-arch/surprise.py`, **Finding 7: prediction error.** Each call line is scored against a smoothed unigram model of the prior record (earlier SUMMARIES blocks and relay dumps). The model updates as the call goes. The score combines surprisal, novelty, and expectation-violation markers, weighted by line length. The most surprising lines are marked "must keep", and an audit lists the ones a summary does not cover.
+- `jobs/cognitive-arch/adapter.py`: a read-only bridge to memory_weights.json, topics_index.json, MANIFEST, SUMMARIES.md and relay dumps. Its CLI commands are `status`, `weights`, `prime`, and `audit`, and all of them only print. `live_assess()` and `summary_keep_check()` are the seams for a future hook. With the toggle off, they return the existing result or None.
+- `jobs/cognitive-arch/cognitive_arch_toggle.py`, `jobs/cognitive-arch/README.md`, and `config/cognitive_arch.json`. The config has `enabled: false` and all three finding flags false. The env override is `COGNITIVE_ARCH_ENABLED=1|0`, and a missing config means off.
+- `tests/test_cognitive_arch.py`: 32 tests.
+
+**Not changed.** memory_weight.py, between_calls.py, memory_focus.md, HOT_START, closeout.py, SUMMARIES.md and the live voice loop were not touched. Nothing is wired in. No core file was touched, and `core_gate.py check` PASS shows 7 of 7 hashes matching.
+
+**Tests.** The official runner was used with the scaffold at 0 (its current setting). Results are in `reviews/cognitive-arch-2026-11-24/suites/`.
+- Baseline at 10:01 PM: 1,666 run, 58 fail, 5 errors, 2 skipped.
+- After the build at 10:07 PM: 1,698 run, 58 fail, 5 errors, 2 skipped.
+- The failing tests are identical to the baseline. The 32 new tests all pass, and the top-level suite passes 229 of 229.
+
+**Backup.** `CHANGELOG.md.backup-20261124-2207`. No other existing file was edited.
