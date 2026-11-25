@@ -2,7 +2,7 @@
 
 Directed by Drayden on voice call 8d6121ae, Tuesday November 24, 2026, about 10:15 PM MST. The heartbeat control in beats per minute was added at his direction at 10:21 PM MST. Built on Iris's computer (this box), because the turn data and summary files live here. Nothing on Drayden's PC was touched.
 
-**Status: built, tested, shipped OFF. Not wired into live calls, HOT_START, close-out, or the voice loop.** Nothing reads its output yet.
+**Status: built and tested. Drayden approved turning it ON at 10:35 PM MST on call 8d6121ae, and it runs continuously on this box. It is not wired into live calls, HOT_START, close-out, or the voice loop.** Nothing reads its output yet.
 
 ## What it is
 
@@ -25,21 +25,37 @@ On the first run it backfills 24 hours. Older live files and call files are mark
 
 **Idle beats are cheap and silent.** Before reading anything, a beat stats the files and compares sizes and mtimes with its cursors. If nothing changed, it reads nothing, writes nothing, prints nothing, and logs nothing. The debug flag `debug_log_idle_beats` is off.
 
-## Preemption: the conversation always wins
+## Turns: quiet-down, Drayden-only triggers, and the hard stop
 
-A watcher thread polls cheap stat signals every 0.25 s:
+**Quiet-down (Drayden, 10:30 PM MST; the default, `turn_mode: "quiet"`).** A turn no longer stops the box. The box keeps a faint background presence, so it stays the anchor process with turns orbiting it.
 
-- the newest live-capture file,
-- the voice-calls folder,
-- `search-index.db` and its WAL (inbound relays and messages land there within seconds),
-- `run/TURN` (a turn ping).
+- **Entering quiet.** This is immediate. The watcher thread checks every 0.25 s.
+- **Rate while quiet.** `quiet_beats_per_minute` sets an absolute rate. The default is 6, one light beat every 10 s, and it is clamped to 1 to 600.
+- **What a light beat does.** It advances the live-capture cursor and appends new turn text to the perception window, and nothing else. Its time budget is `quiet_beat_budget_ms` (default 20 ms). It stops at a line boundary when the budget runs out, and the rest is read once on a later beat.
+- **What a light beat does not do.** It does not re-read summary files, read call files or MANIFEST, write to disk, print anything, or log anything at INFO level.
+- **Saving.** Light-beat progress is held in memory. The next full beat saves it, and so does a clean stop.
+- **CPU priority.** The process runs at `nice` 10, so the turn always gets the processor first.
+- **Leaving quiet.** `quiet_seconds_after_turn` (2 s) after the last trigger, the box returns to the full heartbeat, and a full beat runs at once to catch up.
+- A full beat that is running when a turn starts aborts between lines and commits nothing.
 
-Any change freezes the loop at once. The loop also freezes, and stays frozen, while the manual sentinel `run/FREEZE` exists.
+**Freeze fallback (`turn_mode: "freeze"`).** This is the old behaviour. A turn stops the box completely until 2 s after the last trigger.
 
-- A beat that is due while frozen is deferred.
-- A beat already running checks the freeze between every line, every turn, and every 64 KB chunk. If the freeze is set, the beat raises `Preempted` and commits nothing. The cursors stay where they were, so the next beat re-reads that work exactly once.
+**Hard stop.** While `run/FREEZE` exists (`tbox.py freeze`), no beats run at all, in either mode. A light beat in progress aborts. `tbox.py thaw` releases it. `stop.sh` is unchanged.
 
-The search-index signal is a heuristic: any message written to the index, not only Drayden's, counts as activity. It errs toward freezing.
+**What counts as a turn (Drayden, 10:34 PM MST).** Only Drayden's own voice or messages trigger quiet-down. System messages are noise that the box sheds.
+
+| Detector | Triggers on | Never triggers on |
+|---|---|---|
+| `live-capture` (`user_lines`) | New complete lines in the newest day file with role user and kind relay (what Drayden said on the call, relayed) or wrap-up (his last words) | Iris's replies (assistant), "The call ended." notices, `reconciled` and `kept` records, anything with a system marker |
+| `search-index` (`user_index`) | A stat change of `search-index.db` or its WAL. The box then reads only the user-role rows of this agent from the last 2 minutes, read-only, and fires on entry ids it has not seen before: voice relays (in_main_chat=0) and Drayden's typed owner-chat messages (in_main_chat=1) | Assistant rows (Iris), rows that carry a system marker, rows re-inserted by an index rebuild (seen ids and the 2-minute window filter them out; row ids are not used because the index rebuilds itself) |
+| `turn-ping` (`run/TURN`) | `ping_turn()` from a future turn loop, which should call it only when Drayden starts a turn | n/a |
+
+- **System markers.** Text that starts with `The call ended.`, `[`, `<`, `background task`, `routine `, `subagent`, `system:`, `task completed`, `task finished`, or `search results`, or that contains `GROK_BOT_HIDDEN_PROMPT` or `[inbound]`. The one exception is text that holds "What the user said on the call:" without starting with "The call ended." That counts as Drayden.
+- **Unknown speakers.** A row with no user or assistant role, or with empty text, is classed "unknown". It never triggers, and it is shed.
+- **Deduplication.** A relay reaches the index first and live-capture about 10 s later. Its entry id counts as a trigger only once.
+- **What no longer triggers.** New call files and summary-file writes are no longer triggers. They are ingested on full beats as before.
+
+**What goes into the window.** Drayden's turns and Iris's turns (her relayed replies and her spoken lines from call files) are kept as turn text. System notices, call-file turns whose speaker is neither user nor assistant, and unknown lines are shed: they are counted, not kept. The counts are in `state.json` and in the snapshot as `ingested_totals` (`drayden`, `iris`, `system_shed`, `unknown_shed`). Owner-chat messages are triggers only. They are not copied into the window.
 
 ## Crash safety
 
@@ -47,7 +63,7 @@ State and snapshot writes go to a temp file, then fsync, then an atomic rename, 
 
 ## Commands
 
-    # toggle: /workspace/iris/config/thinking_box.json  ->  "enabled": false (shipped OFF)
+    # toggle: /workspace/iris/config/thinking_box.json  ->  "enabled" (shipped OFF; turned ON by Drayden 2026-11-24 10:35 PM MST)
     /workspace/iris/jobs/thinking-box/start.sh          # refuses while OFF (exit 3)
     /workspace/iris/jobs/thinking-box/stop.sh
     python3 /workspace/iris/jobs/thinking-box/tbox.py status
@@ -64,7 +80,7 @@ Overrides: `THINKING_BOX_ENABLED=1|0` overrides the toggle for one process, and 
 
 ## Config keys (`thinking_box` block, all hot-reloaded)
 
-`enabled` (false), `beats_per_minute` (66), `quiet_seconds_after_turn` (20), `freeze_poll_seconds` (0.25), `window_max_turns` (200), `window_max_chars_per_turn` (20000), `window_max_total_chars` (400000), `summary_excerpt_chars` (4000), `backfill_hours_on_first_run` (24), `debug_log_idle_beats` (false). If `enabled` is set false while the box is running, the process exits cleanly.
+`enabled`, `beats_per_minute` (66), `quiet_seconds_after_turn` (2), `turn_mode` ("quiet" | "freeze"), `quiet_beats_per_minute` (6), `quiet_beat_budget_ms` (20), `nice` (10), `freeze_poll_seconds` (0.25), `window_max_turns` (200), `window_max_chars_per_turn` (20000), `window_max_total_chars` (400000), `summary_excerpt_chars` (4000), `backfill_hours_on_first_run` (24), `debug_log_idle_beats` (false). If `enabled` is set false while the box is running, the process exits cleanly.
 
 ## Files
 
@@ -76,8 +92,7 @@ Overrides: `THINKING_BOX_ENABLED=1|0` overrides the toggle for one process, and 
 
 These are left for Drayden:
 
-- Running it continuously: turning the toggle on, and starting it at boot or from a routine.
+- Restarting it automatically after the box is replaced or rebooted. Today it is started by hand with `start.sh`.
 - Wiring the handoff into the turn loop, and having the turn loop call `ping_turn()`.
 - Any model or summarizing work inside the box.
 - Feeding its output back into presence.
-- Whether the quiet period should be shorter during calls.

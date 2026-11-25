@@ -51,8 +51,8 @@ class Tree(unittest.TestCase):
                            "handoff_dir": str(r / "handoff"), "live_capture_dir": str(r / "live"),
                            "voice_calls_dir": str(r / "calls"), "manifest": str(r / "manifest.jsonl"),
                            "summary_files": [str(r / "sum" / "SUMMARIES.md"), str(r / "hot" / "HOT_START.txt"), str(r / "hot" / "nope.md")],
-                           "activity": [{"name": "live", "mode": "newest", "path": str(r / "live"), "glob": "day-*.jsonl"},
-                                        {"name": "calls", "mode": "dir", "path": str(r / "calls")},
+                           "activity": [{"name": "live", "mode": "user_lines", "path": str(r / "live"), "glob": "day-*.jsonl"},
+                                        {"name": "index", "mode": "user_index", "path": str(r / "index.db"), "agent_id": "A"},
                                         {"name": "turn-ping", "mode": "file", "path": str(r / "run" / "TURN")}]}}
         block.update(kw)
         self.cfgfile.write_text(json.dumps({"thinking_box": block}))
@@ -509,6 +509,106 @@ class TestQuietMode(Tree):
             p.send_signal(signal.SIGTERM)
             out, err = p.communicate(timeout=10)
         self.assertEqual((p.returncode, out, err), (0, b"", b""))
+
+
+class TestDraydenOnlyTrigger(Tree):
+    """Drayden, 10:34 PM MST: only his own voice or messages quiet the box; system messages are shed."""
+
+    def setUp(self):
+        super().setUp()
+        import sqlite3
+        self.db = sqlite3.connect(self.r / "index.db")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, agent_id TEXT, entry_id TEXT, role TEXT, "
+                        "timestamp_ms INTEGER, body TEXT, seq INTEGER, in_main_chat INTEGER)")
+        self.db.commit()
+        self.n = 0
+
+    def tearDown(self):
+        self.db.close()
+        super().tearDown()
+
+    def row(self, role, body, age_s=0, agent="A", main=0):
+        self.n += 1
+        self.db.execute("INSERT INTO messages (agent_id, entry_id, role, timestamp_ms, body, seq, in_main_chat) VALUES (?,?,?,?,?,?,?)",
+                        (agent, f"t{self.n}{'u' if role == 'user' else 's'}", role, int((time.time() - age_s) * 1000), body, self.n, main))
+        self.db.commit()
+
+    def pre(self):
+        cfg = self.cfg()
+        clock = [0.0]
+        p = tb.Preemption(lambda: cfg, clock=lambda: clock[0])
+        self.assertEqual(p.poll(), "full")
+        return p, clock
+
+    def test_classify_text(self):
+        c = tb.classify_text
+        self.assertEqual(c("user", "Build the thinking box"), "drayden")
+        self.assertEqual(c("user", 'You got cut off. What the user said on the call: "hello"'), "drayden")
+        self.assertEqual(c("assistant", "Here is the result"), "iris")
+        for noise in ("The call ended. The caller hung up.", "[inbound] New message on a channel", "<system_reminder>x",
+                      "Background task finished: report ready", "Routine wake: daily digest", "Search results for X",
+                      "x [GROK_BOT_HIDDEN_PROMPT] y"):
+            self.assertEqual(c("user", noise), "system", noise)
+        self.assertEqual(c(None, "who said this"), "unknown")
+        self.assertEqual(c("user", "   "), "unknown")
+        self.assertEqual(tb.classify_live({"role": "user", "kind": "end", "text": "anything"}), "system")
+
+    def test_live_lines_only_drayden_triggers(self):
+        pre, clock = self.pre()
+        self.live(item("r1", "Iris reply", role="assistant", kind="reply"))
+        self.assertEqual(pre.poll(), "full")
+        self.live(item("e1", "The call ended.", kind="end"))
+        self.assertEqual(pre.poll(), "full")
+        self.live(json.dumps({"type": "reconciled", "entry_ids": ["r1"], "call_id": "c"}) + "\n")
+        self.assertEqual(pre.poll(), "full")
+        self.live(item("u1", "Drayden asks something"))
+        self.assertEqual(pre.poll(), "quiet")
+        self.assertIn("activity:live", pre.last_reason)
+        self.assertEqual(pre.shed_count(), 1)
+
+    def test_index_rows_only_drayden_triggers(self):
+        pre, clock = self.pre()
+        self.row("assistant", "Iris answered")
+        self.assertEqual(pre.poll(), "full")
+        self.row("user", "Background task finished: inventory done")
+        self.assertEqual(pre.poll(), "full")
+        self.row("user", "Drayden typed this", agent="OTHER")
+        self.assertEqual(pre.poll(), "full")
+        self.row("user", "re-indexed old message", age_s=3600)
+        self.assertEqual(pre.poll(), "full")
+        self.row("user", "Drayden's own message", main=1)
+        self.assertEqual(pre.poll(), "quiet")
+        self.assertIn("activity:index", pre.last_reason)
+        self.assertEqual(pre.shed_count(), 1)
+
+    def test_same_relay_in_index_then_live_counts_once(self):
+        pre, clock = self.pre()
+        self.row("user", "a relay")  # entry id t1u
+        self.assertEqual(pre.poll(), "quiet")
+        clock[0] += 25
+        self.assertEqual(pre.poll(), "full")
+        self.live(item("t1u", "a relay"))  # the voice monitor writes it ~10 s later
+        self.assertEqual(pre.poll(), "full")
+        self.assertEqual(pre.quiets, 1)
+
+    def test_new_call_file_and_summary_writes_do_not_trigger(self):
+        pre, clock = self.pre()
+        (self.r / "calls" / "call-z.json").write_text("{}")
+        (self.r / "hot" / "HOT_START.txt").write_text("changed")
+        self.assertEqual(pre.poll(), "full")
+
+    def test_ingest_sheds_system_keeps_iris_and_counts(self):
+        self.live(item("u", "Drayden relay") + item("i", "Iris reply", role="assistant", kind="reply")
+                  + item("e", "The call ended.", kind="end") + item("b", "[inbound] routine wake"))
+        (self.r / "calls" / "call-1.json").write_text(json.dumps({"callId": "call-1", "turns": [
+            {"id": "a", "speaker": "user", "text": "spoken", "atMs": 1}, {"id": "b", "speaker": "assistant", "text": "said", "atMs": 2},
+            {"id": "c", "speaker": "system", "text": "tool output", "atMs": 3}]}))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        texts = {t["text"] for t in st["window"]["turns"]}
+        self.assertEqual(texts, {"Drayden relay", "Iris reply", "spoken", "said"})
+        self.assertEqual(st["ingested"], {"drayden": 2, "iris": 2, "system_shed": 3, "unknown_shed": 0})
+        self.assertEqual({t["side"] for t in st["window"]["turns"]} - {"iris", "drayden"}, {"drayden (relayed by the call agent)"})
 
 
 class TestNoNetwork(unittest.TestCase):

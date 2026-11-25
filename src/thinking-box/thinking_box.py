@@ -7,7 +7,7 @@ HOT_START, close-out or the voice loop.
 
 What it is
   * A separate process with its own clock-driven heartbeat, set in beats per minute
-    (default 66 BPM, about 0.909 s per beat; clamped to 1..600 BPM). The loop rereads the
+    (default 66 BPM, about 0.909 s per beat; clamped to 1..3600 BPM). The loop rereads the
     config every beat, so a change applies without a restart. Knob: tbox.py bpm 66|+10|-10.
   * Each beat reads, from files only, whatever is new since the last beat:
       - live turns from the voice monitor's capture (/workspace/voice-monitor/live-capture/
@@ -72,7 +72,7 @@ DEFAULTS = {
     "backfill_hours_on_first_run": 24.0,
     "debug_log_idle_beats": False,
 }
-BPM_MIN, BPM_MAX = 1.0, 600.0
+BPM_MIN, BPM_MAX = 1.0, 3600.0  # raised from 600 by Drayden 2026-11-24 10:44 PM MST (30 Hz test)
 DEFAULT_BPM = 66.0
 TURN_MODES = ("quiet", "freeze")
 FULL, QUIET, FROZEN = "full", "quiet", "frozen"
@@ -1212,7 +1212,7 @@ def cmd_status():
 def cmd_bpm(arg=None, path=None):
     """Show or set the heartbeat in beats per minute: bpm | bpm 66 | bpm +10 | bpm -10.
     Writes only thinking_box.beats_per_minute in the config, atomically; a running box applies it
-    on its next beat without a restart. Clamped to 1..600."""
+    on its next beat without a restart. Clamped to 1..3600."""
     path = Path(path) if path else config_path()
     cur = load_config(path)["beats_per_minute"]
     if arg is None:
@@ -1243,7 +1243,7 @@ def cmd_bpm(arg=None, path=None):
     for h in list(log.handlers):
         log.removeHandler(h)
         h.close()
-    print(f"{cur:g} -> {new:g} BPM ({60.0 / new:.3f} s per beat)" + (" (clamped to 1..600)" if new != round(val, 3) else ""))
+    print(f"{cur:g} -> {new:g} BPM ({60.0 / new:.3f} s per beat)" + (" (clamped to 1..3600)" if new != round(val, 3) else ""))
     return 0
 
 

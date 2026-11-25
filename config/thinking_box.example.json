@@ -1,20 +1,20 @@
 {
-  "_comment": "Thinking box (awareness bubble) v1 plumbing, jobs/thinking-box/. Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Separate process beside the turn loop: clock-driven heartbeat, perception window, quiet-down on Drayden's own turns only (10:34 PM MST), no model or network calls. NOT wired into live calls, HOT_START, close-out or the voice loop. Missing or unreadable config means OFF. Env override: THINKING_BOX_ENABLED=1|0; config path override: THINKING_BOX_CONFIG. beats_per_minute is the heartbeat control (Drayden, 10:21 PM MST: default 66 BPM, about 0.909 s per beat, clamped 1..600; knob: jobs/thinking-box/tbox.py bpm 66|+10|-10). Every value below is hot-reloaded by a running process (checked about once a second); setting enabled false makes a running process exit cleanly. Turn behaviour (Drayden, 10:30 PM MST): turn_mode 'quiet' (default) means turn activity QUIETS the box instead of stopping it: it keeps a faint pulse at quiet_beats_per_minute (default 6, clamped 1..600) and does light work only (append new live turn text to the window within quiet_beat_budget_ms, in memory; no summary rereads, no call files, no disk writes), then returns to the full beat quiet_seconds_after_turn after the last activity. turn_mode 'freeze' restores the old full stop on a turn. The run/FREEZE file is always a hard stop. nice = CPU priority of the process (0..19).",
-  "thinking_box": {
-    "enabled": true,
-    "beats_per_minute": 66,
-    "quiet_seconds_after_turn": 2,
-    "turn_mode": "quiet",
-    "quiet_beats_per_minute": 6,
-    "quiet_beat_budget_ms": 20,
-    "nice": 10,
-    "freeze_poll_seconds": 0.25,
-    "window_max_turns": 200,
-    "window_max_chars_per_turn": 20000,
-    "window_max_total_chars": 400000,
-    "summary_excerpt_chars": 4000,
-    "backfill_hours_on_first_run": 24,
-    "debug_log_idle_beats": false
-  },
-  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turned ON by Drayden at 10:35 PM MST on call 8d6121ae (66 BPM, turn_mode quiet, 2 s return). Still not wired into live calls, HOT_START, close-out or the voice loop; no model calls. Rollback: set enabled false (a running box exits within about a second) or run jobs/thinking-box/stop.sh."
+ "_comment": "Thinking box (awareness bubble) v1 plumbing, jobs/thinking-box/. Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Separate process beside the turn loop: clock-driven heartbeat, perception window, quiet-down on Drayden's own turns only (10:34 PM MST), no model or network calls. NOT wired into live calls, HOT_START, close-out or the voice loop. Missing or unreadable config means OFF. Env override: THINKING_BOX_ENABLED=1|0; config path override: THINKING_BOX_CONFIG. beats_per_minute is the heartbeat control (Drayden, 10:21 PM MST: default 66 BPM, about 0.909 s per beat, clamped 1..600; knob: jobs/thinking-box/tbox.py bpm 66|+10|-10). Every value below is hot-reloaded by a running process (checked about once a second); setting enabled false makes a running process exit cleanly. Turn behaviour (Drayden, 10:30 PM MST): turn_mode 'quiet' (default) means turn activity QUIETS the box instead of stopping it: it keeps a faint pulse at quiet_beats_per_minute (default 6, clamped 1..600) and does light work only (append new live turn text to the window within quiet_beat_budget_ms, in memory; no summary rereads, no call files, no disk writes), then returns to the full beat quiet_seconds_after_turn after the last activity. turn_mode 'freeze' restores the old full stop on a turn. The run/FREEZE file is always a hard stop. nice = CPU priority of the process (0..19).",
+ "thinking_box": {
+  "enabled": true,
+  "beats_per_minute": 1800.0,
+  "quiet_seconds_after_turn": 2,
+  "turn_mode": "quiet",
+  "quiet_beats_per_minute": 6,
+  "quiet_beat_budget_ms": 20,
+  "nice": 10,
+  "freeze_poll_seconds": 0.25,
+  "window_max_turns": 200,
+  "window_max_chars_per_turn": 20000,
+  "window_max_total_chars": 400000,
+  "summary_excerpt_chars": 4000,
+  "backfill_hours_on_first_run": 24,
+  "debug_log_idle_beats": false
+ },
+ "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turned ON by Drayden at 10:35 PM MST on call 8d6121ae (66 BPM, turn_mode quiet, 2 s return). Still not wired into live calls, HOT_START, close-out or the voice loop; no model calls. Rollback: set enabled false (a running box exits within about a second) or run jobs/thinking-box/stop.sh."
 }

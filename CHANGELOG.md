@@ -850,3 +850,51 @@ At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 
 
 
 ## 2026-11-24 10:30 PM MST: thinking box quiet wait shortened
+
+## 2026-11-24, 10:31 PM to 10:43 PM MST: Thinking box quiet-down, Drayden-only triggers, turned ON (voice call 8d6121ae)
+**Directed.** On call 8d6121ae Drayden gave three directions:
+- **10:30 PM: quiet-down instead of a freeze.** A turn should quiet the box down rather than stop it.
+- **10:34 PM: Drayden-only triggers.** Only his own voice or messages may trigger the quiet-down. System messages are shed.
+- **10:35 PM: turn it on.** Approved to run continuously on this box.
+
+**Changed.**
+- `jobs/thinking-box/thinking_box.py`: backups `*.backup-2026-11-24-2231-pre-quiet` and `*.backup-2026-11-24-2236-pre-drayden-only`.
+  - **Turn modes.** The new setting is `turn_mode`, with `quiet` (the default) or `freeze`.
+    - In quiet mode, turn activity puts the box in a quiet state. It keeps beating at `quiet_beats_per_minute` (default 6, clamped to 1 to 600).
+    - Each light beat only advances the live-capture cursor and appends new turn text to the window, inside `quiet_beat_budget_ms` (20 ms). It checks between lines, holds its progress in memory, and writes nothing to disk. It does not re-read summaries or read call files or MANIFEST.
+    - The next full beat, or a clean stop, persists that progress.
+    - The process runs at `nice` 10.
+    - The box returns to the full 66 BPM beat 2 s after the last trigger.
+    - `freeze` restores the old full stop on a turn.
+  - **Hard stop.** `run/FREEZE` is a hard stop in both modes.
+  - **Triggers.** Only Drayden-originated turns trigger the quiet-down:
+    - user-role relay and wrap-up lines in live-capture;
+    - user-role rows from the last 2 minutes in the search index (voice relays and owner-chat messages), tracked by entry id because the index re-inserts rows with new ids;
+    - `run/TURN` pings.
+  - **What no longer triggers.** Iris's replies, "The call ended." notices, text with a system marker (`[`, `<`, background task, routine, subagent, tool or search output, hidden-prompt markers), unknown speakers, new call files, and summary writes. The same relay arriving in both the index and live-capture counts once.
+  - **What enters the window.** Drayden's and Iris's turns are kept. System and unknown lines are shed and only counted; the counts are `ingested` in the state and `ingested_totals` in the snapshot.
+- `config/thinking_box.json`: backups `*.backup-2026-11-24-2231-pre-quiet`, `*-2236-pre-drayden-only`, and `*-2241-pre-on`.
+  - New keys: `turn_mode`, `quiet_beats_per_minute`, `quiet_beat_budget_ms`, and `nice`.
+  - It is now `enabled: true`, `beats_per_minute: 66`, `turn_mode: quiet`, and `quiet_seconds_after_turn: 2`.
+  - The `_set_off` note records the switch-on by Drayden at 10:35 PM MST.
+- `tests/test_thinking_box.py`: 39 tests (backups as above). New tests cover the quiet state, its faint beats and light work, the transitions, the freeze fallback, the FREEZE hard stop, light-beat budget yielding, and user versus system classification for live lines and index rows.
+- The README was rewritten for the new turn behaviour.
+- A quiet-mode smoke test was added: `reviews/thinking-box-2026-11-24/smoke/smoke_quiet.py` and `smoke_quiet_result.json`.
+
+**Smoke run (10:33 to 10:35 PM MST, scratch live file).**
+- With a simulated turn line every second for 40 s, the box entered quiet in 0.25 s.
+- It made 4 light beats, 0 full beats, and 0 freezes, using 0.125% of one core. Idle at the full beat, it used 0.10% of one core.
+- It returned to the full beat 2.06 s after the last line.
+- No beats ran while FREEZE was held. The result file counts 1 there, but that is the "beat deferred" log line.
+- All 42 simulated lines were in the window, with no duplicates.
+
+**Tests.** The official runner was used with the scaffold at 0. The total was 1,737 run, 58 fail, 5 errors, 2 skipped, against 1,725 before this change. The failing tests are identical to the 1,698 baseline.
+
+**Turned ON at 10:41 PM MST.** `start.sh` started pid 1713491 in its own session at nice 10.
+- **Backfill (24 h):** 357 live-capture turns and 1,670 call-file turns were read. In total, 927 were Drayden's, 1,100 were Iris's, and 11 system lines were shed. All 9 summary files were loaded.
+- **Snapshot:** 148,346 bytes, 200 turns.
+- **Steady state:** 0.43% of one core and about 27.9 MB of memory.
+- It is still not wired into live calls, HOT_START, close-out, or the voice loop, and it makes no model calls. Rollback: `jobs/thinking-box/stop.sh`, or set `enabled` to false.
+
+## 2026-11-24 10:45 PM MST: thinking box heartbeat set to 30 Hz
+- Drayden (call 8d6121ae, 10:44 PM MST): beats_per_minute 66 -> 1800 (30 beats per second, 0.033 s). BPM_MAX clamp raised 600 -> 3600 in thinking_box.py (backups *.backup-*-pre-1800). Box restarted (old pid 1713491, new pid 1715371). Everything else unchanged.
