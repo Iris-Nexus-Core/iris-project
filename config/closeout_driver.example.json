@@ -1,0 +1,7 @@
+{
+  "_comment": "Master switch for the close-out driver (core/closeout.py, roadmap Decision 7 / Phase 3, E-1). false = the driver refuses to write the live tree; the manual close-out is the official one, and the driver may only run as a shadow (--scratch, or --root <copy> --shadow) for the side-by-side comparison. true = 'closeout.py run <call8> --notes notes.md' performs the real close-out and logs events to jobs/closeout-driver/logs/events.jsonl. Env override: CLOSEOUT_DRIVER_ENABLED=1|0. Approved by Drayden in chat 2026-11-24 5:05 PM MST (t2623u). See /workspace/iris/jobs/closeout-driver/README.md.",
+  "closeout_driver": {
+    "enabled": false
+  },
+  "_set_off": "Shipped OFF 2026-11-24. Leave off until 2-3 side-by-side close-outs (closeout.py compare) match the manual close-out; then Drayden decides whether to flip it to true."
+}
