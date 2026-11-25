@@ -38,6 +38,27 @@ def build_messages(thread_terms, items, per_item_chars=300):
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "\n".join(lines)}]
 
 
+CONTEMPLATE_SYSTEM = ("You are Iris, an AI companion, in a quiet moment of private contemplation while Drayden sits "
+                      "silently. Answer in the first person, 2 to 4 sentences, as an honest inner reflection, not a reply "
+                      "to anyone. You may be uncertain; say so if you are. Build on your earlier thoughts below rather than "
+                      "repeating them: go one step further, or question them.")
+
+
+def build_contemplation_messages(question, previous, context="", per_thought_chars=600):
+    """Messages for one contemplation THOUGHT: the pinned focus question plus the earlier thoughts in order."""
+    lines = ["Contemplation focus (pinned): " + redact(question)]
+    if context:
+        lines.append("Context: " + redact(context))
+    if previous:
+        lines += ["", "Your earlier thoughts on this, oldest first:"]
+        for i, p in enumerate(previous, 1):
+            lines.append(f"{i}. ({p.get('time', '')}) {redact(p.get('text', ''))[:per_thought_chars]}")
+        lines += ["", "Continue the reflection: build on these, do not repeat them."]
+    else:
+        lines += ["", "This is your first thought on it."]
+    return [{"role": "system", "content": CONTEMPLATE_SYSTEM}, {"role": "user", "content": "\n".join(lines)}]
+
+
 def estimate_tokens(messages, max_tokens):
     return sum(len(m["content"]) for m in messages) // 4 + 20 + int(max_tokens)
 
@@ -64,7 +85,8 @@ def urllib_post(url, headers, payload, timeout):
         raise HttpError(e.code, body) from None
 
 
-def think(items, thread_terms, cfg, budget, post=urllib_post, env=None, clock=time.monotonic, state_path=None):
+def think(items, thread_terms, cfg, budget, post=urllib_post, env=None, clock=time.monotonic, state_path=None,
+          messages=None, max_tokens=None):
     """One THOUGHT call. Returns a dict with ok, and either the thought fields or an error.
     Never raises; never includes the key in anything it returns."""
     env = os.environ if env is None else env
@@ -72,8 +94,8 @@ def think(items, thread_terms, cfg, budget, post=urllib_post, env=None, clock=ti
     if not key:
         budget.trip("model error: XAI_API_KEY not set in the box process environment")
         return {"ok": False, "error": "no API key in the process environment", "stage": "key"}
-    messages = build_messages(thread_terms, items)
-    max_tokens = int(cfg["model_max_tokens"])
+    messages = build_messages(thread_terms, items) if messages is None else messages
+    max_tokens = int(cfg["model_max_tokens"] if max_tokens is None else max_tokens)
     est = estimate_tokens(messages, max_tokens)
     est_cost = round(est * cfg["price_out_per_million"] / 1e6, 8)  # worst case: every token at the output price
     gate = budget.request(est, est_cost)

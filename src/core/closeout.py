@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""Close-out driver (code review E-1; roadmap Decision 7 / Phase 3). Approved by Drayden 2026-11-24 5:05 PM MST (t2623u).
+
+One notes file, written by Iris in one step, plus one command, replaces the ~80 model steps of a manual close-out.
+The driver takes the backups, runs every mechanical step in the required order through the existing commands,
+verifies the result, and prints a short status. It never edits a raw transcript; SUMMARIES.md, Wins, the journal,
+observations and HOT_OVERFLOW.md are only appended to (prefix hash checked after every step).
+
+  closeout.py run <call8> --notes notes.md                 LIVE close-out (needs config/closeout_driver.json enabled=true)
+  closeout.py run <call8> --notes notes.md --scratch       SHADOW: fresh scratch copy of the tree, run there (any toggle)
+  closeout.py run <call8> --notes notes.md --root DIR --shadow   SHADOW in an existing copy (never the live root)
+  closeout.py run ... --resume                             continue the newest failed run of that call from its failed step
+  closeout.py compare --driver <run-dir> --manual <reviews/closeout-<call8>-<date>> [--manual-root DIR]
+                                                           side-by-side diff of driver outputs vs a manual close-out
+  closeout.py deps [--root DIR]                            dependency check (scripts, subcommands, markers); read-only
+  closeout.py template <call8>                             print a notes skeleton
+
+Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d and CLOSEOUT_NOTES.md):
+  00 preflight   toggle/mode, deps, live-call guard (refuses for real if the close-out buffer watcher or an app
+                 call record shows a live call for a different call), notes, official log secured, not closed yet
+  01 backups     every file the run may touch -> <run>/pre-edit-copies/ (+ sha256 list); per-step copies later
+  02 relay dump  relay_closeout.py dump <call8>        (app call record -> transcripts/relay/<call8>.relay.txt)
+  03 addenda     SUMMARIES_ADDENDA section, appended verbatim (append-only)
+  04 summary     archive_call.py summary <log> | relay_closeout.py summary <call8> (relay-only)
+  05 pointer     '## relay-<call8> | ...' pointer block when an official log and a relay dump both exist
+  06 close-flag  archive_call.py close-flag <log> --call-id <call8> --ended <relay end>
+  07 wins        Wins_and_Misses_Log.md append
+  08 overflow    hot_tables.py overflow add <section> (optional OVERFLOW sections; verbatim, before any trim)
+  09 where_we_are  head replaced up to '### Design decisions' (tail kept byte for byte)
+  10 present_shape (<= 2,048 B)
+  11 recap       LAST_CALL_RECAP in core/hot_tables.py (syntax and value verified)
+  12 journal     contemplation/journal.md append
+  13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
+  14 warm        archive_call.py warm <log> (optional WARM section)
+  15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
+  16 epicenter   epicenter.py close --call <call8>, just before the digest. If the live epicenter holds another
+                 call's snapshot, that is recorded as a GAP and the run continues (close would refuse anyway).
+  17 digest      ai-memory/build_digest.py  (LAST write)
+  18 verify      archive_call.py digest-check, core_gate.py check, unclosed_calls.py, hot_tables.py check,
+                 context_map.py verify, self_heal_log.py check, and the driver's own invariants
+Nothing is sent, nothing is wired into the live voice loop, and the manual close-out is unchanged and always available.
+"""
+from __future__ import annotations
+
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (Stage 2/7 convention)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+
+import argparse
+import ast
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+LIVE_ROOT: Path = Path(_PM.PROJECT_ROOT).resolve()
+
+
+def _rel(p) -> Path:
+    return Path(p).resolve().relative_to(Path(_PM.PROJECT_ROOT).resolve())
+
+
+# Folder names come from paths.py, so a later move is a one-line change there.
+R_CORE, R_JOBS, R_MEM = _rel(_PM.CORE), _rel(_PM.JOBS), _rel(_PM.AI_MEMORY)
+R_TR, R_HOT = _rel(_PM.TRANSCRIPTS), _rel(_PM.HOT)
+REL = {
+    "summaries": R_TR / "summaries" / "SUMMARIES.md",
+    "manifest": R_TR / "MANIFEST.jsonl",
+    "raw": R_TR / "raw",
+    "relay": R_TR / "relay",
+    "wins": Path("research") / "wins-misses" / "Wins_and_Misses_Log.md",
+    "journal": R_MEM / "contemplation" / "journal.md",
+    "observations": Path("experiments") / "epicenter-snapshot-injection" / "observations.md",
+    "where_we_are": R_HOT / "where_we_are.md",
+    "present_shape": R_HOT / "present_shape.md",
+    "hot_start": R_HOT / "HOT_START.txt",
+    "overflow": R_HOT / "HOT_OVERFLOW.md",
+    "close_flag": R_HOT / "last_call_closed.json",
+    "digest": R_HOT / "near_field_digest.txt",
+    "epicenter": R_HOT / "epicenter.md",
+    "hot_tables": R_CORE / "hot_tables.py",
+}
+SCRIPTS = {
+    "archive_call": R_CORE / "archive_call.py",
+    "hot_tables": R_CORE / "hot_tables.py",
+    "epicenter": R_CORE / "epicenter.py",
+    "core_gate": R_CORE / "core_gate.py",
+    "context_map": R_CORE / "context_map.py",
+    "build_digest": R_MEM / "build_digest.py",
+    "relay_closeout": R_JOBS / "freshness-gate" / "relay_closeout.py",
+    "unclosed_calls": R_JOBS / "freshness-gate" / "unclosed_calls.py",
+    "close_flag": R_JOBS / "continuity" / "close_flag.py",
+    "self_heal": R_JOBS / "base-agent" / "self_heal_log.py",
+}
+OPTIONAL_SCRIPTS = ("self_heal", "context_map")
+# Subcommands each script must offer (checked by `deps`, read from the script text, nothing is run).
+SUBCOMMANDS = {
+    "archive_call": ("summary", "close-flag", "digest-check", "core-check", "warm"),
+    "relay_closeout": ("dump", "summary"),
+    "hot_tables": ("build", "check", "overflow"),
+    "epicenter": ("close",),
+    "core_gate": ("check",),
+}
+APPEND_ONLY = ("summaries", "wins", "journal", "observations", "overflow", "manifest")
+WWA_MARKER = "### Design decisions"
+RECAP_START, RECAP_END = "LAST_CALL_RECAP = ", "\n\n\ndef continuity()"
+PRESENT_SHAPE_CAP, START_LIMIT = 2048, 13000
+REQUIRED_SECTIONS = ("SUMMARY", "WINS", "WHERE_WE_ARE", "PRESENT_SHAPE", "LAST_CALL_RECAP", "JOURNAL")
+OPTIONAL_SECTIONS = ("SUMMARIES_ADDENDA", "OBSERVATIONS", "WARM")
+REQUIRED_FIELDS = ["Intent", "Decisions", "Open threads", "Feel of the call", "Side conversations", "Personal/contentious"]
+ID_RE = re.compile(r"^[0-9a-f]{8}$")
+EPI_RE = re.compile(r"^# EPICENTER \(call (\S+) \|.*?\| state (\w+)", re.M)
+VOICE_CALLS_DEFAULT = Path("/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls")
+SCRATCH_PARENT = Path(os.environ.get("CLOSEOUT_SCRATCH_PARENT", "/workspace/closeout-scratch"))
+# What a scratch copy needs: the scripts the driver calls and the data they read or write.
+SCRATCH_ENTRIES = ("paths.py", "config", str(R_CORE), str(R_MEM), "perception",
+                   str(R_JOBS / "freshness-gate"), str(R_JOBS / "continuity"), str(R_JOBS / "base-agent"),
+                   str(R_JOBS / "closeout-buffer"), str(R_JOBS / "closeout-driver"),
+                   "experiments/epicenter-snapshot-injection", "research/wins-misses")
+STEPS = ["preflight", "backups", "relay_dump", "addenda", "summary", "pointer", "close_flag", "wins", "overflow",
+         "where_we_are", "present_shape", "recap", "journal", "observations", "warm", "hot_start", "epicenter",
+         "digest", "verify"]
+
+
+class Refused(SystemExit):
+    pass
+
+
+# ---------------------------------------------------------------- small helpers
+def now():
+    return datetime.now().astimezone()
+
+
+def stamp_human(t):
+    tz = "MST" if t.utcoffset().total_seconds() == -25200 else t.strftime("%z")
+    return t.strftime("%Y-%m-%d %-I:%M %p ") + tz
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def fsha(p: Path):
+    return sha(p.read_bytes()) if p.is_file() else None
+
+
+def toggle_config_path():
+    return Path(os.environ.get("CLOSEOUT_DRIVER_CONFIG", LIVE_ROOT / "config" / "closeout_driver.json"))
+
+
+def driver_enabled() -> bool:
+    env = os.environ.get("CLOSEOUT_DRIVER_ENABLED", "").strip()
+    if env in ("0", "1"):
+        return env == "1"
+    try:
+        return bool(json.loads(toggle_config_path().read_text(encoding="utf-8"))["closeout_driver"]["enabled"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False  # missing or unreadable config = OFF (safe default)
+
+
+def events_path(root: Path) -> Path:
+    return Path(os.environ.get("CLOSEOUT_DRIVER_EVENTS", root / R_JOBS / "closeout-driver" / "logs" / "events.jsonl"))
+
+
+def voice_calls_dir() -> Path:
+    return Path(os.environ.get("CLOSEOUT_VOICE_CALLS", os.environ.get("RELAY_CLOSEOUT_RELAY_DIR", VOICE_CALLS_DEFAULT)))
+
+
+def watcher_run_dir() -> Path:
+    return Path(os.environ.get("CLOSEOUT_WATCH_RUN_DIR", LIVE_ROOT / R_JOBS / "closeout-buffer" / "run"))
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# ---------------------------------------------------------------- notes
+def parse_notes(text: str):
+    """Header 'key: value' lines, then '=== NAME ===' sections. 'OVERFLOW: <section> | <reason>' may repeat."""
+    head, sections, overflow = {}, {}, []
+    cur, buf = None, []
+
+    def flush():
+        if cur is None:
+            return
+        body = "\n".join(buf).strip("\n")
+        if cur.startswith("OVERFLOW:"):
+            label, _, reason = cur[len("OVERFLOW:"):].partition("|")
+            overflow.append({"section": label.strip(), "reason": reason.strip(), "text": body})
+        else:
+            if cur in sections:
+                raise Refused(f"REFUSED: notes section {cur} appears twice")
+            sections[cur] = body
+    for line in text.splitlines():
+        m = re.match(r"^=== (.+?) ===\s*$", line)
+        if m:
+            flush()
+            cur, buf = m.group(1).strip(), []
+            continue
+        if cur is None:
+            if line.strip() and not line.lstrip().startswith("#"):
+                k, _, v = line.partition(":")
+                head[k.strip().lower()] = v.strip()
+        else:
+            buf.append(line)
+    flush()
+    unknown = [s for s in sections if s not in REQUIRED_SECTIONS + OPTIONAL_SECTIONS]
+    if unknown:
+        raise Refused(f"REFUSED: unknown notes sections: {', '.join(unknown)}")
+    return head, sections, overflow
+
+
+def fill(text: str, ctx: dict) -> str:
+    for k, v in ctx.items():
+        text = text.replace("{" + k + "}", v)
+    return text
+
+
+def template(call8):
+    return f"""call: {call8}
+log: auto
+# log: call-YYYY-MM-DD-NN.txt (official log secured by archive_call.py sync), 'none' for a relay-only close-out, or 'auto'
+ended: auto
+# ended: the app hang-up time from the relay dump (default), or e.g. 2026-11-24 4:38:32 PM MST
+# Placeholders filled at write time (never backdated): {{STAMP}} {{ISO}} {{CALL8}} {{LOG}}
+=== SUMMARY ===
+# This block is call {{CALL8}}. ...
+### Intent
+### Decisions
+### Open threads
+### Feel of the call
+### Side conversations
+### Personal/contentious
+### Record
+=== SUMMARIES_ADDENDA ===
+(optional; appended verbatim before the summary block, e.g. a NOTE block ending with ---)
+=== WINS ===
+## {{STAMP}} — Close-out, call {{CALL8}} / official {{LOG}} ...
+=== WHERE_WE_ARE ===
+## WHERE WE ARE (date, close-out of {{CALL8}}; pointers + one line)
+(everything above '{WWA_MARKER}'; the rest of where_we_are.md is kept)
+=== PRESENT_SHAPE ===
+# Present shape (close-out of {{CALL8}}, {{STAMP}})
+=== LAST_CALL_RECAP ===
+call {{CALL8}} / official {{LOG}} ... (one paragraph)
+=== JOURNAL ===
+## date, about time (after call {{CALL8}})
+=== OBSERVATIONS ===
+(optional) ## {{STAMP}} — ... for call {{CALL8}}
+=== OVERFLOW: where_we_are.md > Open threads | replaced at close-out of {{CALL8}} ===
+(optional, repeatable: text moved verbatim to HOT_OVERFLOW.md before the trim)
+"""
+
+
+# ---------------------------------------------------------------- dependency check
+def deps(root: Path):
+    problems, notes = [], []
+    for k, rel in SCRIPTS.items():
+        p = root / rel
+        if not p.is_file():
+            (notes if k in OPTIONAL_SCRIPTS else problems).append(f"missing script {rel}")
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for sub in SUBCOMMANDS.get(k, ()):
+            if f'"{sub}"' not in txt:
+                problems.append(f"{rel} has no '{sub}' subcommand")
+    ht = root / REL["hot_tables"]
+    if ht.is_file():
+        t = ht.read_text(encoding="utf-8")
+        if t.count(RECAP_START) != 1 or RECAP_END not in t:
+            problems.append("core/hot_tables.py LAST_CALL_RECAP markers not found exactly once")
+    wwa = root / REL["where_we_are"]
+    if not wwa.is_file() or WWA_MARKER not in wwa.read_text(encoding="utf-8"):
+        problems.append(f"{REL['where_we_are']} has no '{WWA_MARKER}' marker")
+    for k in ("summaries", "manifest", "wins", "journal", "present_shape", "hot_start"):
+        if not (root / REL[k]).is_file():
+            problems.append(f"missing {REL[k]}")
+    if not (root / "paths.py").is_file():
+        problems.append("missing paths.py")
+    return problems, notes
+
+
+# ---------------------------------------------------------------- live-call guard
+def live_calls():
+    """{call8: reason} for calls that look live right now (close-out buffer watcher pid alive, or an app record with no end)."""
+    out = {}
+    rd = watcher_run_dir()
+    if rd.is_dir():
+        for pf in rd.glob("*.pid"):
+            try:
+                pid = int(pf.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if pid_alive(pid):
+                out[pf.stem[:8]] = f"close-out buffer watcher pid {pid} alive ({pf})"
+        cur = rd / "current_call"
+        if cur.is_file():
+            c = cur.read_text().strip()[:8]
+            if c and (rd / f"{c}.pid").is_file() and c not in out:
+                try:
+                    if pid_alive(int((rd / f"{c}.pid").read_text().strip())):
+                        out[c] = f"run/current_call names {c}"
+                except (OSError, ValueError):
+                    pass
+    vc = voice_calls_dir()
+    if vc.is_dir():
+        cutoff = datetime.now().timestamp() - 3 * 3600
+        for f in vc.glob("call-*.json"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    continue
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if d.get("startedAtMs") and not d.get("endedAtMs"):
+                out.setdefault(f.name[5:13], f"app call record {f.name} has no end yet")
+    return out
+
+
+# ---------------------------------------------------------------- runner
+class Run:
+    def __init__(self, call8, notes_path, root: Path, shadow: bool, run_dir: Path, args):
+        self.call8, self.root, self.shadow, self.run_dir, self.args = call8, root, shadow, run_dir, args
+        self.notes_path = Path(notes_path) if notes_path else None
+        self.t0 = now()
+        self.ctx = {}
+        self.gaps, self.warnings, self.results = [], [], {}
+        self.state_file = run_dir / "state.json"
+        self.state = {"call8": call8, "root": str(root), "shadow": shadow, "done": [], "status": "running",
+                      "started": self.t0.isoformat(timespec="seconds")}
+        self.log_live = (not shadow) and driver_enabled()
+        self.args_resume = bool(getattr(args, "resume", False))
+
+    # -- logging
+    def event(self, kind, **kw):
+        row = {"at": now().isoformat(timespec="seconds"), "call8": self.call8, "event": kind, **kw}
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.run_dir / "events.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        if self.log_live:  # live event log only while the toggle is ON
+            p = events_path(self.root)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def save_state(self):
+        self.state["gaps"], self.state["warnings"], self.state["results"] = self.gaps, self.warnings, self.results
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text(json.dumps(self.state, indent=1, ensure_ascii=False), encoding="utf-8")
+
+    def p(self, key) -> Path:
+        return self.root / REL[key]
+
+    def script(self, key) -> Path:
+        return self.root / SCRIPTS[key]
+
+    def env_root(self) -> str:
+        """Root string handed to the scripts. A shadow root gets a symlink alias as long as the live root path, because
+        HOT_START renders project paths and its 13,000 B cap must see the same sizes as a live build (2026-11-24 dry run)."""
+        if not self.shadow or len(str(self.root)) == len(str(LIVE_ROOT)):
+            return str(self.root)
+        n = len(str(LIVE_ROOT)) - len("/tmp/co")
+        if n < 6:
+            return str(self.root)
+        alias = Path("/tmp") / ("co" + sha(str(self.root).encode())[:n])
+        if not (alias.is_symlink() and os.readlink(alias) == str(self.root)):
+            if alias.is_symlink():
+                alias.unlink()
+            os.symlink(str(self.root), alias)
+        self.state["root_alias"] = str(alias)
+        return str(alias)
+
+    def sh(self, key, *argv, stdin=None, ok=(0,)):
+        env = dict(os.environ, IRIS_PROJECT_ROOT=self.env_root(), PYTHONDONTWRITEBYTECODE="1")
+        env.pop("XAI_API_KEY", None)
+        cmd = [sys.executable, str(Path(env["IRIS_PROJECT_ROOT"]) / SCRIPTS[key]), *argv]
+        cp = subprocess.run(cmd, cwd=str(self.root), env=env, input=stdin, capture_output=True, text=True, timeout=600)
+        out = (cp.stdout + ("\n" + cp.stderr if cp.stderr.strip() else "")).strip()
+        with open(self.run_dir / "commands.log", "a", encoding="utf-8") as f:
+            f.write(f"\n$ {' '.join(str(c) for c in cmd[1:])}\n# rc={cp.returncode} at {now().isoformat(timespec='seconds')}\n{out}\n")
+        if ok is not None and cp.returncode not in ok:
+            raise Refused(f"step command failed (rc {cp.returncode}): {SCRIPTS[key]} {' '.join(argv)}\n{out[-1500:]}")
+        return cp.returncode, out
+
+    # -- backups and append-only guard
+    def touch_set(self):
+        keys = ["summaries", "manifest", "wins", "journal", "observations", "where_we_are", "present_shape", "hot_start",
+                "overflow", "close_flag", "digest", "epicenter", "hot_tables"]
+        return [k for k in keys if self.p(k).exists()]
+
+    def backup(self, folder: Path, keys):
+        rows = {}
+        folder.mkdir(parents=True, exist_ok=True)
+        for k in keys:
+            src = self.p(k)
+            if not src.is_file():
+                continue
+            dst = folder / REL[k]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            rows[str(REL[k])] = fsha(dst)
+            if rows[str(REL[k])] != fsha(src):
+                raise Refused(f"backup verify failed for {src}")
+        (folder / "SHA256SUMS.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+        return rows
+
+    def step_backup(self, name, keys):
+        return self.backup(self.run_dir / "step-backups" / f"{STEPS.index(name):02d}-{name}", keys)
+
+    def append_guard(self, key):
+        p = self.p(key)
+        return (p.stat().st_size, fsha(p)) if p.is_file() else (0, None)
+
+    def check_append(self, key, before):
+        n, h = before
+        p = self.p(key)
+        if h is None:
+            return
+        data = p.read_bytes()
+        if len(data) < n or sha(data[:n]) != h:
+            raise Refused(f"APPEND-ONLY VIOLATION: {REL[key]} no longer starts with its pre-step bytes")
+
+    def append_text(self, key, text):
+        """Append-only write (for blocks no existing command writes): prefix verified after the write."""
+        before = self.append_guard(key)
+        p = self.p(key)
+        old_tail = p.read_bytes()[-1:] if p.is_file() else b"\n"
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(("" if old_tail == b"\n" else "\n") + "\n" + text.strip("\n") + "\n")
+        self.check_append(key, before)
+
+    def raw_hashes(self):
+        raw = self.p("raw")
+        return {str(f.relative_to(raw)): fsha(f) for f in sorted(raw.rglob("*")) if f.is_file()} if raw.is_dir() else {}
+
+    # -- discovery
+    def manifest_rows(self):
+        rows = []
+        for line in self.p("manifest").read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+        return rows
+
+    def relay_json(self):
+        vc = voice_calls_dir()
+        hits = sorted(vc.glob(f"call-{self.call8}*.json")) if vc.is_dir() else []
+        return hits[0] if len(hits) == 1 else None
+
+    def relay_span(self):
+        d = self.p("relay") / f"{self.call8}.relay.txt"
+        if not d.is_file():
+            return None, None
+        t = d.read_text(encoding="utf-8", errors="replace")
+        s = re.search(r"^# Started (.+)$", t, re.M)
+        e = re.search(r"^# Ended (.+)$", t, re.M)
+        return (s.group(1).strip() if s else None), (e.group(1).strip() if e else None)
+
+    def find_log(self, head):
+        want = (head.get("log") or "auto").strip()
+        rows = [r for r in self.manifest_rows() if r.get("kind") in ("final", "variant", "partial")]
+        if want.lower() == "none":
+            return None, None
+        if want.lower() != "auto":
+            hit = [r for r in rows if r.get("name") == want]
+            if not hit:
+                raise Refused(f"REFUSED: {want} is not secured in MANIFEST.jsonl yet (run the hangup sync first, or use log: none)")
+            finals = [r for r in hit if r["kind"] in ("final", "variant")]
+            return want, (finals or hit)[-1]["kind"]
+        # auto: the official log whose start is within 3 minutes of the relay start
+        s, _ = self.relay_span()
+        if not s:
+            raise Refused("REFUSED: log: auto needs the relay dump to date the call; name the log or use log: none")
+        rs = _dt(s)
+        best = None
+        for r in rows:
+            cs = _dt(r.get("call_start"))
+            if rs and cs and abs((cs - rs).total_seconds()) <= 180 and re.match(r"^call-\d{4}-\d{2}-\d{2}-\d+\.txt$", r["name"]):
+                best = r
+        if not best:
+            return None, None
+        finals = [r for r in rows if r["name"] == best["name"] and r["kind"] in ("final", "variant")]
+        return best["name"], (finals or [best])[-1]["kind"]
+
+    # ------------------------------------------------------------ steps
+    def do_preflight(self):
+        if not ID_RE.match(self.call8):
+            raise Refused(f"REFUSED: call id must be the 8-hex short id, got {self.call8!r}")
+        if not self.shadow and not driver_enabled():
+            raise Refused("REFUSED: the close-out driver is OFF (config/closeout_driver.json enabled=false). "
+                          "Use the manual close-out, or run a shadow: closeout.py run <call8> --notes N --scratch")
+        if self.shadow and self.root.resolve() == LIVE_ROOT:
+            raise Refused("REFUSED: --shadow may not point at the live project root")
+        problems, dnotes = deps(self.root)
+        if problems:
+            raise Refused("REFUSED: dependency check failed: " + "; ".join(problems))
+        self.warnings += dnotes
+        live = live_calls()
+        other = {c: why for c, why in live.items() if c != self.call8}
+        if other:
+            msg = "live call for a different call: " + "; ".join(f"{c} ({w})" for c, w in other.items())
+            if not self.shadow:
+                raise Refused("REFUSED: " + msg + ". Close-outs run between calls only.")
+            self.warnings.append("shadow run during " + msg)
+        if self.call8 in live:
+            self.gaps.append(f"watcher or app record for {self.call8} still looks live ({live[self.call8]}); buffer may be unsealed")
+        sealed = self.root / R_MEM / "closeout-buffer" / "sealed" / self.call8 / "head.json"
+        if not sealed.is_file():
+            self.gaps.append(f"no sealed close-out buffer for {self.call8} (ai-memory/closeout-buffer/sealed/{self.call8})")
+        if not self.notes_path or not self.notes_path.is_file():
+            raise Refused("REFUSED: --notes file missing")
+        head, secs, overflow = parse_notes(self.notes_path.read_text(encoding="utf-8"))
+        if head.get("call") and head["call"][:8] != self.call8:
+            raise Refused(f"REFUSED: notes are for call {head['call']}, not {self.call8}")
+        missing = [s for s in REQUIRED_SECTIONS if not secs.get(s, "").strip()]
+        if missing:
+            raise Refused("REFUSED: notes missing sections: " + ", ".join(missing))
+        lacking = [k for k in REQUIRED_FIELDS if k.lower() not in secs["SUMMARY"].lower()]
+        if lacking:
+            raise Refused("REFUSED: SUMMARY lacks fields: " + ", ".join(lacking))
+        n = len((secs["PRESENT_SHAPE"].strip("\n") + "\n").encode()) + 40  # + room for a filled {STAMP}
+        if n > PRESENT_SHAPE_CAP:
+            raise Refused(f"REFUSED: PRESENT_SHAPE is about {n} B (> {PRESENT_SHAPE_CAP}); shorten it")
+        if WWA_MARKER in secs["WHERE_WE_ARE"]:
+            raise Refused(f"REFUSED: WHERE_WE_ARE must stop above '{WWA_MARKER}' (the rest of the file is kept)")
+        log = (head.get("log") or "auto").strip()
+        if log.lower() not in ("auto", "none") and not self.args_resume:
+            stext = self.p("summaries").read_text(encoding="utf-8", errors="replace")
+            if re.search(rf"^## {re.escape(log)} \|", stext, re.M):
+                raise Refused(f"REFUSED: SUMMARIES.md already has a ## {log} block (close-out already done)")
+        self.head, self.secs, self.overflow = head, secs, overflow
+        self.state["notes_sha256"] = fsha(self.notes_path)
+        shutil.copy2(self.notes_path, self.run_dir / "notes.md")
+
+    def finish_preflight(self):
+        """Parts that need the relay dump (log: auto, ended: auto) run after step 02."""
+        log, kind = self.find_log(self.head)
+        self.log, self.log_kind = log, kind
+        s, e = self.relay_span()
+        self.relay_start, self.relay_end = s, e
+        ended = (self.head.get("ended") or "auto").strip()
+        self.ended = e if ended.lower() == "auto" else ended
+        if log is None:
+            self.gaps.append("no official PC log secured for this call; relay-only close-out (PENDING until topped up)")
+        elif kind == "partial":
+            self.gaps.append(f"official {log} is secured only as a PARTIAL snapshot")
+        stext = self.p("summaries").read_text(encoding="utf-8", errors="replace")
+        if log and re.search(rf"^## {re.escape(log)} \|", stext, re.M) and "summary" not in self.state["done"]:
+            raise Refused(f"REFUSED: SUMMARIES.md already has a ## {log} block (close-out already done? use --resume for a failed run)")
+        if not log and re.search(rf"^## relay-{self.call8} \|", stext, re.M) and "summary" not in self.state["done"]:
+            raise Refused(f"REFUSED: SUMMARIES.md already has a ## relay-{self.call8} block")
+        t = self.t0
+        self.ctx = {"STAMP": stamp_human(t), "ISO": t.isoformat(timespec="seconds"), "CALL8": self.call8, "LOG": log or f"relay-{self.call8}"}
+        self.state.update(log=log, log_kind=kind, relay_start=s, relay_end=e, ended=self.ended)
+
+    def do_backups(self):
+        rows = self.backup(self.run_dir / "pre-edit-copies", self.touch_set())
+        self.state["raw_before"] = self.raw_hashes()
+        self.results["backups"] = f"{len(rows)} files -> {self.run_dir / 'pre-edit-copies'}"
+
+    def do_relay_dump(self):
+        d = self.p("relay") / f"{self.call8}.relay.txt"
+        src = self.relay_json()
+        if src is None:
+            if d.is_file():
+                self.results["relay_dump"] = "existing dump kept (no app call record found)"
+            else:
+                self.gaps.append(f"no app call record call-{self.call8}*.json in {voice_calls_dir()}; no relay dump")
+                self.results["relay_dump"] = "GAP"
+            return
+        env_dir = str(src.parent)
+        os.environ["RELAY_CLOSEOUT_RELAY_DIR"] = env_dir
+        os.environ.setdefault("BUILD_DIGEST_VOICE_CALLS", env_dir)
+        rc, out = self.sh("relay_closeout", "dump", self.call8)
+        self.results["relay_dump"] = out.splitlines()[-1] if out else "ok"
+
+    def do_addenda(self):
+        txt = self.secs.get("SUMMARIES_ADDENDA", "").strip()
+        if not txt:
+            self.results["addenda"] = "none"
+            return
+        self.step_backup("addenda", ["summaries"])
+        self.append_text("summaries", fill(txt, self.ctx))
+        self.results["addenda"] = "appended"
+
+    def do_summary(self):
+        self.step_backup("summary", ["summaries", "close_flag"])
+        before = self.append_guard("summaries")
+        f = self.run_dir / "summary.txt"
+        f.write_text(fill(self.secs["SUMMARY"], self.ctx).strip() + "\n", encoding="utf-8")
+        if self.log:
+            rc, out = self.sh("archive_call", "summary", self.log, str(f))
+        else:
+            if not (self.p("relay") / f"{self.call8}.relay.txt").is_file():
+                raise Refused("REFUSED: no official log and no relay dump; nothing to close from")
+            rc, out = self.sh("relay_closeout", "summary", self.call8, str(f))
+        self.check_append("summaries", before)
+        self.results["summary"] = out.splitlines()[0] if out else "ok"
+
+    def do_pointer(self):
+        if not (self.log and self.relay_start and self.relay_end):
+            self.results["pointer"] = "not needed"
+            return
+        self.step_backup("pointer", ["summaries"])
+        kind = "FINAL" if self.log_kind in ("final", "variant") else "PARTIAL"
+        block = (f"## relay-{self.call8} | {self.relay_start} to {self.relay_end}\n"
+                 f"# Pointer written {self.ctx['STAMP']} ({self.ctx['ISO']}). Never backdated.\n"
+                 f"Pointer only (not relay-only; official {kind} already synced as {self.log}). Full Intent/Decisions/Open threads/"
+                 f"Feel of the call/Side conversations/Personal/contentious/Record: the {self.call8} block immediately above. "
+                 f"Relay file: transcripts/relay/{self.call8}.relay.txt. Ending is from this relay.\n\n---")
+        self.append_text("summaries", block)
+        self.results["pointer"] = "appended"
+
+    def do_close_flag(self):
+        if not self.log:
+            self.results["close_flag"] = "set by relay_closeout summary (relay end)"
+            return
+        self.step_backup("close_flag", ["close_flag"])
+        argv = ["close-flag", self.log, "--call-id", self.call8] + (["--ended", self.ended] if self.ended else [])
+        rc, out = self.sh("archive_call", *argv)
+        if "CLOSE FLAG SET" not in out:
+            raise Refused("close flag not set: " + out[-500:])
+        self.results["close_flag"] = out.splitlines()[-1]
+
+    def do_append_section(self, step, key, section, optional=False):
+        txt = self.secs.get(section, "").strip()
+        if not txt:
+            if optional:
+                self.results[step] = "none"
+                return
+            raise Refused(f"notes section {section} empty")
+        if not self.p(key).is_file():
+            raise Refused(f"missing {REL[key]}")
+        self.step_backup(step, [key])
+        self.append_text(key, fill(txt, self.ctx))
+        self.results[step] = f"appended ({len(txt.encode())} B)"
+
+    def do_overflow(self):
+        if not self.overflow:
+            self.results["overflow"] = "none"
+            return
+        self.step_backup("overflow", ["overflow"])
+        before = self.append_guard("overflow")
+        n = 0
+        for o in self.overflow:
+            argv = ["overflow", "add", fill(o["section"], self.ctx)] + ([fill(o["reason"], self.ctx)] if o["reason"] else [])
+            self.sh("hot_tables", *argv, stdin=fill(o["text"], self.ctx) + "\n")
+            n += 1
+        self.check_append("overflow", before)
+        self.results["overflow"] = f"{n} block(s) offered (deduped by hot_tables.py)"
+
+    def do_where_we_are(self):
+        self.step_backup("where_we_are", ["where_we_are"])
+        p = self.p("where_we_are")
+        t = p.read_text(encoding="utf-8")
+        i = t.find(WWA_MARKER)
+        if i < 0:
+            raise Refused(f"where_we_are.md has no '{WWA_MARKER}' marker")
+        tail = t[i:]
+        head = fill(self.secs["WHERE_WE_ARE"], self.ctx).rstrip("\n") + "\n\n"
+        p.write_text(head + tail, encoding="utf-8")
+        if not p.read_text(encoding="utf-8").endswith(tail):
+            raise Refused("where_we_are tail changed")
+        self.results["where_we_are"] = f"{p.stat().st_size} B (tail from '{WWA_MARKER}' kept, {len(tail.encode())} B)"
+
+    def do_present_shape(self):
+        txt = fill(self.secs["PRESENT_SHAPE"], self.ctx).strip("\n") + "\n"
+        n = len(txt.encode())
+        if n > PRESENT_SHAPE_CAP:
+            raise Refused(f"present_shape is {n} B (> {PRESENT_SHAPE_CAP}); shorten it in the notes")
+        self.step_backup("present_shape", ["present_shape"])
+        self.p("present_shape").write_text(txt, encoding="utf-8")
+        self.results["present_shape"] = f"{n} B"
+
+    def do_recap(self):
+        value = " ".join(fill(self.secs["LAST_CALL_RECAP"], self.ctx).split())
+        self.step_backup("recap", ["hot_tables"])
+        p = self.p("hot_tables")
+        t = p.read_text(encoding="utf-8")
+        i, j = t.find(RECAP_START), t.find(RECAP_END)
+        if i < 0 or j < 0 or j < i:
+            raise Refused("LAST_CALL_RECAP markers not found in core/hot_tables.py")
+        new = t[:i] + RECAP_START + "(" + repr(value) + ")" + t[j:]
+        tree = ast.parse(new)  # refuse to write a file that does not parse
+        got = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+               and any(isinstance(x, ast.Name) and x.id == "LAST_CALL_RECAP" for x in n.targets)]
+        if got != [value]:
+            raise Refused("LAST_CALL_RECAP value check failed")
+        p.write_text(new, encoding="utf-8")
+        self.results["recap"] = f"{len(value.encode())} B"
+
+    def do_warm(self):
+        txt = self.secs.get("WARM", "").strip()
+        if not txt:
+            self.results["warm"] = "none"
+            return
+        if not self.log:
+            self.gaps.append("WARM note given but no official log; warm capture skipped")
+            return
+        f = self.run_dir / "warm.txt"
+        f.write_text(fill(txt, self.ctx) + "\n", encoding="utf-8")
+        rc, out = self.sh("archive_call", "warm", self.log, str(f))
+        self.results["warm"] = out.splitlines()[-1] if out else "ok"
+
+    def do_hot_start(self):
+        self.step_backup("hot_start", ["hot_start", "overflow"])
+        before = self.append_guard("overflow")
+        rc, out = self.sh("hot_tables", "build")
+        self.check_append("overflow", before)
+        n = self.p("hot_start").stat().st_size
+        if n > START_LIMIT:
+            raise Refused(f"HOT_START is {n} B (> {START_LIMIT})")
+        self.results["hot_start"] = out.splitlines()[-1] if out else f"{n} B"
+
+    def do_epicenter(self):
+        p = self.p("epicenter")
+        if not p.is_file():
+            self.gaps.append("no hot/epicenter.md; epicenter close skipped")
+            self.results["epicenter"] = "GAP (missing)"
+            return
+        m = EPI_RE.search(p.read_text(encoding="utf-8", errors="replace"))
+        held, st = (m.group(1)[:8], m.group(2)) if m else (None, None)
+        if held != self.call8:
+            self.gaps.append(f"live epicenter still holds call {held or '?'} (state {st or '?'}), not {self.call8}; "
+                             "epicenter.py close not run (it would refuse a mismatch); no turns invented")
+            self.results["epicenter"] = f"GAP (holds {held}, state {st})"
+            return
+        self.step_backup("epicenter", ["epicenter"])
+        rc, out = self.sh("epicenter", "close", "--call", self.call8, "--quiet")
+        self.results["epicenter"] = f"closed (was {st})"
+
+    def do_digest(self):
+        self.step_backup("digest", ["digest"])
+        rc, out = self.sh("build_digest")
+        self.results["digest"] = out.splitlines()[0] if out else "ok"
+
+    def do_verify(self):
+        checks = {}
+
+        def chk(name, key, *argv, required=True):
+            if not self.script(key).is_file():
+                checks[name] = {"rc": None, "ok": not required, "line": "script missing"}
+                return
+            rc, out = self.sh(key, *argv, ok=None)
+            lines = [l for l in out.splitlines() if l.strip()]
+            pick = next((l for l in reversed(lines) if re.search(r"OK|PASS|FAIL|STALE|UNCLOSED|ERROR|all entries", l)), lines[-1] if lines else "")
+            checks[name] = {"rc": rc, "ok": rc == 0 or not required, "line": pick[:300], "required": required}
+        chk("digest_check", "archive_call", "digest-check")
+        chk("core_gate", "core_gate", "check")
+        chk("unclosed_calls", "unclosed_calls")
+        chk("hot_tables_check", "hot_tables", "check", required=False)
+        chk("context_map_verify", "context_map", "verify", required=False)
+        chk("self_heal_check", "self_heal", "check", required=False)
+        inv = []
+        flag = json.loads(self.p("close_flag").read_text(encoding="utf-8"))
+        if flag.get("call_id") != self.call8:
+            inv.append(f"close flag names {flag.get('call_id')}, not {self.call8}")
+        dg = self.p("digest").read_text(encoding="utf-8", errors="replace")
+        named = re.search(r"^# Current call log: (\S+?),?\s", dg, re.M)
+        named = named.group(1).rstrip(",") if named else None
+        if named not in (f"relay-{self.call8}", self.log):
+            inv.append(f"digest names {named}, not relay-{self.call8} or {self.log}")
+        st = self.p("summaries").read_text(encoding="utf-8", errors="replace")
+        if self.call8 not in st[-200000:]:
+            inv.append("SUMMARIES tail does not name the call")
+        hs = self.p("hot_start").read_bytes()
+        if len(hs) > START_LIMIT:
+            inv.append(f"HOT_START {len(hs)} B > {START_LIMIT}")
+        if self.call8.encode() not in hs:
+            inv.append("HOT_START does not name the call")
+        if WWA_MARKER not in self.p("where_we_are").read_text(encoding="utf-8"):
+            inv.append("where_we_are lost its marker")
+        pre = self.run_dir / "pre-edit-copies"
+        for k in APPEND_ONLY:
+            b = pre / REL[k]
+            if b.is_file() and self.p(k).is_file():
+                n = b.stat().st_size
+                if sha(self.p(k).read_bytes()[:n]) != fsha(b):
+                    inv.append(f"APPEND-ONLY broken: {REL[k]}")
+        rb, ra = self.state.get("raw_before", {}), self.raw_hashes()
+        changed = [n for n, h in rb.items() if ra.get(n) != h]
+        if changed:
+            inv.append("raw transcripts changed: " + ", ".join(changed[:5]))
+        checks["invariants"] = {"ok": not inv, "line": "; ".join(inv) or "close flag, digest, SUMMARIES, HOT_START, where_we_are, append-only, raw transcripts: OK"}
+        self.results["verify"] = checks
+        bad = [k for k, v in checks.items() if not v["ok"]]
+        if bad:
+            raise Refused("VERIFY FAILED: " + "; ".join(f"{k}: {checks[k]['line']}" for k in bad))
+
+    # ------------------------------------------------------------ driver
+    def go(self):
+        order = [("preflight", self.do_preflight), ("backups", self.do_backups), ("relay_dump", self.do_relay_dump),
+                 ("addenda", self.do_addenda), ("summary", self.do_summary), ("pointer", self.do_pointer),
+                 ("close_flag", self.do_close_flag),
+                 ("wins", lambda: self.do_append_section("wins", "wins", "WINS")),
+                 ("overflow", self.do_overflow), ("where_we_are", self.do_where_we_are),
+                 ("present_shape", self.do_present_shape), ("recap", self.do_recap),
+                 ("journal", lambda: self.do_append_section("journal", "journal", "JOURNAL")),
+                 ("observations", lambda: self.do_append_section("observations", "observations", "OBSERVATIONS", optional=True)),
+                 ("warm", self.do_warm), ("hot_start", self.do_hot_start), ("epicenter", self.do_epicenter),
+                 ("digest", self.do_digest), ("verify", self.do_verify)]
+        assert [n for n, _ in order] == STEPS
+        self.event("start", mode="shadow" if self.shadow else "live", root=str(self.root), run_dir=str(self.run_dir))
+        try:
+            for name, fn in order:
+                if name in self.state["done"] and name not in ("preflight", "verify"):
+                    continue
+                if self.ctx:  # {STAMP}/{ISO} are the time of each write, never earlier (no backdating)
+                    t = now()
+                    self.ctx.update(STAMP=stamp_human(t), ISO=t.isoformat(timespec="seconds"))
+                fn()
+                if name == "relay_dump":
+                    self.finish_preflight()
+                if name not in self.state["done"]:
+                    self.state["done"].append(name)
+                self.event("step", step=name, result=str(self.results.get(name, "ok"))[:300])
+                self.save_state()
+            self.state["status"] = "OK-WITH-GAPS" if self.gaps else "OK"
+        except (SystemExit, Exception) as e:  # noqa: BLE001  any failure stops the run with backups kept
+            self.state["status"] = "FAILED"
+            self.state["failed_step"] = next((n for n in STEPS if n not in self.state["done"]), None)
+            self.state["error"] = str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+            self.event("failed", step=self.state["failed_step"], error=self.state["error"][:500])
+        self.state["finished"] = now().isoformat(timespec="seconds")
+        alias = self.state.get("root_alias")
+        if alias and Path(alias).is_symlink() and os.readlink(alias) == str(self.root):
+            Path(alias).unlink()  # the alias was only for this run's subprocesses
+        self.save_state()
+        self.event("end", status=self.state["status"])
+        status = {"call8": self.call8, "status": self.state["status"], "mode": "shadow" if self.shadow else "live",
+                  "root": str(self.root), "run_dir": str(self.run_dir), "log": self.state.get("log"),
+                  "steps_done": len(self.state["done"]), "gaps": self.gaps, "warnings": self.warnings,
+                  "failed_step": self.state.get("failed_step"), "error": self.state.get("error"),
+                  "verify": {k: v.get("ok") for k, v in (self.results.get("verify") or {}).items()}}
+        (self.run_dir / "status.json").write_text(json.dumps(status, indent=1, ensure_ascii=False), encoding="utf-8")
+        print(json.dumps(status, ensure_ascii=False))
+        return 0 if self.state["status"].startswith("OK") else 1
+
+
+def _dt(s):
+    if not s:
+        return None
+    try:
+        return datetime.strptime(" ".join(str(s).replace(" MST", "").split()[:3]), "%Y-%m-%d %I:%M:%S %p")
+    except ValueError:
+        return None
+
+
+def make_scratch(src: Path, dest: Path):
+    """Copy what the close-out touches into dest (symlinks kept as links); the live tree is only read."""
+    dest.mkdir(parents=True, exist_ok=False)
+    for e in SCRATCH_ENTRIES:
+        s = src / e
+        if not s.exists():
+            continue
+        d = dest / e
+        d.parent.mkdir(parents=True, exist_ok=True)
+        if s.is_dir():
+            shutil.copytree(s, d, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            shutil.copy2(s, d)
+    for link in src.iterdir():  # root compatibility links (relative ones only)
+        if link.is_symlink() and not os.path.isabs(os.readlink(link)):
+            os.symlink(os.readlink(link), dest / link.name)
+    return dest
+
+
+def cmd_run(a):
+    call8 = a.call8[:8]
+    root = Path(a.root).resolve() if a.root else LIVE_ROOT
+    shadow = bool(a.shadow or a.scratch)
+    if not ID_RE.match(call8):
+        raise Refused(f"REFUSED: call id must be the 8-hex short id, got {a.call8!r}")
+    if not shadow and not driver_enabled():  # toggle OFF: refuse before anything (no run folder, no event) is written
+        raise Refused("REFUSED: the close-out driver is OFF (config/closeout_driver.json enabled=false). "
+                      "Use the manual close-out, or run a shadow: closeout.py run <call8> --notes N --scratch")
+    if shadow and root == LIVE_ROOT and not a.scratch:
+        raise Refused("REFUSED: --shadow may not point at the live project root (use --scratch for a fresh copy)")
+    t = now()
+    if a.scratch:
+        base = SCRATCH_PARENT / f"{call8}-{t.strftime('%Y%m%d-%H%M%S')}"
+        root = make_scratch(root, base / "tree")
+        run_dir = base / "run"
+    elif a.resume:
+        runs = sorted((root / "reviews").glob(f"closeout-{call8}-*/driver-*/state.json")) if not shadow else \
+            sorted(root.parent.glob(f"*/run/state.json")) + sorted((root / "reviews").glob(f"closeout-{call8}-*/driver-*/state.json"))
+        runs = [r for r in runs if json.loads(r.read_text()).get("status") == "FAILED" and json.loads(r.read_text()).get("call8") == call8]
+        if not runs:
+            raise Refused(f"REFUSED: no failed run of {call8} to resume")
+        run_dir = runs[-1].parent
+    else:
+        run_dir = root / "reviews" / f"closeout-{call8}-{t.strftime('%Y-%m-%d')}" / f"driver-{t.strftime('%H%M%S')}"
+        if shadow:
+            run_dir = Path(a.run_dir) if a.run_dir else root.parent / f"run-{t.strftime('%H%M%S')}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    r = Run(call8, a.notes, root, shadow, run_dir, a)
+    if a.resume:
+        old = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        r.state.update({k: old[k] for k in ("done", "raw_before", "log", "log_kind", "relay_start", "relay_end", "ended") if k in old})
+        r.state["resumed_from"] = old.get("failed_step")
+        r.state["done"] = [d for d in r.state["done"] if d != "preflight"]
+    return r.go()
+
+
+# ---------------------------------------------------------------- compare
+STAMP_PATTERNS = [
+    (re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?[-+]\d{2}:\d{2}"), "<ISO>"),
+    (re.compile(r"\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}(:\d{2})? ?[AP]M( MST)?"), "<STAMP>"),
+]
+HEADER_ONLY = re.compile(r"^(- Source: transcripts/|- Summary appended: |# Close-out written |# Pointer written |# Built: )")
+
+
+ROOT_ALIASES: list = []  # (root string -> live root string) replacements set by cmd_compare
+
+
+def norm(text: str, drop_headers=True):
+    out = []
+    for a, b in ROOT_ALIASES:
+        text = text.replace(a, b)
+    for line in text.splitlines():
+        if drop_headers and HEADER_ONLY.match(line):
+            continue
+        for rx, rep in STAMP_PATTERNS:
+            line = rx.sub(rep, line)
+        line = line.rstrip()
+        if line:
+            out.append(line)
+    return out
+
+
+def _added(pre: Path, post: Path):
+    if not post.is_file():
+        return None, "missing after"
+    a = post.read_bytes()
+    if not pre.is_file():
+        return a.decode("utf-8", "replace"), "no pre copy"
+    b = pre.read_bytes()
+    if not a.startswith(b):
+        return None, "post does not start with pre (not append-only, or edited later)"
+    return a[len(b):].decode("utf-8", "replace"), "ok"
+
+
+def _recap(path: Path):
+    if not path.is_file():
+        return None
+    for n in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id == "LAST_CALL_RECAP" for x in n.targets):
+            return ast.literal_eval(n.value)
+    return None
+
+
+def _pre(folder: Path, rel: Path):
+    p = folder / "pre-edit-copies" / rel
+    if not p.exists() and rel.parts[0] == str(R_CORE):  # manual folders from before Stage 7 kept hot_tables.py at the root
+        p = folder / "pre-edit-copies" / Path(*rel.parts[1:])
+    return p
+
+
+def cmd_compare(a):
+    drun = Path(a.driver).resolve()
+    st = json.loads((drun / "state.json").read_text(encoding="utf-8"))
+    droot = Path(st["root"])
+    call8 = st["call8"]
+    mfold = Path(a.manual).resolve()
+    mroot = Path(a.manual_root).resolve() if a.manual_root else LIVE_ROOT
+    ROOT_ALIASES[:] = [(s, str(mroot)) for s in (st.get("root_alias"), str(droot)) if s]
+    out_dir = Path(a.out) if a.out else drun / "compare"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+
+    def record(name, verdict, detail, d_text=None, m_text=None, expected=None):
+        rows.append({"artifact": name, "verdict": verdict, "detail": detail, **({"expected_differences": expected} if expected else {})})
+        if d_text is not None and m_text is not None and d_text != m_text:
+            diff = difflib.unified_diff(m_text, d_text, "manual", "driver", lineterm="", n=1)
+            (out_dir / f"{name}.diff").write_text("\n".join(diff) + "\n", encoding="utf-8")
+
+    def verdict(dl, ml):
+        if dl == ml:
+            return "MATCH", 1.0
+        r = difflib.SequenceMatcher(None, "\n".join(ml), "\n".join(dl), autojunk=False).ratio()
+        return ("CLOSE" if r >= 0.95 else "DIFFER"), round(r, 4)
+
+    for key in ("summaries", "wins", "journal", "observations", "overflow"):
+        rel = REL[key]
+        dtext, dwhy = _added(drun / "pre-edit-copies" / rel, droot / rel)
+        mpre = _pre(mfold, rel)
+        if not mpre.is_file():  # the manual close-out did not back it up (did not plan to touch it): same pre-state as the driver's
+            mpre = drun / "pre-edit-copies" / rel
+        mtext, mwhy = _added(mpre, mroot / rel)
+        if dtext is None or mtext is None:
+            record(key, "UNCOMPARABLE", f"driver: {dwhy}; manual: {mwhy}")
+            continue
+        dl, ml = norm(dtext), norm(mtext)
+        v, r = verdict(dl, ml)
+        hd = [l for l in dtext.splitlines() if HEADER_ONLY.match(l)]
+        hm = [l for l in mtext.splitlines() if HEADER_ONLY.match(l)]
+        record(key, v, f"added: driver {len(dtext.encode())} B, manual {len(mtext.encode())} B; similarity {r}; "
+               f"block headers driver {[l for l in dtext.splitlines() if l.startswith('## ')]} manual {[l for l in mtext.splitlines() if l.startswith('## ')]}",
+               dl, ml, expected=({"driver_header_lines": hd, "manual_header_lines": hm} if hd != hm else None))
+    for key in ("where_we_are", "present_shape", "hot_start", "digest", "epicenter"):
+        rel = REL[key]
+        dp, mp = droot / rel, mroot / rel
+        if not dp.is_file() and not mp.is_file():
+            record(key, "MATCH", "absent on both sides")
+            continue
+        if not (dp.is_file() and mp.is_file()):
+            record(key, "UNCOMPARABLE", "file missing on one side")
+            continue
+        dl, ml = norm(dp.read_text(encoding="utf-8", errors="replace")), norm(mp.read_text(encoding="utf-8", errors="replace"))
+        v, r = verdict(dl, ml)
+        record(key, v, f"driver {dp.stat().st_size} B, manual {mp.stat().st_size} B; similarity {r}", dl, ml)
+    dr, mr = _recap(droot / REL["hot_tables"]), _recap(mroot / REL["hot_tables"])
+    v, r = verdict(norm(dr or ""), norm(mr or ""))
+    record("last_call_recap", v, f"driver {len((dr or '').encode())} B, manual {len((mr or '').encode())} B; similarity {r}", norm(dr or ""), norm(mr or ""))
+    try:
+        df, mf = (json.loads((x / REL["close_flag"]).read_text(encoding="utf-8")) for x in (droot, mroot))
+        keys = ("call_id", "log", "ended_at", "note")
+        diffs = {k: (df.get(k), mf.get(k)) for k in keys if df.get(k) != mf.get(k)}
+        record("close_flag", "MATCH" if not diffs else "DIFFER", "call_id/log/ended_at/note equal (set_at ignored)" if not diffs else f"differs: {diffs}")
+    except (OSError, ValueError) as e:
+        record("close_flag", "UNCOMPARABLE", str(e))
+    rel = REL["relay"] / f"{call8}.relay.txt"
+    hd, hm = fsha(droot / rel), fsha(mroot / rel)
+    record("relay_dump", "MATCH" if hd and hd == hm else "DIFFER", f"sha256 driver {hd} manual {hm}")
+    order = {"MATCH": 0, "CLOSE": 1, "UNCOMPARABLE": 2, "DIFFER": 3}
+    worst = max((r["verdict"] for r in rows), key=lambda v: order[v])
+    rep = {"call8": call8, "driver_run": str(drun), "driver_root": str(droot), "manual_folder": str(mfold),
+           "manual_root": str(mroot), "compared_at": now().isoformat(timespec="seconds"), "overall": worst,
+           "driver_status": st.get("status"), "driver_gaps": st.get("gaps"), "artifacts": rows}
+    (out_dir / "compare.json").write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")
+    md = [f"# Close-out side-by-side: call {call8}", "", f"Overall: **{worst}** (driver status {st.get('status')}). Stamps and per-block "
+          "header lines (Source/Summary appended/Close-out written/Pointer written/Built) are normalized out; diffs are in this folder.", "",
+          "| Artifact | Verdict | Detail |", "|---|---|---|"]
+    md += [f"| {r['artifact']} | {r['verdict']} | {r['detail'].replace('|', '/')} |" for r in rows]
+    (out_dir / "COMPARE.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print(json.dumps({"overall": worst, "artifacts": {r["artifact"]: r["verdict"] for r in rows}, "report": str(out_dir / "COMPARE.md")}))
+    return 0 if worst in ("MATCH", "CLOSE") else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("run")
+    r.add_argument("call8"); r.add_argument("--notes", required=True)
+    r.add_argument("--root"); r.add_argument("--shadow", action="store_true"); r.add_argument("--scratch", action="store_true")
+    r.add_argument("--run-dir"); r.add_argument("--resume", action="store_true")
+    c = sp.add_parser("compare")
+    c.add_argument("--driver", required=True); c.add_argument("--manual", required=True)
+    c.add_argument("--manual-root"); c.add_argument("--out")
+    d = sp.add_parser("deps"); d.add_argument("--root")
+    t = sp.add_parser("template"); t.add_argument("call8")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "run":
+            return cmd_run(a)
+        if a.cmd == "compare":
+            return cmd_compare(a)
+        if a.cmd == "deps":
+            problems, notes = deps(Path(a.root).resolve() if a.root else LIVE_ROOT)
+            print(json.dumps({"ok": not problems, "problems": problems, "notes": notes, "toggle_enabled": driver_enabled(),
+                              "toggle_file": str(toggle_config_path())}))
+            return 0 if not problems else 1
+        print(template(a.call8[:8]))
+        return 0
+    except Refused as e:
+        print(str(e.code), file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

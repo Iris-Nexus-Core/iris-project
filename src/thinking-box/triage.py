@@ -93,6 +93,7 @@ class Triage:
         self.result = None
         self.runs = 0
         self.aborts = 0
+        self.texts = {}       # ref -> text of the marked items (kept in memory for the THOUGHT prompt)
 
     @staticmethod
     def signature(state):
@@ -132,9 +133,11 @@ class Triage:
         sig = self.signature(state)
         turns = state["window"]["turns"]  # newest first
         items = []  # (ref, kind, text-ish meta, cache entry, age_s, call_id)
+        texts = {}
         for t in turns:
             step()
             c = self._tok("turn:" + t["key"], t["text"])
+            texts["turn:" + t["key"]] = t["text"]
             items.append({"ref": "turn:" + t["key"], "kind": "turn", "c": c, "age": max(0.0, now - t["t"]),
                           "call": (t.get("call_id") or "")[5:13] if (t.get("call_id") or "").startswith("call-") else "",
                           "label": f'{t.get("time")} {t.get("side")} {t.get("kind")}'})
@@ -146,6 +149,7 @@ class Triage:
                 step()
                 ref = f'sum:{e.get("name")}#{i}'
                 c = self._tok(ref, body, hdr)
+                texts[ref] = (hdr + "\n" + body).strip()
                 items.append({"ref": ref, "kind": "summary", "c": c, "age": max(0.0, now - mt), "call": "",
                               "label": f'{e.get("name")} § {hdr[:80]}'})
         live = {it["ref"] for it in items}
@@ -217,6 +221,7 @@ class Triage:
                        "focus_refs": [it["ref"] for it in focus], "scored_at": _fmt(now), "ms": round(ms, 2),
                        "items_scored": len(rest), "items_matched": len(scored), "cache_size": len(self.cache),
                        "spreading_from": "jobs/cognitive-arch/activation.py" if ACT else "local fallback"}
+        self.texts = {r["ref"]: texts.get(r["ref"], "") for r in self.result["relevant"]}
         self.sig = sig
         self.runs += 1
         return self.result

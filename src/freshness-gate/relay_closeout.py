@@ -14,10 +14,14 @@ The block is marked "relay-only, PC log pending" until it is topped up from the 
         # '- Top-up of relay-<id8>: ...' and the PC log's sha256; resolves the pending mark.
   python3 relay_closeout.py pending                         # relay-only blocks still waiting for their PC log
 Then run unclosed_calls.py; it treats the relay block as a close-out and lists it as PENDING until topped up.
-Immediately before the last step after summary or topup (since 2026-11-19, call 299d0f81): python3 /workspace/iris/epicenter.py close --call <id8>. LAST step (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
+Immediately before the last step after summary or topup (since 2026-11-19, call 299d0f81): python3 /workspace/iris/core/epicenter.py close --call <id8>. LAST step (since 2026-11-18): ai-memory/build_digest.py on the box, then archive_call.py digest-check.
 Nothing here edits a raw transcript or rewrites SUMMARIES.md.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import hashlib
@@ -28,7 +32,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, "/workspace/iris")
+sys.path.insert(0, str(PROJECT_ROOT)); sys.path.insert(0, str(PROJECT_ROOT / "core"))  # Stage 7: trunk scripts live in core/
 import archive_call as ac  # noqa: E402  (REQUIRED, SUMMARIES, secured_entry, now, close_flag_cmd)
 
 MST = timezone(timedelta(hours=-7))
@@ -153,9 +157,9 @@ def cmd_summary(id8, src):
     print(f"APPENDED relay-only summary for call {id8} ({PENDING_TAG})")
     if os.environ.get("RELAY_CLOSEOUT_NO_FLAG") != "1":
         ac.close_flag_cmd(f"relay-{id8}", id8, e)
-    print("Before the last close-out step: python3 /workspace/iris/epicenter.py close --call " + id8)
+    print("Before the last close-out step: python3 /workspace/iris/core/epicenter.py close --call " + id8)
     print("LAST close-out step (box, 2026-11-18; source preference 2026-11-23): python3 /workspace/iris/ai-memory/build_digest.py "
-          "(names relay-<id8> when a relay dump exists, even if a PC log is also secured), then python3 /workspace/iris/archive_call.py digest-check")
+          "(names relay-<id8> when a relay dump exists, even if a PC log is also secured), then python3 /workspace/iris/core/archive_call.py digest-check")
     return 0
 
 
@@ -180,9 +184,9 @@ def cmd_topup(id8, log, src=None):
     print(f"TOPPED UP relay-{id8} with {log} ({r['kind']}, sha256 {r['sha256'][:12]}...)")
     if r["kind"] == "partial":
         print("NOTE: topped up from a partial snapshot; the final log still needs securing.")
-    print("Then: python3 /workspace/iris/epicenter.py close --call " + id8)
+    print("Then: python3 /workspace/iris/core/epicenter.py close --call " + id8)
     print("Then rebuild the digest from the PC log (box): python3 /workspace/iris/ai-memory/build_digest.py && "
-          "python3 /workspace/iris/archive_call.py digest-check")
+          "python3 /workspace/iris/core/archive_call.py digest-check")
     return 0
 
 

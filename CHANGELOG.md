@@ -898,3 +898,48 @@ At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 
 
 ## 2026-11-24 10:45 PM MST: thinking box heartbeat set to 30 Hz
 - Drayden (call 8d6121ae, 10:44 PM MST): beats_per_minute 66 -> 1800 (30 beats per second, 0.033 s). BPM_MAX clamp raised 600 -> 3600 in thinking_box.py (backups *.backup-*-pre-1800). Box restarted (old pid 1713491, new pid 1715371). Everything else unchanged.
+
+## 2026-11-24, 10:52 PM to 11:05 PM MST: Thinking box relevance triage, thinking budget, and first live THOUGHT call (voice call 8d6121ae)
+**Directed.** On call 8d6121ae Drayden directed four things:
+- **10:49 PM: relevance triage.**
+- **10:51 PM: a thinking budget**, ready but unused.
+- **10:58 PM: a model hookup for THOUGHT entries.** He approved overriding the subscription-only rule for tonight's test only, with a $1.00 per day cap.
+- **11:03 PM: go.** Make the first live call.
+
+**Added.**
+- `jobs/thinking-box/triage.py`: no model calls.
+  - It scores the window's 200 turns and the summary sections against the newest 6 turns.
+  - The score combines IDF-weighted keyword overlap (stop words removed, headers counted double), ACT-R spreading activation, a recency decay, and a call-id bonus. Spreading activation uses the pure functions imported read-only from `jobs/cognitive-arch/activation.py`; `config/cognitive_arch.json` stays OFF and is untouched.
+  - It recomputes only on a dirty flag, keeps an incremental token cache, and has a 15 ms budget that aborts on a Drayden trigger. It does not run in the quiet state.
+  - The snapshot gets `triage` with `relevant`, `thread_terms` and `scored_at`.
+- `jobs/thinking-box/budget.py`:
+  - It sets a cap of 2 calls per minute (sliding window), 10,000 tokens per hour, and $1.00 per day, with spend computed from the API's usage field at $1.25 per million input tokens and $2.50 per million output tokens.
+  - A circuit breaker opens when any limit is hit or on an error, and closes after 10 minutes of quiet. An attempt while it is open restarts the quiet timer.
+  - Its state is persisted atomically under a lock.
+  - Knobs: `tbox.py budget [calls|tokens|dollars|breaker N | breaker reset]`.
+- `jobs/thinking-box/model_client.py`:
+  - It calls `https://api.x.ai/v1/chat/completions` with model grok-4.3, `reasoning_effort: none` and max_tokens 150, using the standard library.
+  - The key is read only from the box process's `XAI_API_KEY` environment variable. It is never printed, logged or written, and no key file is opened.
+  - It fires only when triage marks new items, and only through the budget. The prompt contains only those items, with emails and long digit runs removed.
+  - The output is a THOUGHT entry (`role: thought`, `source: model`) in the window and snapshot. It is never a reply and is not wired into the voice loop.
+  - Timeouts and errors trip the breaker and never crash the heartbeat.
+  - Knobs: `tbox.py model on|off` and `tbox.py think-now`.
+- `thinking_box.py`:
+  - The config gained keys for triage, the budget and the model.
+  - A trigger check now runs before each full beat when the heartbeat is faster than the 0.25 s poll.
+  - The loop's wait floor went from 50 ms to 5 ms. The old floor had silently capped 1800 BPM at about 20 beats per second.
+  - A light beat now always takes at least one line.
+- `tests/test_thinking_box.py`: 67 tests. Four existing tests were updated for Drayden's 10:44 PM change to a 3600 BPM ceiling and for the live config being ON.
+
+**Backups.** `*.backup-2026-11-24-2252-pre-triage-budget`, `*.backup-2026-11-24-2259-pre-model`, and `README.md.backup-2026-11-24-2301-pre-model`.
+
+**Tests.** The official runner was used with the scaffold at 0: 1,765 run, 58 fail, 5 errors, 2 skipped. The failing tests are identical to the baseline. Before this change the count was 1,737.
+
+**Restart and first live call.**
+- **Restart (11:03 PM MST):** stop.sh, then `model on`, then start.sh. The new pid is 1725242, at 1800 BPM in quiet turn mode, and the box was started from a shell that has the key.
+- **Triage:** the first triage took 11.7 ms over 219 items, with 65 matched.
+- **The call (11:03:33 PM MST):**
+  - It was a THOUGHT call on the 5 newly marked items: HTTP 200 in 2.36 s, 737 tokens in and 91 out, costing $0.00114875.
+  - The API accepted `reasoning_effort: none`.
+  - The budget recorded 828 tokens this hour and $0.001149 today, with the breaker CLOSED.
+- **CPU:** about 2.0% of one core at 30 beats per second, with about 36 MB of memory.

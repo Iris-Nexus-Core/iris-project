@@ -1026,6 +1026,63 @@ class TestBoxThoughts(Tree):
         self.assertEqual(b.budget.status()["breaker"]["state"], "OPEN")
 
 
+class TestContemplationFocus(Tree):
+    """Contemplation focus (Drayden, 2026-11-24 11:08 PM MST): pinned question, builds on earlier thoughts."""
+    def setUp(self):
+        super().setUp()
+        self.write_cfg(enabled=True, model_enabled=True, triage_focus_turns=1)
+        self.cfg = tb.load_config(self.cfgfile)
+
+    def test_focus_pins_calls_builds_and_clears(self):
+        self.assertEqual(tb.cmd_focus(["Rest or absence?", "--minutes", "6", "--every", "30", "--max", "2"], self.cfg), 0)
+        b = tb.Box(self.cfgfile)
+        b.triage.result = {"relevant": [{"ref": "turn:a", "label": "L", "score": 1.0, "why": "w"}], "thread_terms": ["x"]}
+        prompts = []
+
+        def fake(items, terms, cfg, budget, state_path=None, messages=None, max_tokens=None):
+            prompts.append(messages[1]["content"])
+            return {"ok": True, "status": 200, "latency_s": 0.4, "tokens_in": 50, "tokens_out": 30, "cost_usd": 0.0001,
+                    "text": f"I wonder, thought {len(prompts)}.", "model": "grok-4.3", "reasoning": "sent", "items": ["focus:pinned"]}
+        orig = mc.think
+        mc.think = fake
+        try:
+            self.assertTrue(b.maybe_contemplate())
+            self.assertFalse(b.maybe_think(force=True))  # regular THOUGHTs wait while the window is open
+            b._model_thread.join(5)
+            b.drain_thoughts()
+            snap = tb.read_snapshot(self.r / "handoff" / "perception_snapshot.json")
+            self.assertEqual(snap["thoughts"][0]["kind"], "contemplation")
+            self.assertNotIn("I wonder", " ".join(t["text"] for t in snap["turns"]))
+            self.assertFalse(b.maybe_contemplate())  # interval not reached
+            b._focus_next = 0.0
+            self.assertTrue(b.maybe_contemplate())
+            b._model_thread.join(5)
+            b.drain_thoughts()
+        finally:
+            mc.think = orig
+        self.assertIn("Rest or absence?", prompts[0])
+        self.assertIn("I wonder, thought 1.", prompts[1])  # second prompt carries the first thought
+        f = json.loads((self.r / "run" / "FOCUS.json").read_text()) if (self.r / "run" / "FOCUS.json").exists() else json.loads(tb.focus_path(b.cfg).read_text())
+        self.assertEqual((f["status"], len(f["thoughts"]), f["end_reason"]), ("done", 2, "max thoughts reached"))
+
+    def test_pinned_item_in_snapshot_and_clear(self):
+        tb.cmd_focus(["Q?"], self.cfg)
+        b = tb.Box(self.cfgfile)
+        b.maybe_contemplate.__func__  # exists
+        b._focus_next = 1e18  # load only, no call
+        b.maybe_contemplate()
+        snap = json.loads(tb.snapshot_path(b.cfg).read_text())
+        self.assertEqual(snap["triage"]["relevant"][0]["ref"], "focus:pinned")
+        tb.cmd_focus(["clear"], self.cfg)
+        self.assertEqual(json.loads(tb.focus_path(b.cfg).read_text())["status"], "done")
+
+    def test_contemplation_messages(self):
+        m = mc.build_contemplation_messages("Q?", [{"time": "t1", "text": "first"}], "ctx")
+        self.assertIn("first person", m[0]["content"])
+        self.assertIn("uncertain", m[0]["content"])
+        self.assertIn("1. (t1) first", m[1]["content"])
+
+
 class TestNoNetwork(unittest.TestCase):
     def test_no_network_or_model_imports(self):
         # model_client.py (10:58 PM MST) is the ONLY module allowed to reach the network

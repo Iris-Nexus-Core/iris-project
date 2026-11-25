@@ -1028,6 +1028,55 @@ def _logger(cfg):
     return log
 
 
+def focus_path(cfg):
+    return Path(cfg["paths"]["run_dir"]) / "FOCUS.json"
+
+
+def focus_item(f):
+    return {"ref": "focus:pinned", "kind": "focus", "label": "contemplation focus (pinned)", "score": 999.0,
+            "why": f"pinned by focus knob until {f.get('until_human')}", "text": f.get("question", "")}
+
+
+def cmd_focus(args, cfg=None):
+    """focus "<question>" [--minutes M] [--every S] [--max N] | focus clear | focus (show)."""
+    cfg = cfg or load_config()
+    p = focus_path(cfg)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    if not args:
+        print(json.dumps(cur, indent=1, ensure_ascii=False) if cur else "no contemplation focus")
+        return 0
+    if args[0] == "clear":
+        if cur and cur.get("status") == "active":
+            cur.update(status="done", ended=_fmt(time.time()), end_reason="cleared by knob")
+            atomic_write_json(p, cur)
+        print("contemplation focus cleared")
+        return 0
+    q, minutes, every, mx = args[0], 6.0, 60.0, 6
+    rest = args[1:]
+    try:
+        while rest:
+            k, v, rest = rest[0], rest[1], rest[2:]
+            if k == "--minutes":
+                minutes = max(0.5, min(60.0, float(v)))
+            elif k == "--every":
+                every = max(30.0, min(600.0, float(v)))  # 2 calls/min budget: never faster than 30 s
+            elif k == "--max":
+                mx = max(1, min(20, int(v)))
+            else:
+                raise ValueError(k)
+    except (ValueError, IndexError):
+        print('usage: focus "<question>" [--minutes M] [--every S] [--max N] | focus clear | focus', file=sys.stderr)
+        return 2
+    now = time.time()
+    f = {"question": q, "status": "active", "set_at": _fmt(now), "until": now + minutes * 60,
+         "until_human": _fmt(now + minutes * 60), "every_seconds": every, "max_thoughts": mx, "max_tokens": 220,
+         "thoughts": [], "note": "contemplation THOUGHTs: never a reply, never spoken"}
+    atomic_write_json(p, f)
+    print(f"contemplation focus set until {f['until_human']} (every {every:.0f} s, at most {mx} thoughts)")
+    return 0
+
+
 class Box:
     def __init__(self, cfg_path=None):
         self.cfg_path = Path(cfg_path) if cfg_path else config_path()
@@ -1045,6 +1094,7 @@ class Box:
         self._model_thread = None
         self._model_q = queue.Queue()
         self._think_now_mtime = self._think_now_sig()
+        self.focus, self._focus_sig, self._focus_next, self._focus_check = None, None, 0.0, 0.0
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1099,6 +1149,11 @@ class Box:
         except Exception as e:
             bs = {"error": repr(e)}
         tr = self.triage.result if self.cfg["triage_enabled"] else None
+        if self.focus and self.focus.get("status") == "active":
+            tr = dict(tr or {"thread_terms": []})
+            tr["relevant"] = [focus_item(self.focus)] + list((tr.get("relevant") or []))
+            tr["contemplation_focus"] = {k: self.focus.get(k) for k in ("question", "set_at", "until_human", "status")}
+            tr["contemplation_focus"]["thoughts"] = len(self.focus.get("thoughts", []))
         atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, tr, bs))
 
     # ------------------------------------------------------------- THOUGHT calls
@@ -1113,6 +1168,8 @@ class Box:
         run/THINK_NOW on the current marked items). Never blocks the heartbeat; one call in flight."""
         if not self.cfg["model_enabled"] or (self._model_thread and self._model_thread.is_alive()):
             return False
+        if self.focus and self.focus.get("status") == "active":
+            return False  # the contemplation window owns the model budget
         r = self.triage.result
         if not r or not r.get("relevant"):
             return False
@@ -1157,6 +1214,9 @@ class Box:
                       "cost_usd": out["cost_usd"], "latency_s": out["latency_s"], "http_status": out["status"],
                       "items": out.get("items"), "forced": out.get("forced"),
                       "note": "internal thought: never a reply, never spoken, not wired into the voice loop"}
+                if out.get("contemplation"):
+                    th.update({"kind": "contemplation", "focus": out.get("question"), "items": ["focus:pinned"]})
+                    self._focus_record(th)
                 new = dict(self.state)
                 new["window"] = dict(self.state["window"])
                 new["window"]["thoughts"] = ([th] + list(self.state["window"].get("thoughts", [])))[:50]
@@ -1165,6 +1225,91 @@ class Box:
                               out["tokens_in"], out["tokens_out"], out["cost_usd"], out.get("reasoning"), out["text"][:160])
             else:
                 self.log.warning("THOUGHT not made (%s): %s", out.get("stage"), out.get("error"))
+                if out.get("contemplation") and self.focus:
+                    self.focus.setdefault("misses", []).append({"time": _fmt(time.time()), "stage": out.get("stage"),
+                                                                "error": str(out.get("error"))[:200]})
+                    self._focus_save()
+
+    # ------------------------------------------------------------- contemplation focus
+    def _focus_save(self):
+        p = focus_path(self.cfg)
+        atomic_write_json(p, self.focus)
+        try:
+            self._focus_sig = os.stat(p).st_mtime_ns
+        except OSError:
+            pass
+
+    def _focus_record(self, th):
+        if not self.focus:
+            return
+        self.focus.setdefault("thoughts", []).append({k: th[k] for k in ("time", "text", "tokens_in", "tokens_out",
+                                                                          "cost_usd", "latency_s")})
+        if len(self.focus["thoughts"]) >= int(self.focus.get("max_thoughts", 6)):
+            self._focus_end("max thoughts reached")
+        else:
+            self._focus_save()
+
+    def _focus_end(self, why):
+        self.focus.update(status="done", ended=_fmt(time.time()), end_reason=why)
+        self._focus_save()
+        self.log.info("contemplation focus cleared (%s): %d thought(s)", why, len(self.focus.get("thoughts", [])))
+        self.write_snapshot()
+
+    def maybe_contemplate(self):
+        """Idle full beats only: reload run/FOCUS.json when it changes, then make one contemplation THOUGHT
+        call per interval through the same budget and breaker. Clears itself at the end time or max thoughts."""
+        now = time.monotonic()
+        if now >= self._focus_check:
+            self._focus_check = now + 0.5
+            p = focus_path(self.cfg)
+            try:
+                sig = os.stat(p).st_mtime_ns
+            except OSError:
+                sig = None
+            if sig != self._focus_sig:
+                self._focus_sig = sig
+                try:
+                    self.focus = json.loads(p.read_text(encoding="utf-8")) if sig else None
+                except Exception as e:
+                    self.log.warning("FOCUS.json unreadable: %r", e)
+                    self.focus = None
+                self._focus_next = 0.0
+                self.log.info("contemplation focus %s", (self.focus or {}).get("status", "none"))
+                self.write_snapshot()
+        f = self.focus
+        if not f or f.get("status") != "active":
+            return False
+        if time.time() >= float(f.get("until", 0)):
+            if not (self._model_thread and self._model_thread.is_alive()):
+                self._focus_end("window ended")
+            return False
+        if now < self._focus_next or not self.cfg["model_enabled"] or (self._model_thread and self._model_thread.is_alive()):
+            return False
+        self._focus_next = now + float(f.get("every_seconds", 60))
+        question, prev = f["question"], list(f.get("thoughts", []))
+        ctx = (f"right now the box beats at {self.cfg['beats_per_minute']} BPM; Drayden is sitting silently "
+               f"for a few minutes and asked this; thought {len(prev) + 1} of at most {f.get('max_thoughts', 6)}")
+        msgs = model_client.build_contemplation_messages(question, prev, ctx)
+        cfg = dict(self.cfg)
+        sp = Path(self.cfg["paths"]["state_dir"]) / "model_client.json"
+        mt = int(f.get("max_tokens", 220))
+
+        def work():
+            try:
+                out = model_client.think([{"ref": "focus:pinned"}], [], cfg, self.budget, state_path=sp,
+                                         messages=msgs, max_tokens=mt)
+            except Exception as e:
+                try:
+                    self.budget.trip(f"model error: {type(e).__name__}")
+                except Exception:
+                    pass
+                out = {"ok": False, "error": f"{type(e).__name__}", "stage": "wrapper"}
+            out.update(contemplation=True, question=question)
+            self._model_q.put(out)
+        self._model_thread = threading.Thread(target=work, name="contemplation-call", daemon=True)
+        self._model_thread.start()
+        self.log.info("contemplation call started (thought %d)", len(prev) + 1)
+        return True
 
     def maybe_triage(self):
         """Full state only, and only when the window or summaries changed (dirty flag). Each try has
@@ -1270,6 +1415,7 @@ class Box:
                             self._think_now_mtime = tn
                             if tn is not None and not self.maybe_think(force=True):
                                 self.log.info("THINK_NOW ignored (model off, a call in flight, or nothing marked)")
+                        self.maybe_contemplate()
                         self.maybe_triage()
                     except Exception as e:
                         self.log.exception("triage error: %r", e)
@@ -1534,6 +1680,8 @@ def main(argv):
         return cmd_budget(argv[2:])
     if cmd == "model":
         return cmd_model(argv[2] if len(argv) > 2 else None)
+    if cmd == "focus":
+        return cmd_focus(argv[2:])
     if cmd == "think-now":
         cfg = load_config()
         p = Path(cfg["paths"]["run_dir"]) / "THINK_NOW"
@@ -1553,7 +1701,7 @@ def main(argv):
             ping_turn(cfg)
         print(cmd, "ok")
         return 0
-    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|think-now|freeze|thaw|ping", file=sys.stderr)
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|focus "<q>" [--minutes M]|focus clear|think-now|freeze|thaw|ping", file=sys.stderr)
     return 2
 
 
