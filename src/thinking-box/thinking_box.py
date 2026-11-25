@@ -83,6 +83,13 @@ DEFAULTS = {
     "triage_budget_ms": 15.0,
     "triage_focus_turns": 6,
     "triage_thread_terms": 12,
+    # age weighting (stale-summary fix, 2026-11-24 11:06 PM MST): summaries fade faster than turns
+    "triage_turn_half_life_hours": 6.0,
+    "triage_turn_age_floor": 0.35,
+    "triage_summary_half_life_hours": 2.0,
+    "triage_summary_age_floor": 0.10,
+    "triage_supersede_min_terms": 2,
+    "triage_supersede_factor": 0.5,
     # thinking budget for future model access (Drayden, 10:51 PM MST); nothing uses it yet
     "model_calls_per_minute": 2,
     "tokens_per_hour": 10000,
@@ -197,6 +204,15 @@ def load_config(path=None):
             cfg[k] = min(hi, max(lo, int(cfg[k])))
         except (TypeError, ValueError):
             cfg[k] = DEFAULTS[k]
+    for k, lo, hi in (("triage_turn_half_life_hours", 0.05, 720.0), ("triage_summary_half_life_hours", 0.05, 720.0),
+                      ("triage_turn_age_floor", 0.0, 1.0), ("triage_summary_age_floor", 0.0, 1.0),
+                      ("triage_supersede_factor", 0.0, 1.0)):
+        v = _num(cfg[k])
+        cfg[k] = min(hi, max(lo, v if v is not None else DEFAULTS[k]))
+    try:
+        cfg["triage_supersede_min_terms"] = min(12, max(0, int(cfg["triage_supersede_min_terms"])))
+    except (TypeError, ValueError):
+        cfg["triage_supersede_min_terms"] = DEFAULTS["triage_supersede_min_terms"]
     tb_ms = _num(cfg["triage_budget_ms"])
     cfg["triage_budget_ms"] = min(500.0, max(1.0, tb_ms if tb_ms is not None else DEFAULTS["triage_budget_ms"]))
     cfg.update(budget_mod.limits_from(cfg))
@@ -1110,7 +1126,10 @@ class Box:
             self._cfg_mtime = m
             old = self.cfg
             self.cfg = load_config(self.cfg_path)
-            if any(old.get(k) != self.cfg.get(k) for k in ("triage_enabled", "triage_top_n", "triage_focus_turns", "triage_thread_terms")):
+            if any(old.get(k) != self.cfg.get(k) for k in ("triage_enabled", "triage_top_n", "triage_focus_turns", "triage_thread_terms",
+                                                         "triage_turn_half_life_hours", "triage_summary_half_life_hours",
+                                                         "triage_turn_age_floor", "triage_summary_age_floor",
+                                                         "triage_supersede_min_terms", "triage_supersede_factor")):
                 self.triage.sig = None
                 self.triage_dirty = True
                 self.log.info("triage settings changed: enabled=%s top_n=%s budget=%sms", self.cfg["triage_enabled"],
@@ -1640,6 +1659,28 @@ def cmd_bpm(arg=None, path=None):
     return 0
 
 
+def cmd_halflife(args, path=None):
+    """halflife | halflife summary H | halflife turn H : triage age half-lives in hours (hot-applied)."""
+    path = Path(path) if path else config_path()
+    cfg = load_config(path)
+    keys = {"summary": "triage_summary_half_life_hours", "turn": "triage_turn_half_life_hours"}
+    if not args:
+        print(json.dumps({k: cfg[k] for k in ("triage_summary_half_life_hours", "triage_summary_age_floor",
+                                               "triage_turn_half_life_hours", "triage_turn_age_floor",
+                                               "triage_supersede_min_terms", "triage_supersede_factor")}, indent=1))
+        return 0
+    v = _num(args[1]) if len(args) == 2 else None
+    if args[0] not in keys or v is None:
+        print("usage: halflife [summary H | turn H]", file=sys.stderr)
+        return 2
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.setdefault("thinking_box", {})[keys[args[0]]] = v
+    atomic_write_json(path, raw)
+    new = load_config(path)[keys[args[0]]]
+    print(f"{keys[args[0]]}: {cfg[keys[args[0]]]} -> {new}")
+    return 0
+
+
 def cmd_model(arg=None, path=None):
     """tbox.py model | model on | model off: shows or sets model_enabled (atomic config write)."""
     path = Path(path) if path else config_path()
@@ -1680,6 +1721,8 @@ def main(argv):
         return cmd_budget(argv[2:])
     if cmd == "model":
         return cmd_model(argv[2] if len(argv) > 2 else None)
+    if cmd == "halflife":
+        return cmd_halflife(argv[2:])
     if cmd == "focus":
         return cmd_focus(argv[2:])
     if cmd == "think-now":
@@ -1701,7 +1744,7 @@ def main(argv):
             ping_turn(cfg)
         print(cmd, "ok")
         return 0
-    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|focus "<q>" [--minutes M]|focus clear|think-now|freeze|thaw|ping", file=sys.stderr)
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|halflife [summary H|turn H]|focus "<q>" [--minutes M]|focus clear|think-now|freeze|thaw|ping", file=sys.stderr)
     return 2
 
 
