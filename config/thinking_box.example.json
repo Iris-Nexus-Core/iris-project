@@ -35,8 +35,8 @@
  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turned ON by Drayden at 10:35 PM MST on call 8d6121ae (66 BPM, turn_mode quiet, 2 s return). Still not wired into live calls, HOT_START, close-out or the voice loop; no model calls. Rollback: set enabled false (a running box exits within about a second) or run jobs/thinking-box/stop.sh.",
  "audio_enrich": {
   "_comment": "Audio input enrichment (jobs/audio-enrich), built 2026-11-24 about 11:20 PM-12:00 AM MST at Drayden's direction on voice call 8d6121ae. Pure local signal processing: no model calls, no API spend, no network, no speech-to-text, no voiceprints, raw audio never leaves the PC (the PC script sends feature numbers only; it is staged on the box and NOT installed). audio_enrich_enabled gates the box side (ingest.py once/run and the thinking-box snapshot hook). speech_enabled gates the prosody layer on the box (the PC has its own --speech flag); it covers anyone in the room, including Guest, whose voice needs her own consent. Both ship false.",
-  "audio_enrich_enabled": false,
-  "speech_enabled": false,
+  "audio_enrich_enabled": true,
+  "speech_enabled": true,
   "triage_base": 0.05,
   "triage_boost": 0.6,
   "triage_half_life_s": 90.0,
@@ -46,6 +46,8 @@
   "notice_seconds": 3.0,
   "end_hold_seconds": 5.0,
   "baseline_tau_seconds": 120.0,
-  "absorb_factor": 0.1
+  "absorb_factor": 0.1,
+  "guest_here": false,
+  "_turned_on": "audio_enrich_enabled and speech_enabled turned ON by Drayden on voice call 8d6121ae at 11:40 PM MST 2026-11-24; guest_here switch added (ingest.py guest on|off|status; PC flag file GUEST_HERE). model_enabled stays false."
  }
 }
