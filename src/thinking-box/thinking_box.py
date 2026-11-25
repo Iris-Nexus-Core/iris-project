@@ -51,6 +51,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import budget as budget_mod  # noqa: E402  thinking budget: ready but unused (10:51 PM MST)
 import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
+import model_client  # noqa: E402  THOUGHT calls (10:58 PM MST); fires only when model_enabled
+import queue  # noqa: E402
 
 JOB = Path(__file__).resolve().parent
 ROOT = JOB.parents[1]
@@ -85,6 +87,15 @@ DEFAULTS = {
     "model_calls_per_minute": 2,
     "tokens_per_hour": 10000,
     "breaker_reset_minutes": 10.0,
+    "dollars_per_day": 1.0,
+    # model hookup for THOUGHT entries (Drayden, 10:58 PM MST; test override of the subscription-only rule)
+    "model_enabled": False,
+    "model_name": "grok-4.3",
+    "model_max_tokens": 150,
+    "model_timeout_seconds": 20.0,
+    "model_items_max": 5,
+    "price_in_per_million": 1.25,
+    "price_out_per_million": 2.5,
 }
 BPM_MIN, BPM_MAX = 1.0, 3600.0  # raised from 600 by Drayden 2026-11-24 10:44 PM MST (30 Hz test)
 DEFAULT_BPM = 66.0
@@ -189,6 +200,16 @@ def load_config(path=None):
     tb_ms = _num(cfg["triage_budget_ms"])
     cfg["triage_budget_ms"] = min(500.0, max(1.0, tb_ms if tb_ms is not None else DEFAULTS["triage_budget_ms"]))
     cfg.update(budget_mod.limits_from(cfg))
+    cfg["model_enabled"] = cfg["model_enabled"] is True
+    cfg["model_name"] = str(cfg["model_name"] or DEFAULTS["model_name"])
+    for k, lo, hi in (("model_max_tokens", 16, 1000), ("model_items_max", 1, 10)):
+        try:
+            cfg[k] = min(hi, max(lo, int(cfg[k])))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    for k, lo, hi in (("model_timeout_seconds", 2.0, 120.0), ("price_in_per_million", 0.0, 1000.0), ("price_out_per_million", 0.0, 1000.0)):
+        v = _num(cfg[k])
+        cfg[k] = min(hi, max(lo, v if v is not None else DEFAULTS[k]))
     qb = _num(cfg["quiet_beats_per_minute"])
     cfg["quiet_beats_per_minute"] = clamp_bpm(qb if qb is not None else DEFAULTS["quiet_beats_per_minute"])
     cfg["quiet_heartbeat_seconds"] = 60.0 / cfg["quiet_beats_per_minute"]
@@ -259,7 +280,7 @@ def fresh_state():
             "calls": {"dir_mtime_ns": None, "seen": {}},
             "manifest": {"offset": 0},
             "summaries": {},
-            "window": {"turns": [], "raw_transcripts": []}}
+            "window": {"turns": [], "raw_transcripts": [], "thoughts": []}, "thought_refs": []}
 
 
 def load_state(state_dir):
@@ -957,7 +978,8 @@ def build_snapshot(state, cfg, triage=None, budget=None):
             "turns": [{k: t[k] for k in ("time", "side", "kind", "source", "call_id", "text", "truncated")} for t in w["turns"]],
             "summary_context": [{k: s.get(k) for k in ("name", "path", "modified", "size", "sha256", "excerpt_part", "excerpt", "missing")}
                                 for s in sorted(state["summaries"].values(), key=lambda s: s.get("mtime_ns") or 0, reverse=True)],
-            "raw_transcripts": w["raw_transcripts"]}
+            "raw_transcripts": w["raw_transcripts"],
+            "thoughts": w.get("thoughts", [])}
 
 
 def snapshot_path(cfg=None):
@@ -1020,6 +1042,9 @@ class Box:
         self._triage_overruns = 0
         self.budget = budget_mod.Budget(Path(self.cfg["paths"]["state_dir"]) / "budget.json",
                                         lambda: budget_mod.limits_from(self.cfg))
+        self._model_thread = None
+        self._model_q = queue.Queue()
+        self._think_now_mtime = self._think_now_sig()
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1076,6 +1101,71 @@ class Box:
         tr = self.triage.result if self.cfg["triage_enabled"] else None
         atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, tr, bs))
 
+    # ------------------------------------------------------------- THOUGHT calls
+    def _think_now_sig(self):
+        try:
+            return os.stat(Path(self.cfg["paths"]["run_dir"]) / "THINK_NOW").st_mtime_ns
+        except OSError:
+            return None
+
+    def maybe_think(self, force=False):
+        """Start one THOUGHT call in a background thread when triage marked NEW items (or when forced by
+        run/THINK_NOW on the current marked items). Never blocks the heartbeat; one call in flight."""
+        if not self.cfg["model_enabled"] or (self._model_thread and self._model_thread.is_alive()):
+            return False
+        r = self.triage.result
+        if not r or not r.get("relevant"):
+            return False
+        seen = set(self.state.get("thought_refs", []))
+        marked = r["relevant"] if force else [x for x in r["relevant"] if x["ref"] not in seen]
+        if not marked:
+            return False
+        items = [dict(x, text=self.triage.texts.get(x["ref"], "")) for x in marked[: self.cfg["model_items_max"]]]
+        refs = self.state.setdefault("thought_refs", [])
+        refs.extend(x["ref"] for x in marked if x["ref"] not in seen)  # in memory; saved with the next commit
+        del refs[:-500]
+        cfg, terms = dict(self.cfg), list(r["thread_terms"])
+        sp = Path(self.cfg["paths"]["state_dir"]) / "model_client.json"
+
+        def work():
+            try:
+                out = model_client.think(items, terms, cfg, self.budget, state_path=sp)
+            except Exception as e:  # belt and braces: the heartbeat must never die
+                try:
+                    self.budget.trip(f"model error: {type(e).__name__}")
+                except Exception:
+                    pass
+                out = {"ok": False, "error": f"{type(e).__name__}", "stage": "wrapper"}
+            out["forced"] = force
+            self._model_q.put(out)
+        self._model_thread = threading.Thread(target=work, name="thought-call", daemon=True)
+        self._model_thread.start()
+        self.log.info("THOUGHT call started (%s): %d item(s) %s", "forced" if force else "new marked items",
+                      len(items), ",".join(x["ref"] for x in items)[:300])
+        return True
+
+    def drain_thoughts(self):
+        while True:
+            try:
+                out = self._model_q.get_nowait()
+            except queue.Empty:
+                return
+            if out.get("ok"):
+                now = time.time()
+                th = {"role": "thought", "source": "model", "model": out.get("model"), "t": now, "time": _fmt(now),
+                      "text": out["text"], "tokens_in": out["tokens_in"], "tokens_out": out["tokens_out"],
+                      "cost_usd": out["cost_usd"], "latency_s": out["latency_s"], "http_status": out["status"],
+                      "items": out.get("items"), "forced": out.get("forced"),
+                      "note": "internal thought: never a reply, never spoken, not wired into the voice loop"}
+                new = dict(self.state)
+                new["window"] = dict(self.state["window"])
+                new["window"]["thoughts"] = ([th] + list(self.state["window"].get("thoughts", [])))[:50]
+                self.commit(new)
+                self.log.info("THOUGHT ok: HTTP %s, %.2fs, in=%s out=%s, $%.6f, %s | %s", out["status"], out["latency_s"],
+                              out["tokens_in"], out["tokens_out"], out["cost_usd"], out.get("reasoning"), out["text"][:160])
+            else:
+                self.log.warning("THOUGHT not made (%s): %s", out.get("stage"), out.get("error"))
+
     def maybe_triage(self):
         """Full state only, and only when the window or summaries changed (dirty flag). Each try has
         triage_budget_ms and aborts on a Drayden trigger; a try that runs out of budget keeps its token
@@ -1098,6 +1188,7 @@ class Box:
         self._triage_overruns = 0
         self.triage_dirty = False
         self.write_snapshot()
+        self.maybe_think()
         top = r["relevant"][0] if r["relevant"] else None
         self.log.info("triage %s: %.2f ms, %s items, %s matched, top=%s (%s), terms=%s", self.triage.runs, r["ms"],
                       r["items_scored"], r["items_matched"], top["ref"] if top else None,
@@ -1173,6 +1264,12 @@ class Box:
                 # triage: full state only, after the file check, only when dirty (none while quiet)
                 if self.pre.mode == FULL:
                     try:
+                        self.drain_thoughts()
+                        tn = self._think_now_sig()
+                        if tn != self._think_now_mtime:
+                            self._think_now_mtime = tn
+                            if tn is not None and not self.maybe_think(force=True):
+                                self.log.info("THINK_NOW ignored (model off, a call in flight, or nothing marked)")
                         self.maybe_triage()
                     except Exception as e:
                         self.log.exception("triage error: %r", e)
@@ -1293,8 +1390,17 @@ def cmd_status():
                       "freeze_sentinel": (Path(cfg["paths"]["run_dir"]) / "FREEZE").exists(),
                       "state_file": src, "beats_committed": st.get("beats_committed"), "committed_at": st.get("committed_at"),
                       "window_turns": len(st["window"]["turns"]), "snapshot": str(snapshot_path(cfg)),
-                      "triage": _triage_summary(cfg), "budget": _budget(cfg).status()}, indent=1))
+                      "triage": _triage_summary(cfg), "budget": _budget(cfg).status(),
+                      "model": {"enabled": cfg["model_enabled"], "name": cfg["model_name"], "max_tokens": cfg["model_max_tokens"],
+                                "key_in_this_shell": bool(os.environ.get("XAI_API_KEY")),
+                                "last_thought": _last_thought(cfg)}}, indent=1))
     return 0
+
+
+def _last_thought(cfg):
+    snap = read_snapshot(snapshot_path(cfg)) or {}
+    th = (snap.get("thoughts") or [None])[0]
+    return {k: th.get(k) for k in ("time", "model", "tokens_in", "tokens_out", "cost_usd", "text")} if th else None
 
 
 def _budget(cfg):
@@ -1321,13 +1427,14 @@ def cmd_budget(args, path=None):
     if not args:
         print(json.dumps(b.status(), indent=1))
         return 0
-    keys = {"calls": "model_calls_per_minute", "tokens": "tokens_per_hour", "breaker": "breaker_reset_minutes"}
+    keys = {"calls": "model_calls_per_minute", "tokens": "tokens_per_hour", "breaker": "breaker_reset_minutes",
+            "dollars": "dollars_per_day"}
     if args[0] == "breaker" and len(args) > 1 and args[1] == "reset":
         b.reset_breaker()
         print("breaker reset: CLOSED")
         return 0
     if args[0] not in keys or len(args) < 2 or _num(args[1]) is None:
-        print("usage: budget [calls N | tokens N | breaker MINUTES | breaker reset]", file=sys.stderr)
+        print("usage: budget [calls N | tokens N | dollars N | breaker MINUTES | breaker reset]", file=sys.stderr)
         return 2
     key = keys[args[0]]
     cur = cfg[key]
@@ -1387,6 +1494,29 @@ def cmd_bpm(arg=None, path=None):
     return 0
 
 
+def cmd_model(arg=None, path=None):
+    """tbox.py model | model on | model off: shows or sets model_enabled (atomic config write)."""
+    path = Path(path) if path else config_path()
+    cfg = load_config(path)
+    if arg is None:
+        print(json.dumps({"model_enabled": cfg["model_enabled"], "model_name": cfg["model_name"],
+                          "max_tokens": cfg["model_max_tokens"]}, indent=1))
+        return 0
+    if arg not in ("on", "off"):
+        print("usage: model [on | off]", file=sys.stderr)
+        return 2
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.setdefault("thinking_box", {})["model_enabled"] = arg == "on"
+    atomic_write_json(path, raw)
+    log = _logger(load_config(path))
+    log.info("model_enabled set by knob: %s -> %s", cfg["model_enabled"], arg == "on")
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        h.close()
+    print(f"model_enabled: {cfg['model_enabled']} -> {arg == 'on'}")
+    return 0
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     cfg = None
@@ -1402,6 +1532,15 @@ def main(argv):
         return cmd_bpm(argv[2] if len(argv) > 2 else None)
     if cmd == "budget":
         return cmd_budget(argv[2:])
+    if cmd == "model":
+        return cmd_model(argv[2] if len(argv) > 2 else None)
+    if cmd == "think-now":
+        cfg = load_config()
+        p = Path(cfg["paths"]["run_dir"]) / "THINK_NOW"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"requested {_fmt(time.time())}\n")
+        print("think-now requested: the running box makes one THOUGHT call on the current marked items (through the budget)")
+        return 0
     if cmd in ("freeze", "thaw", "ping"):
         cfg = load_config()
         s = Path(cfg["paths"]["run_dir"]) / "FREEZE"
@@ -1414,7 +1553,7 @@ def main(argv):
             ping_turn(cfg)
         print(cmd, "ok")
         return 0
-    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|breaker MIN|breaker reset]|freeze|thaw|ping", file=sys.stderr)
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|think-now|freeze|thaw|ping", file=sys.stderr)
     return 2
 
 

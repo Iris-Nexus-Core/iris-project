@@ -8,11 +8,11 @@ Directed by Drayden on voice call 8d6121ae, Tuesday November 24, 2026, about 10:
 
 A separate process that runs beside the turn loop with its own clock-driven heartbeat.
 
-- **Scheduler.** The heartbeat is set in beats per minute. The default is 66 BPM, about 0.909 s per beat, clamped to 1 to 600 BPM. The loop rereads the config about every half second, so a change applies on the next beat without a restart.
+- **Scheduler.** The heartbeat is set in beats per minute. The default is 66 BPM, about 0.909 s per beat, clamped to 1 to 3600 BPM (raised from 600 by Drayden at 10:44 PM MST). The loop rereads the config about every half second, so a change applies on the next beat without a restart.
 - **Perception window.** This is a bounded store, newest first: up to 200 turns, 20,000 characters per turn (a longer turn is clipped and marked `truncated`), and 400,000 characters in total. It also holds summary context and the 20 newest raw-transcript pointers. It lives inside `state/state.json`.
 - **Handoff point.** `handoff/perception_snapshot.json` (schema `thinking-box/perception-snapshot/v1`, `"not_wired": true`) and `thinking_box.read_snapshot(path=None, max_age_seconds=None)`. The read is never blocking and never writes. A future turn loop COULD read it. `thinking_box.ping_turn()` is the matching call a turn loop could make when a turn starts.
 
-## What each beat reads (files only; no model, no API, no network, standard library only)
+## What each beat reads (files only; standard library only; the only network use is the optional THOUGHT call below)
 
 | Source | Path | How it is tracked |
 |---|---|---|
@@ -57,6 +57,51 @@ On the first run it backfills 24 hours. Older live files and call files are mark
 
 **What goes into the window.** Drayden's turns and Iris's turns (her relayed replies and her spoken lines from call files) are kept as turn text. System notices, call-file turns whose speaker is neither user nor assistant, and unknown lines are shed: they are counted, not kept. The counts are in `state.json` and in the snapshot as `ingested_totals` (`drayden`, `iris`, `system_shed`, `unknown_shed`). Owner-chat messages are triggers only. They are not copied into the window.
 
+## Relevance triage (Drayden, 10:49 PM MST)
+
+After the file check, `triage.py` scores what is in the window (the 200 turns plus the summary sections, split at markdown headers) against what the newest conversation is about. It uses no model.
+
+- **Focus.** The newest `triage_focus_turns` (6) turns, each weighted half as much as the one after it. `thread_terms` are their top `triage_thread_terms` (12) content words, by term frequency × IDF. Stop words are removed, 8-hex call ids are kept, and a word that appears in no other item is skipped.
+- **Score for each remaining item.** The score adds three parts and then multiplies by recency, 0.35 + 0.65 × 0.5^(age / half-life). The half-life is 6 h for turns and 3 days for summary sections, measured from the file's modified time.
+  - Keyword overlap: the share of the thread's weight the item covers. Section headers count double, and the share is boosted when several terms match.
+  - ACT-R spreading activation from the thread terms, using the pure `cues`, `fan_counts` and `spreading` functions imported read-only from `jobs/cognitive-arch/activation.py`. Its own toggle stays OFF and is never read or written.
+  - A +0.5 bonus for a matching call id.
+- **Output in the snapshot:** `triage` holds `relevant` (`[{ref, kind, label, score, why}]`, the top `triage_top_n` (10)), `thread_terms`, `focus_refs`, `scored_at`, `ms`, the item counts, and the cache size.
+- **Cost.**
+  - A dirty flag means it recomputes only when the window or summary hashes change, not on every beat.
+  - A token cache keyed by reference and text hash means only new or changed items are tokenised.
+  - Each try has `triage_budget_ms` (15 ms) and aborts on a Drayden trigger. A try that runs out of budget keeps its cache and retries after 1 s; after 3 such tries the budget doubles each time, up to 8×.
+  - Triage runs only in the full state, never while quiet. A turn's text is triaged on the first full beat after the quiet period.
+- **Switch.** `triage_enabled` (true).
+
+## Thinking budget (Drayden, 10:51 PM MST; dollar cap 10:58 PM MST)
+
+`budget.py` gates every model call. Its limits are hot-reloaded from the config, and its state is kept in `state/budget.json`, written atomically under a lock, so a restart does not reset the limits.
+
+- **Calls.** `model_calls_per_minute` (2), counted over a sliding 60 s window.
+- **Tokens.** `tokens_per_hour` (10,000), resetting at the top of each MST clock hour. The estimate is reserved at `request()` and corrected to the actual count at `record()`.
+- **Dollars.** `dollars_per_day` ($1.00), resetting at MST midnight. The cost comes from the API's `usage` field at $1.25 per million input tokens and $2.50 per million output tokens (`price_in_per_million`, `price_out_per_million`). The hourly token cap binds first.
+- **Circuit breaker.**
+  - Hitting any limit, a timeout, an HTTP error, or a missing key opens the breaker, and while it is open every box model call is denied.
+  - It closes by itself after `breaker_reset_minutes` (10) of quiet. A call attempted while it is open is denied and restarts that quiet timer.
+- **API.** `request(estimated_tokens, estimated_cost)` returns allow or deny with a reason and a ticket. Also `record(actual_tokens, ticket, cost)`, `trip(reason)`, `reset_breaker()` and `status()`.
+- **Where the status shows.** In `tbox.py status`, `tbox.py budget`, and the snapshot's `budget`.
+
+## THOUGHT calls (Drayden, 10:58 PM MST: subscription-only rule overridden for tonight's test only)
+
+`model_client.py` is a thin standard-library wrapper around `https://api.x.ai/v1/chat/completions`.
+
+- **Model.** `model_name` (grok-4.3) with `reasoning_effort: "none"`. If the API rejects that field, the call is retried once without it, and the outcome is recorded in `state/model_client.json`.
+- **Key.**
+  - It is read only from the `XAI_API_KEY` environment variable of the box process, so start the box from a shell that has it.
+  - It is never printed, logged or written. The tests check this.
+  - No key file is ever opened.
+- **When it fires.** Only when triage marks NEW items, meaning references not sent before (kept in `thought_refs`), and only in the full state. One call is in flight at a time, on a background thread, so the heartbeat never waits.
+- **The prompt.** Only the newly marked items, up to `model_items_max` (5), each cut to 300 characters, with emails and long digit runs replaced, plus the thread terms. `model_max_tokens` is 150.
+- **The result.** A THOUGHT entry in the window and snapshot (`thoughts`, newest first, up to 50), with `role: thought`, `source: model`, the time, the tokens in and out, the cost, latency, HTTP status, and item references. It is never a turn, never a reply, never spoken, and not wired into the voice loop.
+- **Errors.** Timeouts and errors trip the breaker and are logged as `THOUGHT not made`. They never crash the heartbeat.
+- **Switch.** `model_enabled`; `tbox.py model on|off`. `tbox.py think-now` asks the running box for one call on the current marked items, still through the budget.
+
 ## Crash safety
 
 State and snapshot writes go to a temp file, then fsync, then an atomic rename, then an fsync of the folder. The previous good state is kept as `state/state.prev.json`, and a torn `state.json` falls back to it. A pid file and a flock stop a second copy from running. On SIGTERM, a beat in progress aborts without committing.
@@ -71,6 +116,11 @@ State and snapshot writes go to a temp file, then fsync, then an atomic rename, 
     python3 /workspace/iris/jobs/thinking-box/tbox.py bpm 66       # set
     python3 /workspace/iris/jobs/thinking-box/tbox.py bpm +10      # up
     python3 /workspace/iris/jobs/thinking-box/tbox.py bpm -10      # down
+    python3 /workspace/iris/jobs/thinking-box/tbox.py budget                    # thinking budget status
+    python3 /workspace/iris/jobs/thinking-box/tbox.py budget calls 3            # also: tokens N, dollars N, breaker MIN
+    python3 /workspace/iris/jobs/thinking-box/tbox.py budget breaker reset
+    python3 /workspace/iris/jobs/thinking-box/tbox.py model on|off              # THOUGHT calls
+    python3 /workspace/iris/jobs/thinking-box/tbox.py think-now                 # one forced THOUGHT call (through the budget)
     python3 /workspace/iris/jobs/thinking-box/tbox.py freeze|thaw  # manual hold via run/FREEZE
     python3 /workspace/iris/jobs/thinking-box/tbox.py ping         # simulate a turn start
 
@@ -84,7 +134,7 @@ Overrides: `THINKING_BOX_ENABLED=1|0` overrides the toggle for one process, and 
 
 ## Files
 
-- `thinking_box.py` is the module and CLI. `tbox.py` is the short command. `start.sh` and `stop.sh` start and stop it.
+- `thinking_box.py` is the module and CLI. `triage.py` does relevance triage, `budget.py` holds the thinking budget, and `model_client.py` makes the THOUGHT calls. `tbox.py` is the short command. `start.sh` and `stop.sh` start and stop it.
 - These folders are created at runtime: `state/` (state.json and state.prev.json), `run/` (pid, lock, FREEZE, TURN), `logs/` (thinking_box.log rotates at 256 KB with 2 kept; daemon.err holds crashes only), and `handoff/` (perception_snapshot.json).
 - The tests are in `/workspace/iris/tests/test_thinking_box.py`. The smoke run and its evidence are in `/workspace/iris/reviews/thinking-box-2026-11-24/smoke/`.
 
@@ -94,5 +144,5 @@ These are left for Drayden:
 
 - Restarting it automatically after the box is replaced or rebooted. Today it is started by hand with `start.sh`.
 - Wiring the handoff into the turn loop, and having the turn loop call `ping_turn()`.
-- Any model or summarizing work inside the box.
+- Whether THOUGHT calls continue after tonight's test, since the subscription-only rule was overridden for this test only.
 - Feeding its output back into presence.

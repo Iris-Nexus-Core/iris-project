@@ -13,6 +13,7 @@ sys.path.insert(0, str(MOD))
 import thinking_box as tb  # noqa: E402
 import triage as tri  # noqa: E402
 import budget as bud  # noqa: E402
+import model_client as mc  # noqa: E402
 
 NOW = 1795640000.0  # 2026-11-24 evening
 
@@ -797,7 +798,8 @@ class TestBudget(unittest.TestCase):
 
     def test_clamps(self):
         self.assertEqual(bud.limits_from({"model_calls_per_minute": -5, "tokens_per_hour": "x", "breaker_reset_minutes": 99999}),
-                         {"model_calls_per_minute": 0, "tokens_per_hour": 10000, "breaker_reset_minutes": 1440.0})
+                         {"model_calls_per_minute": 0, "tokens_per_hour": 10000, "breaker_reset_minutes": 1440.0,
+                          "dollars_per_day": 1.0})
 
     def test_knobs_write_config_and_status_shows_budget(self):
         with tempfile.TemporaryDirectory() as d:
@@ -837,7 +839,9 @@ class TestDaemonTriage(Tree):
             self.assertEqual(snap["triage"]["relevant"][0]["ref"], "turn:live:a")
             self.assertIn("solar", snap["triage"]["thread_terms"])
             self.assertEqual(snap["budget"]["breaker"]["state"], "CLOSED")
-            self.assertEqual(snap["budget"]["limits"], {"model_calls_per_minute": 2, "tokens_per_hour": 10000, "breaker_reset_minutes": 10.0})
+            self.assertEqual(snap["budget"]["limits"], {"model_calls_per_minute": 2, "tokens_per_hour": 10000,
+                                                        "breaker_reset_minutes": 10.0, "dollars_per_day": 1.0})
+            self.assertEqual(snap["thoughts"], [])  # model_enabled is off in this test: no THOUGHT calls
             time.sleep(1.0)
             self.assertNotIn("triage 2:", log())  # nothing changed: no recompute at 30 beats/s
             self.live(item("e", "grocery milk eggs bread again", time_s="2026-11-24 21:40:00 MST"))
@@ -852,10 +856,185 @@ class TestDaemonTriage(Tree):
         self.assertEqual((p.returncode, out, err), (0, b"", b""))
 
 
+KEY = "xai-TESTKEY-not-real-0123456789"
+MCFG = {"model_name": "grok-4.3", "model_max_tokens": 150, "model_timeout_seconds": 5.0,
+        "price_in_per_million": 1.25, "price_out_per_million": 2.5}
+ITEMS = [{"ref": "turn:x", "label": "22:00 drayden relay", "text": "heartbeat budget, call me at 602-555-1234 or a@example.com"}]
+
+
+class FakePost:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, url, headers, payload, timeout):
+        self.calls.append({"url": url, "auth": headers.get("Authorization"), "payload": json.loads(json.dumps(payload)), "timeout": timeout})
+        r = self.responses.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+
+def ok_resp(text="A quiet thought.", pin=120, pout=30):
+    return 200, {"model": "grok-4.3", "choices": [{"message": {"content": text}}],
+                 "usage": {"prompt_tokens": pin, "completion_tokens": pout}}
+
+
+class TestModelClient(unittest.TestCase):
+    """Drayden, 10:58 PM MST: THOUGHT calls through the budget; mocked HTTP only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.lim = dict(bud.DEFAULTS)
+        self.now = [tb.datetime(2026, 11, 24, 22, 10, tzinfo=tb.MST).timestamp()]
+        self.b = bud.Budget(self.d / "budget.json", lambda: dict(self.lim), clock=lambda: self.now[0])
+        self.sp = self.d / "model_client.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def think(self, post, env=None):
+        return mc.think(ITEMS, ["heartbeat", "budget"], MCFG, self.b, post=post,
+                        env={"XAI_API_KEY": KEY} if env is None else env, state_path=self.sp)
+
+    def no_key_anywhere(self, *objs):
+        for o in objs:
+            self.assertNotIn(KEY, json.dumps(o))
+        for f in self.d.iterdir():
+            self.assertNotIn(KEY, f.read_text(errors="replace"), f.name)
+
+    def test_success_thought_cost_and_budget(self):
+        post = FakePost(ok_resp())
+        out = self.think(post)
+        self.assertTrue(out["ok"])
+        self.assertEqual((out["text"], out["tokens_in"], out["tokens_out"], out["status"]), ("A quiet thought.", 120, 30, 200))
+        self.assertAlmostEqual(out["cost_usd"], 120 * 1.25e-6 + 30 * 2.5e-6)
+        c = post.calls[0]
+        self.assertEqual((c["url"], c["payload"]["model"], c["payload"]["max_tokens"], c["payload"]["reasoning_effort"]),
+                         ("https://api.x.ai/v1/chat/completions", "grok-4.3", 150, "none"))
+        self.assertEqual(c["auth"], "Bearer " + KEY)
+        user = c["payload"]["messages"][1]["content"]
+        self.assertIn("heartbeat budget", user)
+        self.assertNotIn("602-555-1234", user)
+        self.assertNotIn("a@example.com", user)
+        st = self.b.status()
+        self.assertEqual(st["tokens_used_this_hour"], 150)
+        self.assertAlmostEqual(st["dollars_spent_today"], out["cost_usd"], places=8)
+        self.no_key_anywhere(out, st)
+
+    def test_reasoning_field_rejected_then_retried_without(self):
+        post = FakePost(mc.HttpError(400, '{"error": "unknown parameter reasoning_effort"}'), ok_resp())
+        out = self.think(post)
+        self.assertTrue(out["ok"])
+        self.assertNotIn("reasoning_effort", post.calls[1]["payload"])
+        self.assertIn("rejected", out["reasoning"])
+        self.assertIn("rejected", json.loads(self.sp.read_text())["reasoning"])
+
+    def test_timeout_trips_breaker_and_never_raises(self):
+        out = self.think(FakePost(TimeoutError("timed out")))
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["stage"], "transport")
+        st = self.b.status()
+        self.assertEqual(st["breaker"]["state"], "OPEN")
+        self.assertIn("TimeoutError", st["breaker"]["reason"])
+        self.assertEqual(st["dollars_spent_today"], 0.0)
+        self.no_key_anywhere(out, st)
+
+    def test_http_error_trips_breaker(self):
+        out = self.think(FakePost(mc.HttpError(500, "server error")))
+        self.assertEqual((out["ok"], out["status"]), (False, 500))
+        self.assertEqual(self.b.status()["breaker"]["state"], "OPEN")
+        self.assertFalse(self.think(FakePost())["ok"])  # breaker open: no HTTP call at all
+
+    def test_no_key_no_call(self):
+        post = FakePost()
+        out = self.think(post, env={})
+        self.assertEqual((out["ok"], out["stage"], post.calls), (False, "key", []))
+        self.assertEqual(self.b.status()["breaker"]["state"], "OPEN")
+
+    def test_budget_denial_means_no_http(self):
+        self.lim["tokens_per_hour"] = 50
+        post = FakePost()
+        out = self.think(post)
+        self.assertEqual((out["ok"], out["stage"], post.calls), (False, "budget", []))
+
+    def test_dollar_cap_and_daily_reset(self):
+        self.lim.update(model_calls_per_minute=100, tokens_per_hour=10 ** 7, dollars_per_day=0.0008)
+        self.assertTrue(self.think(FakePost(ok_resp()))["ok"])  # ~$0.000225
+        out = self.think(FakePost(ok_resp()))
+        self.assertEqual(out["stage"], "budget")
+        self.assertIn("dollars per day", out["error"])
+        self.b.reset_breaker()
+        self.now[0] = tb.datetime(2026, 11, 25, 0, 0, 5, tzinfo=tb.MST).timestamp()  # MST midnight
+        self.assertEqual(self.b.status()["dollars_spent_today"], 0.0)
+        self.assertTrue(self.think(FakePost(ok_resp()))["ok"])
+
+    def test_actual_spend_persists_across_restart(self):
+        self.lim.update(model_calls_per_minute=100)
+        out = self.think(FakePost(ok_resp(pin=1000, pout=100)))
+        b2 = bud.Budget(self.d / "budget.json", lambda: dict(self.lim), clock=lambda: self.now[0])
+        self.assertAlmostEqual(b2.status()["dollars_spent_today"], out["cost_usd"], places=8)
+
+
+class TestBoxThoughts(Tree):
+    def box(self, model_enabled=True):
+        self.write_cfg(enabled=True, model_enabled=model_enabled, triage_focus_turns=1)
+        b = tb.Box(self.cfgfile)
+        b.triage.result = {"relevant": [{"ref": "turn:a", "label": "L", "score": 1.0, "why": "w"}], "thread_terms": ["x"]}
+        b.triage.texts = {"turn:a": "text a"}
+        return b
+
+    def run_fake(self, b, fake):
+        orig = mc.think
+        mc.think = fake
+        try:
+            started = b.maybe_think()
+            if started:
+                b._model_thread.join(5)
+            return started
+        finally:
+            mc.think = orig
+
+    def test_fires_only_on_new_marked_items_and_writes_thought(self):
+        b = self.box()
+        seen = []
+        fake = lambda items, terms, cfg, budget, state_path=None: seen.append([i["ref"] for i in items]) or {
+            "ok": True, "status": 200, "latency_s": 0.5, "tokens_in": 10, "tokens_out": 5, "cost_usd": 0.00002,
+            "text": "thought one", "model": "grok-4.3", "reasoning": "sent", "items": [i["ref"] for i in items]}
+        self.assertTrue(self.run_fake(b, fake))
+        b.drain_thoughts()
+        self.assertFalse(self.run_fake(b, fake))  # same marked items: no second call
+        self.assertEqual(seen, [["turn:a"]])
+        snap = tb.read_snapshot(self.r / "handoff" / "perception_snapshot.json")
+        th = snap["thoughts"][0]
+        self.assertEqual((th["role"], th["source"], th["text"], th["tokens_in"], th["cost_usd"]), ("thought", "model", "thought one", 10, 0.00002))
+        self.assertNotIn("thought one", [t["text"] for t in snap["turns"]])  # never a turn or a reply
+        b.triage.result["relevant"].append({"ref": "turn:b", "label": "L2", "score": 0.5, "why": "w"})
+        self.assertTrue(self.run_fake(b, fake))
+        self.assertEqual(seen[-1], ["turn:b"])  # only the NEW item is sent
+
+    def test_model_off_never_calls(self):
+        b = self.box(model_enabled=False)
+        self.assertFalse(self.run_fake(b, lambda *a, **k: self.fail("called")))
+
+    def test_failed_call_is_logged_not_raised(self):
+        b = self.box()
+        self.assertTrue(self.run_fake(b, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))))
+        b.drain_thoughts()
+        self.assertIn("THOUGHT not made (wrapper)", TestDaemon._log(self))
+        self.assertEqual(b.budget.status()["breaker"]["state"], "OPEN")
+
+
 class TestNoNetwork(unittest.TestCase):
     def test_no_network_or_model_imports(self):
+        # model_client.py (10:58 PM MST) is the ONLY module allowed to reach the network
         for f in ("thinking_box.py", "triage.py", "budget.py", "tbox.py"):
             self._check(MOD / f)
+        src = (MOD / "model_client.py").read_text()
+        self.assertNotIn("print(", src)
+        self.assertNotIn("import logging", src)
+        self.assertNotIn(".iris", src)  # the key comes only from the process environment; no key file
 
     def _check(self, path):
         tree = ast.parse(path.read_text())
@@ -867,7 +1046,7 @@ class TestNoNetwork(unittest.TestCase):
                 mods.add((n.module or "").split(".")[0])
         banned = {"socket", "urllib", "http", "requests", "httpx", "aiohttp", "ssl", "openai", "xai_sdk", "websocket", "websockets"}
         self.assertEqual(mods & banned, set(), path.name)
-        self.assertNotIn("XAI_API_KEY", path.read_text())
+        self.assertNotIn("xai_api_key", path.read_text())  # no key file is ever opened
 
 
 if __name__ == "__main__":
