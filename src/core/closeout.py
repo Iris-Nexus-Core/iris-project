@@ -29,7 +29,12 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
   09 where_we_are  head replaced up to '### Design decisions' (tail kept byte for byte)
   10 present_shape (<= 2,048 B)
   11 recap       LAST_CALL_RECAP in core/hot_tables.py (syntax and value verified)
-  12 journal     contemplation/journal.md append
+  12 journal     contemplation/journal.md append. With config/thinking_box.json contemplation_via_beat_loop true and a
+                 running box that has the code (run/capabilities.json), the filled JOURNAL text is first walked through
+                 the thinking box's beat loop, one sentence/line per beat at 60 Hz (jobs/thinking-box/contemplation_walk.py,
+                 Drayden, call cab8967e, 2026-11-25 1:22 AM MST); the walked text must come back byte-identical and is
+                 then appended exactly as before. Otherwise (toggle off, box down or old code, shadow run, timeout)
+                 the same text is appended directly and a warning says why. Content is identical either way.
   13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
   14 warm        archive_call.py warm <log> (optional WARM section)
   15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
@@ -660,6 +665,67 @@ class Run:
         self.append_text(key, fill(txt, self.ctx))
         self.results[step] = f"appended ({len(txt.encode())} B)"
 
+    def do_journal(self):
+        """Step 12. Same text, same append-only write as do_append_section; only the route changes when the
+        contemplation beat loop is on (the box walks the text beat by beat and hands it back unchanged)."""
+        txt = self.secs.get("JOURNAL", "").strip()
+        if not txt:
+            raise Refused("notes section JOURNAL empty")
+        if not self.p("journal").is_file():
+            raise Refused(f"missing {REL['journal']}")
+        self.step_backup("journal", ["journal"])
+        body = fill(txt, self.ctx)
+        out, note = self.contemplation_walk(body)
+        if out != body:  # belt and braces: never append anything but the notes' own text
+            self.warnings.append("beat-loop text differed from the notes; appended the notes text directly")
+            out, note = body, "beat loop: result differed, written directly"
+        self.append_text("journal", out)
+        self.results["journal"] = f"appended ({len(txt.encode())} B); {note}"
+
+    def contemplation_walk(self, body):
+        """(text, note). Hands the journal text to the live thinking box when allowed; any problem -> the same text."""
+        if self.shadow:  # a shadow copy may carry the live box's pid file; nobody watches its handoff folder
+            return body, "beat loop: not used (shadow run)"
+        job = self.root / R_JOBS / "thinking-box"
+        mod_file = job / "contemplation_walk.py"
+        try:
+            spec = _ilu.spec_from_file_location("iris_contemplation_walk", mod_file)
+            cw = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(cw)
+        except Exception as e:  # noqa: BLE001
+            return body, f"beat loop: not used (module unavailable: {type(e).__name__})"
+        cfg_file = Path(os.environ.get("THINKING_BOX_CONFIG") or (self.root / "config" / "thinking_box.json"))
+        ok, why = cw.box_ready(job, cfg_file)
+        if not ok:
+            if "toggle" not in why:
+                self.warnings.append(f"contemplation beat loop not used: {why}; journal written directly (same text)")
+            return body, f"beat loop: not used ({why})"
+        try:
+            blk = json.loads(cfg_file.read_text(encoding="utf-8")).get("thinking_box", {})
+            handoff = Path((blk.get("paths") or {}).get("handoff_dir") or (job / "handoff"))
+            if not handoff.is_absolute():
+                handoff = job / handoff
+            bpm = float(blk.get("contemplation_beats_per_minute") or 3600)
+            bpu = max(1, int(blk.get("contemplation_beats_per_unit") or 1))
+            req = cw.request(handoff, self.call8, body)
+            expected = len(req["units"]) * bpu * 60.0 / max(1.0, bpm)
+            timeout = float(blk.get("contemplation_walk_timeout_seconds") or 30) + 3 * expected
+            self.event("contemplation_walk", id=req["id"], units=len(req["units"]), timeout_s=round(timeout, 1))
+            res = cw.wait_result(handoff, req["id"], timeout)
+        except Exception as e:  # noqa: BLE001
+            self.warnings.append(f"contemplation beat loop error ({type(e).__name__}: {e}); journal written directly (same text)")
+            return body, "beat loop: error, written directly"
+        if res is None:
+            self.warnings.append(f"contemplation beat loop timed out after {timeout:.0f} s (request {req['id']}; Drayden "
+                                 "may have been talking, which quiets the box); journal written directly (same text)")
+            return body, "beat loop: timed out, written directly"
+        self.state["contemplation_walk"] = {k: v for k, v in res.items() if k != "text"}
+        if not res.get("ok") or res.get("text") != body or res.get("text_sha256") != cw.sha(body):
+            self.warnings.append(f"contemplation beat loop result not identical (request {req['id']}); journal written directly")
+            return body, "beat loop: result not identical, written directly"
+        return res["text"], (f"through the beat loop: {res.get('units')} unit(s) over {res.get('beats')} beat(s) in "
+                             f"{res.get('seconds')} s (~{res.get('achieved_hz')} Hz), trace {res.get('trace')}")
+
     def do_overflow(self):
         if not self.overflow:
             self.results["overflow"] = "none"
@@ -824,7 +890,7 @@ class Run:
                  ("wins", lambda: self.do_append_section("wins", "wins", "WINS")),
                  ("overflow", self.do_overflow), ("where_we_are", self.do_where_we_are),
                  ("present_shape", self.do_present_shape), ("recap", self.do_recap),
-                 ("journal", lambda: self.do_append_section("journal", "journal", "JOURNAL")),
+                 ("journal", self.do_journal),
                  ("observations", lambda: self.do_append_section("observations", "observations", "OBSERVATIONS", optional=True)),
                  ("warm", self.do_warm), ("hot_start", self.do_hot_start), ("epicenter", self.do_epicenter),
                  ("digest", self.do_digest), ("verify", self.do_verify)]
