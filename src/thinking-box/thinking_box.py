@@ -48,6 +48,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import budget as budget_mod  # noqa: E402  thinking budget: ready but unused (10:51 PM MST)
+import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
+
 JOB = Path(__file__).resolve().parent
 ROOT = JOB.parents[1]
 DEFAULT_CONFIG = ROOT / "config" / "thinking_box.json"
@@ -71,6 +75,16 @@ DEFAULTS = {
     "summary_excerpt_chars": 4000,
     "backfill_hours_on_first_run": 24.0,
     "debug_log_idle_beats": False,
+    # relevance triage (Drayden, 10:49 PM MST)
+    "triage_enabled": True,
+    "triage_top_n": 10,
+    "triage_budget_ms": 15.0,
+    "triage_focus_turns": 6,
+    "triage_thread_terms": 12,
+    # thinking budget for future model access (Drayden, 10:51 PM MST); nothing uses it yet
+    "model_calls_per_minute": 2,
+    "tokens_per_hour": 10000,
+    "breaker_reset_minutes": 10.0,
 }
 BPM_MIN, BPM_MAX = 1.0, 3600.0  # raised from 600 by Drayden 2026-11-24 10:44 PM MST (30 Hz test)
 DEFAULT_BPM = 66.0
@@ -166,6 +180,15 @@ def load_config(path=None):
     cfg["beats_per_minute"] = clamp_bpm(bpm if bpm is not None else DEFAULT_BPM)
     cfg["heartbeat_seconds"] = 60.0 / cfg["beats_per_minute"]
     cfg["turn_mode"] = cfg["turn_mode"] if cfg["turn_mode"] in TURN_MODES else "quiet"
+    cfg["triage_enabled"] = cfg["triage_enabled"] is not False
+    for k, lo, hi in (("triage_top_n", 1, 100), ("triage_focus_turns", 1, 50), ("triage_thread_terms", 1, 50)):
+        try:
+            cfg[k] = min(hi, max(lo, int(cfg[k])))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    tb_ms = _num(cfg["triage_budget_ms"])
+    cfg["triage_budget_ms"] = min(500.0, max(1.0, tb_ms if tb_ms is not None else DEFAULTS["triage_budget_ms"]))
+    cfg.update(budget_mod.limits_from(cfg))
     qb = _num(cfg["quiet_beats_per_minute"])
     cfg["quiet_beats_per_minute"] = clamp_bpm(qb if qb is not None else DEFAULTS["quiet_beats_per_minute"])
     cfg["quiet_heartbeat_seconds"] = 60.0 / cfg["quiet_beats_per_minute"]
@@ -618,6 +641,7 @@ def ingest_live(work, cfg, pre, now, first_run, deadline=None):
     seen = set(live["seen_ids"])
     new_turns, cap = [], cfg["window_max_chars_per_turn"]
     cutoff = now - cfg["backfill_hours_on_first_run"] * 3600
+    taken = 0
     for name in _live_files(d):
         p = Path(d) / name
         try:
@@ -637,13 +661,14 @@ def ingest_live(work, cfg, pre, now, first_run, deadline=None):
             f.seek(off)
             while True:
                 pre.check()
-                if deadline is not None and time.monotonic() > deadline:
-                    out_of_time = True
+                if deadline is not None and taken and time.monotonic() > deadline:
+                    out_of_time = True  # at least one line per light beat, so it always makes progress
                     break
                 line = f.readline()
                 if not line or not line.endswith(b"\n"):
                     break  # partial last line stays unread until it is complete
                 off += len(line)
+                taken += 1
                 try:
                     rec = json.loads(line)
                 except ValueError:
@@ -921,9 +946,9 @@ def light_beat(state, cfg, guard=None, now=None):
 
 
 # ----------------------------------------------------------------- handoff point
-def build_snapshot(state, cfg):
+def build_snapshot(state, cfg, triage=None, budget=None):
     w = state["window"]
-    return {"schema": SCHEMA, "generated_at": state.get("committed_at"), "beat": state.get("beats_committed"),
+    return {"schema": SCHEMA, "triage": triage, "budget": budget, "generated_at": state.get("committed_at"), "beat": state.get("beats_committed"),
             "not_wired": True,
             "note": "Read-only perception window from the thinking box (v1 plumbing). Nothing reads this yet.",
             "window_order": "newest first",
@@ -989,6 +1014,12 @@ class Box:
         self.log = _logger(self.cfg)
         self.stop = threading.Event()
         self.pre = Preemption(lambda: self.cfg, self.log)
+        self.triage = triage_mod.Triage()
+        self.triage_dirty = True
+        self._triage_next = 0.0
+        self._triage_overruns = 0
+        self.budget = budget_mod.Budget(Path(self.cfg["paths"]["state_dir"]) / "budget.json",
+                                        lambda: budget_mod.limits_from(self.cfg))
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1004,6 +1035,13 @@ class Box:
             self._cfg_mtime = m
             old = self.cfg
             self.cfg = load_config(self.cfg_path)
+            if any(old.get(k) != self.cfg.get(k) for k in ("triage_enabled", "triage_top_n", "triage_focus_turns", "triage_thread_terms")):
+                self.triage.sig = None
+                self.triage_dirty = True
+                self.log.info("triage settings changed: enabled=%s top_n=%s budget=%sms", self.cfg["triage_enabled"],
+                              self.cfg["triage_top_n"], self.cfg["triage_budget_ms"])
+            if any(old.get(k) != self.cfg.get(k) for k in budget_mod.DEFAULTS):
+                self.log.info("budget limits changed: %s", json.dumps(budget_mod.limits_from(self.cfg)))
             if old["beats_per_minute"] != self.cfg["beats_per_minute"]:
                 self.log.info("BPM changed %s -> %s (heartbeat %.3fs)", old["beats_per_minute"],
                               self.cfg["beats_per_minute"], self.cfg["heartbeat_seconds"])
@@ -1026,8 +1064,44 @@ class Box:
 
     def commit(self, new_state):
         save_state(self.cfg["paths"]["state_dir"], new_state)
-        atomic_write_json(snapshot_path(self.cfg), build_snapshot(new_state, self.cfg))
         self.state = new_state
+        self.triage_dirty = True
+        self.write_snapshot()
+
+    def write_snapshot(self):
+        try:
+            bs = self.budget.status()
+        except Exception as e:
+            bs = {"error": repr(e)}
+        tr = self.triage.result if self.cfg["triage_enabled"] else None
+        atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, tr, bs))
+
+    def maybe_triage(self):
+        """Full state only, and only when the window or summaries changed (dirty flag). Each try has
+        triage_budget_ms and aborts on a Drayden trigger; a try that runs out of budget keeps its token
+        cache and backs off 1 s, and after 3 such tries the budget doubles for the next try (max 8x)."""
+        if not (self.cfg["triage_enabled"] and self.triage_dirty) or time.monotonic() < self._triage_next:
+            return
+        if not self.triage.dirty(self.state):
+            self.triage_dirty = False
+            return
+        cfg = dict(self.cfg, triage_budget_ms=self.cfg["triage_budget_ms"] * min(8, 2 ** max(0, self._triage_overruns - 2)))
+        try:
+            r = self.triage.run(self.state, cfg, self.pre)
+        except triage_mod.Aborted as e:
+            self.triage.aborts += 1
+            if "budget" in str(e):
+                self._triage_overruns += 1
+                self._triage_next = time.monotonic() + 1.0
+            self.log.debug("triage aborted (%s)", e)
+            return
+        self._triage_overruns = 0
+        self.triage_dirty = False
+        self.write_snapshot()
+        top = r["relevant"][0] if r["relevant"] else None
+        self.log.info("triage %s: %.2f ms, %s items, %s matched, top=%s (%s), terms=%s", self.triage.runs, r["ms"],
+                      r["items_scored"], r["items_matched"], top["ref"] if top else None,
+                      top["score"] if top else None, ",".join(r["thread_terms"][:6]))
 
     def run(self):
         self.pre.poll()  # baseline signatures: starting up is not a turn
@@ -1071,6 +1145,11 @@ class Box:
             else:
                 deferred = False
                 due = last_full + self.cfg["heartbeat_seconds"]
+                if now >= due and self.cfg["heartbeat_seconds"] < self.cfg["freeze_poll_seconds"]:
+                    # at fast rates a beat could read a Drayden turn before the 0.25 s watcher sees it:
+                    # check the triggers first (stats; the index is only queried when it changed)
+                    if self.pre.poll() != FULL:
+                        continue
                 if now >= due:
                     try:
                         new, stats = beat(self.state, self.cfg, self.pre)
@@ -1091,7 +1170,15 @@ class Box:
                         self.log.exception("beat error: %r", e)
                         last_full = time.monotonic()
                     due = last_full + self.cfg["heartbeat_seconds"]
-            self.stop.wait(max(0.05, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))
+                # triage: full state only, after the file check, only when dirty (none while quiet)
+                if self.pre.mode == FULL:
+                    try:
+                        self.maybe_triage()
+                    except Exception as e:
+                        self.log.exception("triage error: %r", e)
+                        self._triage_next = time.monotonic() + 5.0
+            # floor 5 ms (was 50 ms, which silently capped the loop at 20 beats/s; 1800 BPM needs 33 ms)
+            self.stop.wait(max(0.005, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))
         self.stop.set()
         t.join(timeout=5)
         if dirty:
@@ -1205,7 +1292,60 @@ def cmd_status():
                       "turn_mode": cfg["turn_mode"], "quiet_beats_per_minute": cfg["quiet_beats_per_minute"],
                       "freeze_sentinel": (Path(cfg["paths"]["run_dir"]) / "FREEZE").exists(),
                       "state_file": src, "beats_committed": st.get("beats_committed"), "committed_at": st.get("committed_at"),
-                      "window_turns": len(st["window"]["turns"]), "snapshot": str(snapshot_path(cfg))}, indent=1))
+                      "window_turns": len(st["window"]["turns"]), "snapshot": str(snapshot_path(cfg)),
+                      "triage": _triage_summary(cfg), "budget": _budget(cfg).status()}, indent=1))
+    return 0
+
+
+def _budget(cfg):
+    return budget_mod.Budget(Path(cfg["paths"]["state_dir"]) / "budget.json", lambda: budget_mod.limits_from(load_config()))
+
+
+def _triage_summary(cfg):
+    snap = read_snapshot(snapshot_path(cfg))
+    tr = (snap or {}).get("triage")
+    if not cfg["triage_enabled"]:
+        return {"enabled": False}
+    if not tr:
+        return {"enabled": True, "last": None}
+    return {"enabled": True, "scored_at": tr.get("scored_at"), "ms": tr.get("ms"), "thread_terms": tr.get("thread_terms"),
+            "top": [(r["ref"], r["score"]) for r in tr.get("relevant", [])[:5]]}
+
+
+def cmd_budget(args, path=None):
+    """tbox.py budget | budget calls N | budget tokens N | budget breaker N | budget breaker reset.
+    Writes only the named key in the config, atomically; a running box applies it at once (hot reload)."""
+    path = Path(path) if path else config_path()
+    cfg = load_config(path)
+    b = budget_mod.Budget(Path(cfg["paths"]["state_dir"]) / "budget.json", lambda: budget_mod.limits_from(load_config(path)))
+    if not args:
+        print(json.dumps(b.status(), indent=1))
+        return 0
+    keys = {"calls": "model_calls_per_minute", "tokens": "tokens_per_hour", "breaker": "breaker_reset_minutes"}
+    if args[0] == "breaker" and len(args) > 1 and args[1] == "reset":
+        b.reset_breaker()
+        print("breaker reset: CLOSED")
+        return 0
+    if args[0] not in keys or len(args) < 2 or _num(args[1]) is None:
+        print("usage: budget [calls N | tokens N | breaker MINUTES | breaker reset]", file=sys.stderr)
+        return 2
+    key = keys[args[0]]
+    cur = cfg[key]
+    new = budget_mod.clamp(key, _num(args[1]))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"cannot read {path}; not changed", file=sys.stderr)
+        return 1
+    raw.setdefault("thinking_box", {})[key] = new
+    atomic_write_json(path, raw)
+    log = _logger(load_config(path))
+    log.info("budget set by knob: %s %s -> %s", key, cur, new)
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        h.close()
+    lo, hi = budget_mod.LIMITS[key]
+    print(f"{key}: {cur:g} -> {new:g}" + (f" (clamped to {lo:g}..{hi:g})" if float(new) != float(_num(args[1])) else ""))
     return 0
 
 
@@ -1260,6 +1400,8 @@ def main(argv):
         return cmd_status()
     if cmd == "bpm":
         return cmd_bpm(argv[2] if len(argv) > 2 else None)
+    if cmd == "budget":
+        return cmd_budget(argv[2:])
     if cmd in ("freeze", "thaw", "ping"):
         cfg = load_config()
         s = Path(cfg["paths"]["run_dir"]) / "FREEZE"
@@ -1272,7 +1414,7 @@ def main(argv):
             ping_turn(cfg)
         print(cmd, "ok")
         return 0
-    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|freeze|thaw|ping", file=sys.stderr)
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|breaker MIN|breaker reset]|freeze|thaw|ping", file=sys.stderr)
     return 2
 
 

@@ -11,6 +11,8 @@ _PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is
 MOD = _PR / "jobs" / "thinking-box"
 sys.path.insert(0, str(MOD))
 import thinking_box as tb  # noqa: E402
+import triage as tri  # noqa: E402
+import budget as bud  # noqa: E402
 
 NOW = 1795640000.0  # 2026-11-24 evening
 
@@ -66,12 +68,16 @@ class Tree(unittest.TestCase):
 
 
 class TestToggle(Tree):
-    def test_shipped_config_is_off(self):
-        os.environ.pop("THINKING_BOX_CONFIG")
-        self.assertFalse(tb.load_config(tb.DEFAULT_CONFIG)["enabled"])
-        c = tb.load_config(tb.DEFAULT_CONFIG)
-        self.assertEqual(c["beats_per_minute"], 66.0)  # Drayden, 10:21 PM MST
+    def test_code_defaults_off_66_bpm_and_live_config_loads(self):
+        # code defaults: OFF, 66 BPM (Drayden, 10:21 PM MST). The live config is Drayden's to set
+        # (ON at 10:35 PM MST, 1800 BPM at 10:44 PM MST), so only its validity is checked.
+        self.assertFalse(tb.DEFAULTS["enabled"])
+        self.assertEqual(tb.DEFAULTS["beats_per_minute"], 66.0)
+        c = tb.load_config(self.r / "empty.json")
         self.assertAlmostEqual(c["heartbeat_seconds"], 60 / 66, places=6)
+        os.environ.pop("THINKING_BOX_CONFIG")
+        live = tb.load_config(tb.DEFAULT_CONFIG)
+        self.assertTrue(tb.BPM_MIN <= live["beats_per_minute"] <= tb.BPM_MAX)
 
     def test_missing_config_is_off(self):
         self.assertFalse(tb.load_config(self.r / "missing.json")["enabled"])
@@ -84,9 +90,9 @@ class TestToggle(Tree):
         self.assertFalse(self.cfg()["enabled"])
 
     def test_bpm_clamp_and_bad_values(self):
-        self.write_cfg(beats_per_minute=5000)
-        self.assertEqual(self.cfg()["beats_per_minute"], 600.0)
-        self.assertAlmostEqual(self.cfg()["heartbeat_seconds"], 0.1)
+        self.write_cfg(beats_per_minute=50000)
+        self.assertEqual(self.cfg()["beats_per_minute"], tb.BPM_MAX)  # 3600 since 10:44 PM MST
+        self.assertAlmostEqual(self.cfg()["heartbeat_seconds"], 60 / tb.BPM_MAX)
         self.write_cfg(beats_per_minute=0)
         self.assertEqual(self.cfg()["beats_per_minute"], 1.0)
         self.write_cfg(beats_per_minute="x")
@@ -108,10 +114,10 @@ class TestToggle(Tree):
         self.assertEqual(self.cfg()["beats_per_minute"], 46.0)
         run("90")
         self.assertEqual(self.cfg()["beats_per_minute"], 90.0)
-        rc, out = run("+1000")
+        rc, out = run("+100000")
         self.assertIn("clamped", out)
-        self.assertEqual(self.cfg()["beats_per_minute"], 600.0)
-        run("-5000")
+        self.assertEqual(self.cfg()["beats_per_minute"], tb.BPM_MAX)
+        run("-500000")
         self.assertEqual(self.cfg()["beats_per_minute"], 1.0)
         with redirect_stderr(io.StringIO()):
             self.assertEqual(run("fast")[0], 2)
@@ -403,10 +409,8 @@ class TestQuietMode(Tree):
         self.assertAlmostEqual(c["quiet_heartbeat_seconds"], 10.0)
         self.write_cfg(turn_mode="bogus", quiet_beats_per_minute=99999)
         c = self.cfg()
-        self.assertEqual((c["turn_mode"], c["quiet_beats_per_minute"]), ("quiet", 600.0))
-        os.environ.pop("THINKING_BOX_CONFIG")
-        shipped = tb.load_config(tb.DEFAULT_CONFIG)
-        self.assertEqual((shipped["turn_mode"], shipped["quiet_beats_per_minute"], shipped["enabled"]), ("quiet", 6.0, False))
+        self.assertEqual((c["turn_mode"], c["quiet_beats_per_minute"]), ("quiet", tb.BPM_MAX))
+        self.assertEqual((tb.DEFAULTS["turn_mode"], tb.DEFAULTS["quiet_beats_per_minute"]), ("quiet", 6.0))
 
     def test_transitions_full_quiet_full_and_hard_stop(self):
         cfg = self.cfg()
@@ -611,9 +615,250 @@ class TestDraydenOnlyTrigger(Tree):
         self.assertEqual({t["side"] for t in st["window"]["turns"]} - {"iris", "drayden"}, {"drayden (relayed by the call agent)"})
 
 
+def turn(key, text, t, side="drayden", call_id=None):
+    return {"key": key, "source": "live-capture", "file": "f", "call_id": call_id, "t": t, "time": tb._fmt(t),
+            "side": side, "kind": "relay", "text": text, "truncated": False}
+
+
+TCFG = {"triage_budget_ms": 500.0, "triage_focus_turns": 2, "triage_thread_terms": 8, "triage_top_n": 5}
+
+
+def tstate(turns, summaries=None):
+    st = tb.fresh_state()
+    st["window"]["turns"] = sorted(turns, key=lambda t: -t["t"])
+    st["summaries"] = summaries or {}
+    return st
+
+
+class TestTriage(unittest.TestCase):
+    """Drayden, 10:49 PM MST: relevance triage, no model calls."""
+
+    def base(self):
+        return [turn("a", "the garden tomatoes need watering every morning", NOW - 7200),
+                turn("b", "heartbeat budget for the thinking box quiet mode tuning", NOW - 3600, call_id="call-8d6121ae-xx"),
+                turn("c", "grocery list milk eggs bread", NOW - 1800),
+                turn("d", "tune the thinking box heartbeat budget again", NOW - 60),
+                turn("e", "thinking box heartbeat quiet budget please", NOW - 30, call_id="call-8d6121ae-xx")]
+
+    def test_ranks_on_thread_and_explains(self):
+        r = tri.Triage().run(tstate(self.base()), TCFG, now=NOW)
+        self.assertEqual(r["focus_refs"], ["turn:e", "turn:d"])
+        self.assertTrue({"heartbeat", "budget", "thinking", "box"} <= set(r["thread_terms"]))
+        self.assertEqual(r["relevant"][0]["ref"], "turn:b")
+        self.assertIn("terms:", r["relevant"][0]["why"])
+        self.assertIn("same call 8d6121ae", r["relevant"][0]["why"])
+        refs = [x["ref"] for x in r["relevant"]]
+        self.assertNotIn("turn:c", refs)
+        for k in ("relevant", "thread_terms", "scored_at", "ms"):
+            self.assertIn(k, r)
+
+    def test_recency_decay(self):
+        turns = [turn("old", "solar panel inverter wiring", NOW - 5 * 86400), turn("new", "solar panel inverter wiring", NOW - 600),
+                 turn("f2", "solar panel inverter question", NOW - 20), turn("f1", "solar inverter wiring now", NOW - 10)]
+        r = tri.Triage().run(tstate(turns), TCFG, now=NOW)
+        sc = {x["ref"]: x["score"] for x in r["relevant"]}
+        self.assertGreater(sc["turn:new"], sc["turn:old"])
+
+    def test_summary_sections_and_header_bonus(self):
+        summ = {"/x/S.md": {"name": "S.md", "mtime_ns": int((NOW - 3600) * 1e9), "sha256": "1",
+                            "excerpt": "# S\n## Heartbeat budget\nnotes about pacing\n## Garden\ntomatoes and beans\n"}}
+        r = tri.Triage().run(tstate(self.base(), summ), TCFG, now=NOW)
+        hit = [x for x in r["relevant"] if x["ref"].startswith("sum:S.md")]
+        self.assertTrue(hit)
+        self.assertIn("header match", hit[0]["why"])
+        self.assertIn("Heartbeat budget", hit[0]["label"])
+
+    def test_dirty_flag_and_incremental_cache(self):
+        T = tri.Triage()
+        st = tstate(self.base())
+        self.assertTrue(T.dirty(st))
+        T.run(st, TCFG, now=NOW)
+        self.assertFalse(T.dirty(st))
+        n = len(T.cache)
+        st2 = tstate(self.base() + [turn("f", "thinking box heartbeat check", NOW)])
+        self.assertTrue(T.dirty(st2))
+        calls = []
+        orig = tri.tokens
+        tri.tokens = lambda text: calls.append(text) or orig(text)
+        try:
+            T.run(st2, TCFG, now=NOW)
+        finally:
+            tri.tokens = orig
+        self.assertEqual([c for c in calls if c], ["thinking box heartbeat check"])  # only the new item tokenised
+        self.assertEqual(len(T.cache), n + 1)
+
+    def test_budget_abort_keeps_cache_and_stays_dirty(self):
+        T = tri.Triage()
+        st = tstate(self.base())
+        ticks = iter(range(1000))
+        with self.assertRaises(tri.Aborted):
+            T.run(st, dict(TCFG, triage_budget_ms=2.5), now=NOW, clock=lambda: next(ticks) / 1000.0)
+        self.assertTrue(T.dirty(st))
+        self.assertGreater(len(T.cache), 0)
+        self.assertIsNone(T.result)
+
+    def test_aborts_on_drayden_trigger(self):
+        class G:
+            def check(self):
+                raise tb.Preempted("turn")
+        T = tri.Triage()
+        with self.assertRaises(tri.Aborted):
+            T.run(tstate(self.base()), TCFG, G(), now=NOW)
+        self.assertIsNone(T.result)
+
+    def test_uses_cognitive_arch_pure_functions_without_touching_its_toggle(self):
+        self.assertIsNotNone(tri.ACT)
+        cfgp = _PR / "config" / "cognitive_arch.json"
+        before = cfgp.read_bytes()
+        tri.Triage().run(tstate(self.base()), TCFG, now=NOW)
+        self.assertEqual(cfgp.read_bytes(), before)
+        self.assertFalse(json.loads(before)["cognitive_arch"]["enabled"])
+
+
+class TestBudget(unittest.TestCase):
+    """Drayden, 10:51 PM MST: thinking budget, ready but unused."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.p = Path(self.tmp.name) / "budget.json"
+        self.now = [tb.datetime(2026, 11, 24, 22, 10, tzinfo=tb.MST).timestamp()]
+        self.lim = dict(bud.DEFAULTS)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def b(self):
+        return bud.Budget(self.p, lambda: dict(self.lim), clock=lambda: self.now[0])
+
+    def test_calls_per_minute_sliding_window_trips_breaker(self):
+        b = self.b()
+        self.assertTrue(b.request(100)["allowed"])
+        self.now[0] += 20
+        self.assertTrue(b.request(100)["allowed"])
+        self.now[0] += 20
+        r = b.request(100)
+        self.assertFalse(r["allowed"])
+        self.assertIn("calls per minute", r["reason"])
+        self.assertEqual(b.status()["breaker"]["state"], "OPEN")
+
+    def test_window_slides_without_tripping(self):
+        b = self.b()
+        b.request(10); self.now[0] += 31; b.request(10); self.now[0] += 30
+        self.assertTrue(b.request(10)["allowed"])  # the first call is now older than 60 s
+
+    def test_token_budget_and_hourly_reset(self):
+        self.lim["model_calls_per_minute"] = 100
+        b = self.b()
+        self.assertTrue(b.request(9000)["allowed"])
+        r = b.request(2000)
+        self.assertFalse(r["allowed"])
+        self.assertIn("tokens per hour", r["reason"])
+        b.reset_breaker()
+        self.now[0] = tb.datetime(2026, 11, 24, 23, 0, 1, tzinfo=tb.MST).timestamp()  # top of the next hour
+        st = b.status()
+        self.assertEqual((st["tokens_used_this_hour"], st["breaker"]["state"]), (0, "CLOSED"))
+        self.assertTrue(b.request(9000)["allowed"])
+
+    def test_record_trues_up_and_can_trip(self):
+        self.lim["model_calls_per_minute"] = 100
+        b = self.b()
+        t = b.request(1000)["ticket"]
+        self.assertEqual(b.record(400, t)["tokens_used"], 400)
+        t2 = b.request(1000)["ticket"]
+        out = b.record(20000, t2)
+        self.assertTrue(out["breaker_open"])
+        self.assertFalse(b.request(1)["allowed"])
+
+    def test_breaker_auto_reset_after_quiet_and_attempts_extend_it(self):
+        b = self.b()
+        b.request(1); b.request(1); b.request(1)  # third trips
+        self.now[0] += 9 * 60
+        self.assertIn("breaker open", b.request(1)["reason"])  # attempt at 9 min restarts the quiet timer
+        self.now[0] += 9 * 60
+        self.assertEqual(b.status()["breaker"]["state"], "OPEN")  # only 9 min since that attempt
+        self.now[0] += 61
+        self.assertEqual(b.status()["breaker"]["state"], "CLOSED")
+        self.assertTrue(b.request(1)["allowed"])
+
+    def test_hot_reloaded_limits(self):
+        b = self.b()
+        b.request(1); b.request(1)
+        self.lim["model_calls_per_minute"] = 3
+        self.assertTrue(b.request(1)["allowed"])
+
+    def test_persistence_survives_restart_and_torn_write(self):
+        b = self.b()
+        b.request(500); b.request(500); b.request(500)  # trips
+        b2 = self.b()  # a restart
+        st = b2.status()
+        self.assertEqual((st["breaker"]["state"], st["tokens_used_this_hour"], st["calls_last_60s"]), ("OPEN", 1000, 2))
+        self.p.write_text('{"version": 1, "cal')  # torn write falls back to .prev
+        self.assertEqual(self.b().status()["breaker"]["state"], "OPEN")
+
+    def test_clamps(self):
+        self.assertEqual(bud.limits_from({"model_calls_per_minute": -5, "tokens_per_hour": "x", "breaker_reset_minutes": 99999}),
+                         {"model_calls_per_minute": 0, "tokens_per_hour": 10000, "breaker_reset_minutes": 1440.0})
+
+    def test_knobs_write_config_and_status_shows_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgf = Path(d) / "cfg.json"
+            cfgf.write_text(json.dumps({"thinking_box": {"enabled": False, "beats_per_minute": 66,
+                                                         "paths": {"state_dir": d + "/state", "log_dir": d + "/logs"}}}))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(tb.cmd_budget(["calls", "3"], path=cfgf), 0)
+                self.assertEqual(tb.cmd_budget(["tokens", "20000"], path=cfgf), 0)
+                self.assertEqual(tb.cmd_budget(["breaker", "5"], path=cfgf), 0)
+                self.assertEqual(tb.cmd_budget(["breaker", "reset"], path=cfgf), 0)
+                self.assertEqual(tb.cmd_budget([], path=cfgf), 0)
+            raw = json.loads(cfgf.read_text())["thinking_box"]
+            self.assertEqual((raw["model_calls_per_minute"], raw["tokens_per_hour"], raw["breaker_reset_minutes"]), (3, 20000, 5.0))
+            self.assertEqual(raw["beats_per_minute"], 66)
+            self.assertIn('"tokens_per_hour": 20000', out.getvalue())
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(tb.cmd_budget(["calls", "lots"], path=cfgf), 2)
+
+
+class TestDaemonTriage(Tree):
+    def test_snapshot_carries_triage_and_budget_and_reruns_on_change(self):
+        self.write_cfg(enabled=True, beats_per_minute=1800, quiet=0.5, triage_focus_turns=2)
+        self.live(item("a", "solar inverter wiring plan", time_s="2026-11-24 21:00:00 MST")
+                  + item("b", "grocery milk eggs", time_s="2026-11-24 21:10:00 MST")
+                  + item("c", "check the solar inverter wiring", role="assistant", kind="reply", time_s="2026-11-24 21:20:00 MST")
+                  + item("d", "solar inverter wiring question", time_s="2026-11-24 21:30:00 MST"))
+        env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
+        p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        log = lambda: TestDaemon._log(self)
+        snapf = self.r / "handoff" / "perception_snapshot.json"
+        try:
+            self.assertTrue(TestDaemon._wait(self, lambda: "triage 1:" in log(), 10), log())
+            snap = tb.read_snapshot(snapf)
+            self.assertEqual(snap["triage"]["relevant"][0]["ref"], "turn:live:a")
+            self.assertIn("solar", snap["triage"]["thread_terms"])
+            self.assertEqual(snap["budget"]["breaker"]["state"], "CLOSED")
+            self.assertEqual(snap["budget"]["limits"], {"model_calls_per_minute": 2, "tokens_per_hour": 10000, "breaker_reset_minutes": 10.0})
+            time.sleep(1.0)
+            self.assertNotIn("triage 2:", log())  # nothing changed: no recompute at 30 beats/s
+            self.live(item("e", "grocery milk eggs bread again", time_s="2026-11-24 21:40:00 MST"))
+            self.assertTrue(TestDaemon._wait(self, lambda: "triage 2:" in log(), 10), log())
+            seg = log()[log().index("QUIET"):log().index("triage 2:")]
+            self.assertIn("FULL", seg)  # triage waited for the full state
+            snap = tb.read_snapshot(snapf)
+            self.assertIn("grocery", snap["triage"]["thread_terms"])
+        finally:
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=10)
+        self.assertEqual((p.returncode, out, err), (0, b"", b""))
+
+
 class TestNoNetwork(unittest.TestCase):
     def test_no_network_or_model_imports(self):
-        tree = ast.parse((MOD / "thinking_box.py").read_text())
+        for f in ("thinking_box.py", "triage.py", "budget.py", "tbox.py"):
+            self._check(MOD / f)
+
+    def _check(self, path):
+        tree = ast.parse(path.read_text())
         mods = set()
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
@@ -621,8 +866,8 @@ class TestNoNetwork(unittest.TestCase):
             elif isinstance(n, ast.ImportFrom):
                 mods.add((n.module or "").split(".")[0])
         banned = {"socket", "urllib", "http", "requests", "httpx", "aiohttp", "ssl", "openai", "xai_sdk", "websocket", "websockets"}
-        self.assertEqual(mods & banned, set())
-        self.assertNotIn("XAI_API_KEY", (MOD / "thinking_box.py").read_text())
+        self.assertEqual(mods & banned, set(), path.name)
+        self.assertNotIn("XAI_API_KEY", path.read_text())
 
 
 if __name__ == "__main__":
