@@ -189,3 +189,14 @@ The close-out's contemplation (the notes' `=== JOURNAL ===` section) gets a puls
 Keys (hot-reloaded by the box): `contemplation_via_beat_loop` (true), `contemplation_beats_per_minute` (3600), `contemplation_beats_per_unit` (1). The driver also reads `contemplation_walk_timeout_seconds` (30).
 
 At start the box writes `run/capabilities.json` (pid + features). The driver uses the beat loop only when that pid matches `run/thinking_box.pid` and is alive. A box started before 2026-11-25 1:24 AM MST does not have the code, so it needs one restart. Without the capability, or on a timeout, the driver writes the same text directly and warns. Rollback: set `contemplation_via_beat_loop` false. Code: `contemplation_walk.py`. Tests: `tests/test_thinking_box.py` `TestContemplationBeatLoop`.
+
+## Live awareness loop (2026-11-25, Drayden on live call 9634dedb, 9:18-9:20 AM MST)
+
+`awareness_loop.py`, toggle `awareness_loop_enabled` in config/thinking_box.json (hot-reloaded). On full beats the box keeps
+the newest Drayden/Iris exchange as the anchor, drifts one association out from an anchor term each
+`awareness_step_seconds` (co-occurrence graph of the window turns, anchor terms in rotation, novelty penalty), dives 2-3 deep
+when the surface is thin (cooldown between dives) and returns, and keeps threads that hold at full weight while a subject
+continues, decay (half-life `awareness_half_life_seconds`) when it does not, and re-spike on a rhyme (drift term, new anchor
+or live recognised word). State: `state/awareness.json`; log lines start `AWARENESS`. No model calls. Tests:
+`python3 -B test_awareness_loop.py`. Rollback: set the toggle false, or restore the `.backup-2026-11-25-0920-pre-anchor-drift`
+files and restart.

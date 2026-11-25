@@ -34,7 +34,29 @@
   "contemplation_via_beat_loop": true,
   "contemplation_beats_per_minute": 3600.0,
   "contemplation_beats_per_unit": 1,
-  "contemplation_walk_timeout_seconds": 30
+  "contemplation_walk_timeout_seconds": 30,
+  "awareness_loop_enabled": true,
+  "awareness_step_seconds": 1.0,
+  "awareness_half_life_seconds": 120.0,
+  "awareness_floor": 0.03,
+  "awareness_max_threads": 12,
+  "awareness_thread_terms": 24,
+  "awareness_anchor_terms": 10,
+  "awareness_continue_overlap": 0.25,
+  "awareness_spike_level": 0.6,
+  "awareness_hold_seconds": 900.0,
+  "awareness_graph_turns": 200,
+  "awareness_terms_per_turn": 25,
+  "awareness_chain_keep": 12,
+  "awareness_write_seconds": 2.0,
+  "awareness_log_seconds": 30.0,
+  "awareness_live_words": true,
+  "awareness_live_words_path": "/dev/shm/iris-audio/words.jsonl",
+  "awareness_depth_max": 3,
+  "awareness_dive_cooldown_steps": 4,
+  "awareness_thin_min_candidates": 3,
+  "awareness_thin_min_strength": 2,
+  "awareness_thin_min_novelty": 0.5
  },
  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turned ON by Drayden at 10:35 PM MST on call 8d6121ae (66 BPM, turn_mode quiet, 2 s return). Still not wired into live calls, HOT_START, close-out or the voice loop; no model calls. Rollback: set enabled false (a running box exits within about a second) or run jobs/thinking-box/stop.sh.",
  "audio_enrich": {
@@ -63,5 +85,6 @@
   "audio_clock_correction_ms": -255,
   "_audio_clock_correction_ms": "fallback ms added to PC capture times until the live tping/tpong estimate answers (PC measured ~255-260 ms fast vs time.google.com, Drayden 12:38 AM MST Nov 25)"
  },
- "_contemplation_beat_loop": "Post-call contemplation through the beat loop, Drayden's approval on live call cab8967e, 2026-11-25 about 1:22 AM MST. contemplation_via_beat_loop true: close-out step 12 (core/closeout.py) hands the filled JOURNAL text to the box (handoff/contemplation/), the box walks it one unit (sentence or line) per full beat at contemplation_beats_per_minute (3600 = 60 Hz; contemplation_beats_per_unit beats per unit) with a perception brief beside each unit, writes the per-beat trace to ai-memory/contemplation/beats/, and hands back the identical text, which the driver appends to contemplation/journal.md exactly as before. Content and depth unchanged; no model calls. Needs a box started with the new code (run/capabilities.json); until then, or on timeout (contemplation_walk_timeout_seconds + 3x the expected walk), the driver writes the same text directly and warns. Rollback: set contemplation_via_beat_loop false (hot-reloaded; restores the old direct write)."
+ "_contemplation_beat_loop": "Post-call contemplation through the beat loop, Drayden's approval on live call cab8967e, 2026-11-25 about 1:22 AM MST. contemplation_via_beat_loop true: close-out step 12 (core/closeout.py) hands the filled JOURNAL text to the box (handoff/contemplation/), the box walks it one unit (sentence or line) per full beat at contemplation_beats_per_minute (3600 = 60 Hz; contemplation_beats_per_unit beats per unit) with a perception brief beside each unit, writes the per-beat trace to ai-memory/contemplation/beats/, and hands back the identical text, which the driver appends to contemplation/journal.md exactly as before. Content and depth unchanged; no model calls. Needs a box started with the new code (run/capabilities.json); until then, or on timeout (contemplation_walk_timeout_seconds + 3x the expected walk), the driver writes the same text directly and warns. Rollback: set contemplation_via_beat_loop false (hot-reloaded; restores the old direct write).",
+ "_awareness_loop": "Live feedback-loop awareness (jobs/thinking-box/awareness_loop.py), Drayden on live call 9634dedb, 2026-11-25 9:18 AM MST, depth control added 9:20 AM MST. Anchor = newest Drayden/Iris exchange (re-read when the window changes); each step (awareness_step_seconds) drifts one association out from an anchor term (co-occurrence in window turns), rotating anchor terms with a novelty penalty so no single topic locks; a thin step (fewer than awareness_thin_min_candidates links, strongest link under awareness_thin_min_strength, or novelty under awareness_thin_min_novelty) may dive up to awareness_depth_max (cap 3) then return, with awareness_dive_cooldown_steps between dives; threads hold at 1.0 while the subject continues (awareness_continue_overlap; awareness_hold_seconds) and otherwise decay with awareness_half_life_seconds, pruned under awareness_floor, at most awareness_max_threads; a rhyme (shared stem from drift, a new anchor or live recognised words) re-spikes a faded thread to awareness_spike_level, at most once per half-life. State: jobs/thinking-box/state/awareness.json. No model calls. Rollback: set awareness_loop_enabled false (hot-reloaded, no restart needed) or restore the .backup-2026-11-25-0920-pre-anchor-drift files and restart."
 }
