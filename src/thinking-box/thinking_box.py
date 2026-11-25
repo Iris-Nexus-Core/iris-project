@@ -24,6 +24,12 @@ What it is
     manual sentinel run/FREEZE freezes the loop at once. A beat in progress checks the freeze
     between every line and chunk, aborts, and commits nothing. The loop resumes only after a
     quiet period (default 2 s; was 20 s, shortened by Drayden 2026-11-24 10:29 PM MST) with no activity, and never while run/FREEZE exists.
+  * Turn mode (Drayden, 10:30 PM MST): by default a turn no longer stops the box. It QUIETS DOWN:
+    turn activity puts it in a "quiet" state where it keeps a faint pulse at quiet_beats_per_minute
+    (default 6) and does light work only (advance the live-capture cursor and append new turn text
+    to the window, inside a small time budget, in memory, at low CPU priority). No summary rereads,
+    no call files, no disk writes. Two seconds after the last activity it returns to the full beat.
+    turn_mode "freeze" restores the old full stop on a turn. run/FREEZE is always a hard stop.
   * Idle beats write nothing and print nothing. No model calls, no network, standard library only.
 """
 import copy
@@ -52,6 +58,10 @@ DEFAULTS = {
     "enabled": False,
     "beats_per_minute": 66.0,
     "quiet_seconds_after_turn": 2.0,
+    "turn_mode": "quiet",
+    "quiet_beats_per_minute": 6.0,
+    "quiet_beat_budget_ms": 20.0,
+    "nice": 10,
     "freeze_poll_seconds": 0.25,
     "window_max_turns": 200,
     "window_max_chars_per_turn": 20000,
@@ -62,6 +72,8 @@ DEFAULTS = {
 }
 BPM_MIN, BPM_MAX = 1.0, 600.0
 DEFAULT_BPM = 66.0
+TURN_MODES = ("quiet", "freeze")
+FULL, QUIET, FROZEN = "full", "quiet", "frozen"
 SEEN_IDS_CAP = 5000
 RAW_POINTERS_CAP = 20
 FULL_SUMMARY_BYTES = 20000
@@ -150,6 +162,16 @@ def load_config(path=None):
         bpm = 60.0 / hs if hs and hs > 0 else None
     cfg["beats_per_minute"] = clamp_bpm(bpm if bpm is not None else DEFAULT_BPM)
     cfg["heartbeat_seconds"] = 60.0 / cfg["beats_per_minute"]
+    cfg["turn_mode"] = cfg["turn_mode"] if cfg["turn_mode"] in TURN_MODES else "quiet"
+    qb = _num(cfg["quiet_beats_per_minute"])
+    cfg["quiet_beats_per_minute"] = clamp_bpm(qb if qb is not None else DEFAULTS["quiet_beats_per_minute"])
+    cfg["quiet_heartbeat_seconds"] = 60.0 / cfg["quiet_beats_per_minute"]
+    qms = _num(cfg["quiet_beat_budget_ms"])
+    cfg["quiet_beat_budget_ms"] = min(1000.0, max(1.0, qms if qms is not None else DEFAULTS["quiet_beat_budget_ms"]))
+    try:
+        cfg["nice"] = min(19, max(0, int(cfg["nice"])))
+    except (TypeError, ValueError):
+        cfg["nice"] = DEFAULTS["nice"]
     for k in ("quiet_seconds_after_turn", "freeze_poll_seconds", "backfill_hours_on_first_run"):
         try:
             cfg[k] = max(0.0, float(cfg[k]))
@@ -275,14 +297,20 @@ class Preemption:
         self.last_activity = None
         self.last_reason = None
         self._frozen = threading.Event()
+        self._full = threading.Event()
+        self._full.set()
+        self.mode = FULL
         self._lock = threading.Lock()
         self.freezes = 0
+        self.quiets = 0
 
     @property
     def sentinel(self):
         return Path(self._cfg()["paths"]["run_dir"]) / "FREEZE"
 
     def poll(self):
+        """Return the mode: "full" (no recent turn), "quiet" (turn activity, turn_mode quiet),
+        or "frozen" (run/FREEZE exists, or turn activity with turn_mode freeze)."""
         cfg = self._cfg()
         now = self._clock()
         with self._lock:
@@ -295,24 +323,58 @@ class Preemption:
                 self.last_activity = now
                 self.last_reason = "activity:" + ",".join(changed)
             hold = self.sentinel.exists()
-            quiet = cfg["quiet_seconds_after_turn"]
-            recent = self.last_activity is not None and (now - self.last_activity) < quiet
-            frozen = hold or recent
-            if frozen and not self._frozen.is_set():
-                self._frozen.set()
-                self.freezes += 1
-                self._log.info("FREEZE reason=%s", "sentinel:FREEZE" if hold and not changed else self.last_reason)
-            elif not frozen and self._frozen.is_set():
-                self._frozen.clear()
-                self._log.info("RESUME quiet_for=%.1fs", (now - self.last_activity) if self.last_activity else -1)
-            return frozen
+            recent = self.last_activity is not None and (now - self.last_activity) < cfg["quiet_seconds_after_turn"]
+            if hold:
+                mode = FROZEN
+            elif recent:
+                mode = QUIET if cfg["turn_mode"] == "quiet" else FROZEN
+            else:
+                mode = FULL
+            prev = self.mode
+            if mode != prev:
+                self.mode = mode
+                quiet_for = (now - self.last_activity) if self.last_activity else -1
+                if mode == FROZEN:
+                    self.freezes += 1
+                    self._log.info("FREEZE reason=%s", "sentinel:FREEZE (hard stop)" if hold else self.last_reason)
+                elif mode == QUIET:
+                    self.quiets += 1
+                    if prev == FROZEN:
+                        self._log.info("RESUME into QUIET (hard stop released) reason=%s", self.last_reason)
+                    else:
+                        self._log.info("QUIET reason=%s", self.last_reason)
+                elif prev == FROZEN:
+                    self._log.info("RESUME quiet_for=%.1fs", quiet_for)
+                else:
+                    self._log.info("FULL quiet_for=%.1fs", quiet_for)
+                self._full.set() if mode == FULL else self._full.clear()
+                self._frozen.set() if mode == FROZEN else self._frozen.clear()
+            return mode
 
     def is_frozen(self):
         return self._frozen.is_set()
 
     def check(self):
-        if self._frozen.is_set():
-            raise Preempted(self.last_reason or "frozen")
+        """Guard for a FULL beat: yields to any turn (quiet or frozen)."""
+        if not self._full.is_set():
+            raise Preempted(self.last_reason or self.mode)
+
+    @property
+    def hard(self):
+        """Guard for a light (quiet) beat: yields only to the hard stop."""
+        return _HardGuard(self)
+
+
+class _HardGuard:
+    def __init__(self, pre):
+        self._pre = pre
+
+    def check(self):
+        if self._pre.is_frozen():
+            raise Preempted("hard stop")
+
+    def is_frozen(self):
+        return self._pre.is_frozen()
 
 
 class NeverFrozen:
@@ -347,7 +409,9 @@ def _live_files(d):
         return []
 
 
-def ingest_live(work, cfg, pre, now, first_run):
+def ingest_live(work, cfg, pre, now, first_run, deadline=None):
+    """deadline (time.monotonic value) bounds a light beat: it stops at a line boundary and keeps
+    the offset of the last line it took, so the rest is read on a later beat, exactly once."""
     d = cfg["paths"]["live_capture_dir"]
     live = work["live"]
     seen = set(live["seen_ids"])
@@ -367,10 +431,14 @@ def ingest_live(work, cfg, pre, now, first_run):
         if st.st_size == off:
             live["offsets"][name] = off
             continue
+        out_of_time = False
         with open(p, "rb") as f:
             f.seek(off)
             while True:
                 pre.check()
+                if deadline is not None and time.monotonic() > deadline:
+                    out_of_time = True
+                    break
                 line = f.readline()
                 if not line or not line.endswith(b"\n"):
                     break  # partial last line stays unread until it is complete
@@ -397,6 +465,8 @@ def ingest_live(work, cfg, pre, now, first_run):
                 new_turns.append({"key": "live:" + eid, "source": "live-capture", "file": name, "call_id": rec.get("call_id"),
                                   "t": t, "time": _fmt(t), "side": side, "kind": kind, "text": text, "truncated": trunc})
         live["offsets"][name] = off
+        if out_of_time:
+            break
     if len(live["seen_ids"]) > SEEN_IDS_CAP:
         live["seen_ids"] = live["seen_ids"][-SEEN_IDS_CAP:]
     if len(live["call_ids"]) > SEEN_IDS_CAP:
@@ -602,6 +672,44 @@ def beat(state, cfg, pre=None, now=None):
                   "summaries_changed": summ, "window_turns": len(work["window"]["turns"])}
 
 
+def live_unchanged(state, cfg):
+    offs = state["live"]["offsets"]
+    d = cfg["paths"]["live_capture_dir"]
+    for name in _live_files(d):
+        try:
+            if os.stat(Path(d) / name).st_size != offs.get(name):
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def light_beat(state, cfg, guard=None, now=None):
+    """Quiet-state beat: the faint pulse during a turn. Only the live-capture cursor advances and new
+    turn text is appended to the window, inside quiet_beat_budget_ms. No summary rereads, no call
+    files, no MANIFEST, no disk writes (the caller keeps the result in memory; the next full beat
+    persists it). guard.check() aborts on the hard stop only. Returns (new_state or None, stats)."""
+    guard = guard or NeverFrozen()
+    now = time.time() if now is None else now
+    guard.check()
+    if not state.get("first_run_done") or live_unchanged(state, cfg):
+        return None, {"light": True, "idle": True}
+    work = dict(state)
+    work["live"] = copy.deepcopy(state["live"])
+    work["window"] = dict(state["window"])
+    deadline = time.monotonic() + cfg["quiet_beat_budget_ms"] / 1000.0
+    live = ingest_live(work, cfg, guard, now, False, deadline=deadline)
+    for t in live:
+        if not t.get("call_id"):
+            t["call_id"] = work["live"]["call_ids"].get(t["key"][5:])
+    if live:
+        merge_window(work["window"], live, cfg)
+    guard.check()
+    if work["live"] == state["live"]:
+        return None, {"light": True, "idle": True}
+    return work, {"light": True, "idle": False, "live_turns": len(live), "budget_hit": not live_unchanged(work, cfg)}
+
+
 # ----------------------------------------------------------------- handoff point
 def build_snapshot(state, cfg):
     w = state["window"]
@@ -688,7 +796,10 @@ class Box:
             if old["beats_per_minute"] != self.cfg["beats_per_minute"]:
                 self.log.info("BPM changed %s -> %s (heartbeat %.3fs)", old["beats_per_minute"],
                               self.cfg["beats_per_minute"], self.cfg["heartbeat_seconds"])
-            self.log.info("config reloaded: bpm=%s heartbeat=%.3fs quiet=%ss poll=%ss enabled=%s",
+            if old["turn_mode"] != self.cfg["turn_mode"] or old["quiet_beats_per_minute"] != self.cfg["quiet_beats_per_minute"]:
+                self.log.info("turn behaviour changed: turn_mode %s -> %s, quiet_bpm %s -> %s", old["turn_mode"],
+                              self.cfg["turn_mode"], old["quiet_beats_per_minute"], self.cfg["quiet_beats_per_minute"])
+            self.log.info("config reloaded: bpm=%s heartbeat=%.3fs quiet_after=%ss poll=%ss enabled=%s",
                           self.cfg["beats_per_minute"], self.cfg["heartbeat_seconds"], self.cfg["quiet_seconds_after_turn"],
                           self.cfg["freeze_poll_seconds"], self.cfg["enabled"])
             return old
@@ -711,42 +822,73 @@ class Box:
         self.pre.poll()  # baseline signatures: starting up is not a turn
         t = threading.Thread(target=self._watch, name="freeze-watcher", daemon=True)
         t.start()
-        self.log.info("START pid=%s bpm=%s heartbeat=%.3fs quiet=%ss poll=%ss", os.getpid(), self.cfg["beats_per_minute"],
-                      self.cfg["heartbeat_seconds"],
-                      self.cfg["quiet_seconds_after_turn"], self.cfg["freeze_poll_seconds"])
-        last_end = time.monotonic() - self.cfg["heartbeat_seconds"]  # first beat right away
+        c = self.cfg
+        self.log.info("START pid=%s bpm=%s heartbeat=%.3fs turn_mode=%s quiet_bpm=%s quiet_after=%ss poll=%ss nice=%s",
+                      os.getpid(), c["beats_per_minute"], c["heartbeat_seconds"], c["turn_mode"],
+                      c["quiet_beats_per_minute"], c["quiet_seconds_after_turn"], c["freeze_poll_seconds"], c["nice"])
+        last_full = time.monotonic() - c["heartbeat_seconds"]  # first beat right away
+        last_light = 0.0
+        dirty = False  # light-beat progress held in memory, persisted by the next full beat
         deferred = False
         while not self.stop.is_set():
             self.reload()
             if not self.cfg["enabled"]:
                 self.log.info("toggle is OFF: exiting")
                 break
+            mode = self.pre.mode
             now = time.monotonic()
-            due = last_end + self.cfg["heartbeat_seconds"]
-            if now >= due:
-                if self.pre.is_frozen():
-                    if not deferred:
-                        self.log.debug("beat deferred: frozen")
-                        deferred = True
-                else:
-                    deferred = False
+            if mode == FROZEN:
+                if not deferred and now >= last_full + self.cfg["heartbeat_seconds"]:
+                    self.log.debug("beat deferred: hard stop" if self.pre.sentinel.exists() else "beat deferred: frozen")
+                    deferred = True
+                due = now + self.cfg["freeze_poll_seconds"]
+            elif mode == QUIET:
+                deferred = False
+                due = last_light + self.cfg["quiet_heartbeat_seconds"]
+                if now >= due:
+                    try:
+                        new, stats = light_beat(self.state, self.cfg, self.pre.hard)
+                        if new is not None:
+                            self.state, dirty = new, True
+                            self.log.debug("light beat: %s", json.dumps(stats))
+                    except Preempted as e:
+                        self.log.info("PREEMPTED light beat aborted, nothing kept (%s)", e)
+                    except Exception as e:
+                        self.log.exception("light beat error: %r", e)
+                    last_light = time.monotonic()
+                    due = last_light + self.cfg["quiet_heartbeat_seconds"]
+            else:
+                deferred = False
+                due = last_full + self.cfg["heartbeat_seconds"]
+                if now >= due:
                     try:
                         new, stats = beat(self.state, self.cfg, self.pre)
                         if new is not None:
                             self.commit(new)
+                            dirty = False
                             self.log.info("beat %s: %s", new["beats_committed"], json.dumps(stats))
+                        elif dirty:
+                            self.commit(self.state)
+                            dirty = False
+                            self.log.info("beat: persisted quiet-state progress")
                         elif self.cfg["debug_log_idle_beats"]:
                             self.log.debug("idle beat")
-                        last_end = time.monotonic()
+                        last_full = time.monotonic()
                     except Preempted as e:
-                        self.log.info("PREEMPTED beat aborted, nothing committed (%s)", e)
+                        self.log.info("PREEMPTED full beat aborted, nothing committed (%s)", e)
                     except Exception as e:
                         self.log.exception("beat error: %r", e)
-                        last_end = time.monotonic()
-                due = last_end + self.cfg["heartbeat_seconds"]
+                        last_full = time.monotonic()
+                    due = last_full + self.cfg["heartbeat_seconds"]
             self.stop.wait(max(0.05, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))
         self.stop.set()
         t.join(timeout=5)
+        if dirty:
+            try:
+                self.commit(self.state)
+                self.log.info("quiet-state progress persisted at stop")
+            except Exception as e:
+                self.log.error("persist at stop failed: %r", e)
         self.log.info("STOP pid=%s", os.getpid())
 
 
@@ -783,6 +925,10 @@ def cmd_run():
     except OSError:
         print("another thinking box is already running", file=sys.stderr)
         return 4
+    try:
+        os.nice(cfg["nice"])  # low CPU priority: the turn always gets the processor first
+    except OSError:
+        pass
     box = Box()
     atomic_write_bytes(_pidfile(cfg), f"{os.getpid()}\n".encode())
     signal.signal(signal.SIGTERM, lambda *a: box.stop.set())
@@ -845,6 +991,7 @@ def cmd_status():
     print(json.dumps({"enabled": cfg["enabled"], "config": cfg["_config_file"], "running": bool(pid and _alive(pid)),
                       "pid": pid if pid and _alive(pid) else None, "beats_per_minute": cfg["beats_per_minute"],
                       "heartbeat_seconds": round(cfg["heartbeat_seconds"], 3), "quiet_seconds_after_turn": cfg["quiet_seconds_after_turn"],
+                      "turn_mode": cfg["turn_mode"], "quiet_beats_per_minute": cfg["quiet_beats_per_minute"],
                       "freeze_sentinel": (Path(cfg["paths"]["run_dir"]) / "FREEZE").exists(),
                       "state_file": src, "beats_committed": st.get("beats_committed"), "committed_at": st.get("committed_at"),
                       "window_turns": len(st["window"]["turns"]), "snapshot": str(snapshot_path(cfg))}, indent=1))

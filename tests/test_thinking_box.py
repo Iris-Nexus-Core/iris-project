@@ -267,10 +267,10 @@ class TestPreemption(Tree):
     def test_sentinel_freezes_and_blocks_beat(self):
         cfg = self.cfg()
         pre = tb.Preemption(lambda: cfg)
-        self.assertFalse(pre.poll())
+        self.assertEqual(pre.poll(), "full")
         (self.r / "run").mkdir()
         (self.r / "run" / "FREEZE").write_text("x")
-        self.assertTrue(pre.poll())
+        self.assertEqual(pre.poll(), "frozen")  # hard stop in the default quiet mode too
         self.live(item("a", "x"))
         with self.assertRaises(tb.Preempted):
             tb.beat(tb.fresh_state(), cfg, pre, now=NOW)
@@ -280,18 +280,19 @@ class TestPreemption(Tree):
         pre2.poll()
         self.assertFalse(pre2.is_frozen())
 
-    def test_new_turn_freezes_then_resumes_after_quiet(self):
+    def test_new_turn_freezes_then_resumes_after_quiet_in_freeze_mode(self):
+        self.write_cfg(turn_mode="freeze")
         cfg = self.cfg()
         clock = [100.0]
         pre = tb.Preemption(lambda: cfg, clock=lambda: clock[0])
         self.live(item("a", "before"))
-        self.assertFalse(pre.poll())  # baseline: startup is not a turn
+        self.assertEqual(pre.poll(), "full")  # baseline: startup is not a turn
         self.live(item("b", "a turn arrives"))
-        self.assertTrue(pre.poll())
+        self.assertEqual(pre.poll(), "frozen")
         clock[0] += 19.0
-        self.assertTrue(pre.poll())  # still inside the 20 s quiet period
+        self.assertEqual(pre.poll(), "frozen")  # still inside the 20 s quiet period
         clock[0] += 1.5
-        self.assertFalse(pre.poll())
+        self.assertEqual(pre.poll(), "full")
         self.assertEqual(pre.freezes, 1)
 
     def test_turn_ping_freezes(self):
@@ -299,7 +300,10 @@ class TestPreemption(Tree):
         pre = tb.Preemption(lambda: cfg)
         pre.poll()
         tb.ping_turn(cfg)
-        self.assertTrue(pre.poll())
+        self.assertEqual(pre.poll(), "quiet")
+        with self.assertRaises(tb.Preempted):
+            pre.check()  # a full beat yields to the turn
+        pre.hard.check()  # a light beat does not
 
     def test_freeze_mid_beat_aborts_and_commits_nothing(self):
         self.live("".join(item(f"e{i}", f"turn {i}") for i in range(50)))
@@ -341,7 +345,7 @@ class TestDaemon(Tree):
         return False
 
     def test_process_freeze_resume_hot_reload_and_stop(self):
-        self.write_cfg(enabled=True, heartbeat_seconds=0.5, quiet=1.0)
+        self.write_cfg(enabled=True, heartbeat_seconds=0.5, quiet=1.0, turn_mode="freeze")
         self.live(item("a", "first"))
         env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
         p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
@@ -388,6 +392,123 @@ class TestDaemon(Tree):
             if p.poll() is None:
                 p.kill()
         self.assertIn("toggle is OFF: exiting", self._log())
+
+
+class TestQuietMode(Tree):
+    """Drayden, 10:30 PM MST: a turn quiets the box (faint pulse, light work) instead of stopping it."""
+
+    def test_config_turn_mode_and_quiet_rate(self):
+        c = self.cfg()
+        self.assertEqual((c["turn_mode"], c["quiet_beats_per_minute"]), ("quiet", 6.0))
+        self.assertAlmostEqual(c["quiet_heartbeat_seconds"], 10.0)
+        self.write_cfg(turn_mode="bogus", quiet_beats_per_minute=99999)
+        c = self.cfg()
+        self.assertEqual((c["turn_mode"], c["quiet_beats_per_minute"]), ("quiet", 600.0))
+        os.environ.pop("THINKING_BOX_CONFIG")
+        shipped = tb.load_config(tb.DEFAULT_CONFIG)
+        self.assertEqual((shipped["turn_mode"], shipped["quiet_beats_per_minute"], shipped["enabled"]), ("quiet", 6.0, False))
+
+    def test_transitions_full_quiet_full_and_hard_stop(self):
+        cfg = self.cfg()
+        clock = [0.0]
+        pre = tb.Preemption(lambda: cfg, clock=lambda: clock[0])
+        self.assertEqual(pre.poll(), "full")
+        self.live(item("a", "turn"))
+        self.assertEqual(pre.poll(), "quiet")
+        self.assertFalse(pre.is_frozen())
+        clock[0] += 25
+        self.assertEqual(pre.poll(), "full")
+        (self.r / "run").mkdir(exist_ok=True)
+        (self.r / "run" / "FREEZE").write_text("brake")
+        self.assertEqual(pre.poll(), "frozen")
+        with self.assertRaises(tb.Preempted):
+            pre.hard.check()
+        (self.r / "run" / "FREEZE").unlink()
+        self.assertEqual(pre.poll(), "full")
+        self.assertEqual((pre.quiets, pre.freezes), (1, 1))
+
+    def test_light_beat_does_light_work_only(self):
+        self.live(item("a", "before"))
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        summaries_before = json.dumps(st["summaries"], sort_keys=True)
+        self.live(item("b", "during the turn", time_s="2026-11-24 22:05:00 MST"))
+        (self.r / "hot" / "HOT_START.txt").write_text("changed during the turn\n")
+        (self.r / "calls" / "call-9.json").write_text(json.dumps({"callId": "call-9", "turns": [{"id": "t", "speaker": "user", "text": "c", "atMs": 1}]}))
+        new, stats = tb.light_beat(st, self.cfg(), now=NOW)
+        self.assertEqual(stats["live_turns"], 1)
+        self.assertEqual(new["window"]["turns"][0]["text"], "during the turn")
+        self.assertEqual(json.dumps(new["summaries"], sort_keys=True), summaries_before)  # no summary reread
+        self.assertEqual(new["calls"], st["calls"])  # call files untouched
+        self.assertEqual(new["beats_committed"], st["beats_committed"])
+        self.assertFalse((self.r / "state").exists())  # light beats never write to disk
+        self.assertEqual(st["window"]["turns"][0]["text"], "before")  # input state not mutated
+        full, fstats = tb.beat(new, self.cfg(), now=NOW)  # the next full beat catches up the rest
+        self.assertEqual((fstats["live_turns"], fstats["call_turns"], fstats["summaries_changed"]), (0, 1, ["HOT_START.txt"]))
+
+    def test_light_beat_idle_and_hard_stop(self):
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.assertIsNone(tb.light_beat(st, self.cfg(), now=NOW)[0])
+        self.live(item("a", "x"))
+
+        class Hard:
+            def check(self):
+                raise tb.Preempted("hard stop")
+        with self.assertRaises(tb.Preempted):
+            tb.light_beat(st, self.cfg(), Hard(), now=NOW)
+
+    def test_light_beat_budget_yields_and_resumes_exactly_once(self):
+        st, _ = tb.beat(tb.fresh_state(), self.cfg(), now=NOW)
+        self.write_cfg(quiet_beat_budget_ms=1, window_max_turns=100000, window_max_total_chars=10 ** 9)
+        self.live("".join(item(f"n{i}", f"line {i}") for i in range(20000)))
+        new, stats = tb.light_beat(st, self.cfg(), now=NOW)
+        self.assertTrue(stats["budget_hit"])
+        self.assertLess(stats["live_turns"], 20000)
+        rounds = 1
+        while True:
+            nxt, s2 = tb.light_beat(new, self.cfg(), now=NOW)
+            if nxt is None:
+                break
+            new, rounds = nxt, rounds + 1
+        keys = [t["key"] for t in new["window"]["turns"]]
+        self.assertEqual((len(keys), len(set(keys))), (20000, 20000))
+        self.assertGreater(rounds, 1)
+
+    def test_process_quiet_keeps_faint_beat_then_full_and_freeze_brake(self):
+        d = TestDaemon._log
+        self.write_cfg(enabled=True, beats_per_minute=120, quiet=3.0, quiet_beats_per_minute=60)
+        self.live(item("a", "first"))
+        env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
+        p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        log = lambda: d(self)
+        try:
+            self.assertTrue(TestDaemon._wait(self, lambda: "beat 1:" in log()))
+            t0 = time.time()
+            self.live(item("b", "a turn arrives"))
+            self.assertTrue(TestDaemon._wait(self, lambda: "QUIET reason=activity:live" in log(), 3))
+            self.assertLess(time.time() - t0, 1.0)
+            self.assertTrue(TestDaemon._wait(self, lambda: "light beat:" in log(), 3), log())  # faint pulse, not a stop
+            self.live(item("c", "more of the turn"))
+            self.assertTrue(TestDaemon._wait(self, lambda: log().count("light beat:") >= 2, 4), log())
+            seg = log()[log().index("QUIET"):]
+            self.assertNotIn("FREEZE", seg)
+            self.assertNotIn("beat 2:", seg.split("FULL")[0])  # no full beat while quiet
+            self.assertTrue(TestDaemon._wait(self, lambda: "FULL quiet_for" in log(), 6))
+            self.assertTrue(TestDaemon._wait(self, lambda: "persisted quiet-state progress" in log(), 3), log())
+            snap = tb.read_snapshot(self.r / "handoff" / "perception_snapshot.json")
+            self.assertEqual([t["text"] for t in snap["turns"][:2]], ["more of the turn", "a turn arrives"])
+            (self.r / "run" / "FREEZE").write_text("emergency brake")
+            self.assertTrue(TestDaemon._wait(self, lambda: "sentinel:FREEZE (hard stop)" in log(), 2))
+            n = log().count("light beat:")
+            self.live(item("e", "turn while braked"))
+            time.sleep(2.5)
+            self.assertEqual(log().count("light beat:"), n)  # hard stop: no beats at all
+            (self.r / "run" / "FREEZE").unlink()
+            self.assertTrue(TestDaemon._wait(self, lambda: "RESUME" in log(), 3))
+        finally:
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=10)
+        self.assertEqual((p.returncode, out, err), (0, b"", b""))
 
 
 class TestNoNetwork(unittest.TestCase):
