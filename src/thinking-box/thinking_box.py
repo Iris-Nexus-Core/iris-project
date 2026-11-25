@@ -54,6 +54,24 @@ import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
 import model_client  # noqa: E402  THOUGHT calls (10:58 PM MST); fires only when model_enabled
 import queue  # noqa: E402
 
+
+def _load_audio_hook():
+    """Audio enrichment hook (jobs/audio-enrich/tb_hook.py), added 2026-11-24 about 11:35 PM MST. Loaded by file path
+    (no sys.path change). Missing or broken -> None and the box runs exactly as before. The hook itself is a no-op
+    unless config 'audio_enrich.audio_enrich_enabled' is true (ships false)."""
+    try:
+        import importlib.util
+        p = Path(__file__).resolve().parent.parent / "audio-enrich" / "tb_hook.py"
+        spec = importlib.util.spec_from_file_location("iris_audio_tb_hook", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+_audio_hook = _load_audio_hook()
+
 JOB = Path(__file__).resolve().parent
 ROOT = JOB.parents[1]
 DEFAULT_CONFIG = ROOT / "config" / "thinking_box.json"
@@ -1173,6 +1191,8 @@ class Box:
             tr["relevant"] = [focus_item(self.focus)] + list((tr.get("relevant") or []))
             tr["contemplation_focus"] = {k: self.focus.get(k) for k in ("question", "set_at", "until_human", "status")}
             tr["contemplation_focus"]["thoughts"] = len(self.focus.get("thoughts", []))
+        if _audio_hook is not None:  # ambient items (audio-enrich); returns tr untouched unless audio_enrich_enabled
+            tr = _audio_hook.merge(tr, self.cfg_path, self.cfg["triage_top_n"])
         atomic_write_json(snapshot_path(self.cfg), build_snapshot(self.state, self.cfg, tr, bs))
 
     # ------------------------------------------------------------- THOUGHT calls
