@@ -48,6 +48,9 @@
   "baseline_tau_seconds": 120.0,
   "absorb_factor": 0.1,
   "guest_here": false,
-  "_turned_on": "audio_enrich_enabled and speech_enabled turned ON by Drayden on voice call 8d6121ae at 11:40 PM MST 2026-11-24; guest_here switch added (ingest.py guest on|off|status; PC flag file GUEST_HERE). model_enabled stays false."
+  "_turned_on": "audio_enrich_enabled and speech_enabled turned ON by Drayden on voice call 8d6121ae at 11:40 PM MST 2026-11-24; guest_here switch added (ingest.py guest on|off|status; PC flag file GUEST_HERE). model_enabled stays false.",
+  "sync_enabled": false,
+  "poll_seconds": 30,
+  "_sync": "PC->box measurement sync (features_poller.py run): sync_enabled false until the PC features server is started after the call; poll_seconds 30 (5..600). Drayden 11:42 PM MST."
  }
 }
