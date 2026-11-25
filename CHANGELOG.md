@@ -977,3 +977,43 @@ At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 
   - New tests/test_write_stamp.py: 7 OK.
   - Official suite: 1,781 ran, 58 failed, 5 errors, 2 skipped. The failing set is the same as before (16 new tests).
 - Box restarted at 11:18 PM (pid 1735184). It runs at 1800 BPM, model_enabled false, about 2.3% CPU.
+
+## 2026-11-24, 11:20 PM to 11:36 PM MST: Audio input enrichment for the thinking box, built and shipped OFF (voice call 8d6121ae)
+
+**Purpose.** Drayden directed two layers of audio input for the thinking box:
+- an ambient "weather" sketch of the room, with no words, that raises a notice only when something stops being weather;
+- a separation of spoken audio from ambient audio, so the two do not contaminate each other.
+
+
+### Changes
+1. **New `jobs/audio-enrich/`**, described in its README:
+   - `pc/iris_audio_dsp.py`: the numpy signal processing (voice-activity detection, minimum-statistics noise floor, Wiener mask, YIN pitch, ambient sketch, prosody).
+   - `pc/audio_features_pc.py` and `pc/requirements.txt`: the PC capture script. It is **staged on the box only**, not copied to, installed on or run on the PC.
+   - `weather.py`: the baseline and notices.
+   - `ingest.py`: feature lines to `state/ambient_state.json`.
+   - `tb_hook.py`: the snapshot hook.
+   - `synth.py`: synthetic test signals.
+   - `tests/` (24 tests, all passing).
+2. **`jobs/thinking-box/thinking_box.py`**: about 20 lines added. The hook is loaded by file path, and `write_snapshot()` makes one call to `merge()`. With the toggle off, `merge()` returns the triage result untouched.
+   - Backup: `thinking_box.py.backup-2026-11-24-2332-pre-audio`.
+   - `triage.py` was not touched.
+   - The thinking-box tests still pass (76 OK).
+3. **`config/thinking_box.json`**: a new top-level `audio_enrich` block, with `audio_enrich_enabled` false and `speech_enabled` false. The `thinking_box` block was unchanged (verified by diff), and `model_enabled` stays false.
+   - Backup: `thinking_box.json.backup-2026-11-24-2332-pre-audio`.
+   - The running box (pid 1735184) reloaded the config at 11:32:50 PM MST with no error. It was **not restarted**, so the hook is not loaded in it yet.
+
+### Results
+All test results are on synthetic signals.
+- **Voice-activity detection:** accuracy was 98.7%, 98.0% and 97.8% at 20, 10 and 5 dB SNR, with a 200 ms collar at speech edges. Strict accuracy was 89 to 90%; the difference is the 190 ms hangover. Speech recall was 96 to 98%. False alarms more than 200 ms from speech were 0.4% or less. In noise only (pink, hum, a steady 1 kHz tone, white, fan steps), false alarms were 0.0%.
+- **Ambient baseline during 90 s of talking:** the mean band shift was 0.2 dB with separation, against 15 to 23 dB for a naive all-frames sketch. The worst single second moved 1.6 dB, against 22 to 32 dB naive. The weather baseline drifted 0.5 dB, and no notices fired.
+- **Weather:** a 12 dB step gave a notice 2 s after onset and was absorbed as the new normal after 272 s. A 2 s blip gave no sustained notice. A quieter step gave a "quieter" notice that ended when the room came back. A clatter gave a transient notice.
+- **Pitch:** the median error was 0.36%, with 100% of frames within 5%. The speaking-rate proxy ranked a faster speaker above a slower one (2.9 vs 4.9 peaks per second for 3 vs 6 syllables per second).
+- **CPU:** about 9 ms per second of audio with the speech layer off, and 11 ms with it on (about 1% of one core).
+- **Real-audio sanity check (read only):** three 5-minute stretches of Drayden's own mic tracks in `ai-memory/audio-copy`, decoded through a pipe, with no file written and no prosody extracted. Results: 23 to 71% of frames were voice, and the 90th-percentile ambient level dropped 4 to 9 dB once voice was taken out.
+- **Official suite** (`reviews/audio-enrich-2026-11-24/`): 58 failures and 5 errors, the same as the baseline. No new failures.
+
+### Not done, waiting for Drayden
+- Copying, installing or running the PC script.
+- Turning on `audio_enrich_enabled` or `speech_enabled`. Guest's consent is needed for the speech layer.
+- Restarting the box to load the hook.
+- A copy schedule from the PC to the box.
