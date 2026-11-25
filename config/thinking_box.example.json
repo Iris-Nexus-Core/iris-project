@@ -49,11 +49,12 @@
   "absorb_factor": 0.1,
   "guest_here": false,
   "_turned_on": "audio_enrich_enabled and speech_enabled turned ON by Drayden on voice call 8d6121ae at 11:40 PM MST 2026-11-24; guest_here switch added (ingest.py guest on|off|status; PC flag file GUEST_HERE). model_enabled stays false.",
-  "sync_enabled": false,
+  "sync_enabled": true,
   "poll_seconds": 30,
   "_sync": "PC->box measurement sync (features_poller.py run): sync_enabled false until the PC features server is started after the call; poll_seconds 30 (5..600). Drayden 11:42 PM MST.",
-  "audio_stream_enabled": false,
+  "audio_stream_enabled": true,
   "audio_ring_seconds": 30,
-  "_stream": "Compressed-audio door (Drayden 11:46 PM MST rule change: Opus ~16 kbps may cross PC->box, raw audio never). audio_receiver.py run (jobs/audio-enrich/.venv) decodes into an in-memory ring (audio_ring_seconds) and 30 Hz beats in /dev/shm/iris-audio; the snapshot hook adds them as 'audio'. audio_stream_enabled false until after the call. guest_here pauses it on the box too."
+  "_stream": "Compressed-audio door (Drayden 11:46 PM MST rule change: Opus ~16 kbps may cross PC->box, raw audio never). audio_receiver.py run (jobs/audio-enrich/.venv) decodes into an in-memory ring (audio_ring_seconds) and 30 Hz beats in /dev/shm/iris-audio; the snapshot hook adds them as 'audio'. audio_stream_enabled false until after the call. guest_here pauses it on the box too.",
+  "_activated": "sync_enabled and audio_stream_enabled set true 2026-11-25 ~12:27 AM MST, Drayden's authorization at 12:23 AM MST on live call cab8967e. guest_here stays false. model_enabled stays false."
  }
 }
