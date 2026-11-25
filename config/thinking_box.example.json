@@ -1,8 +1,8 @@
 {
-  "_comment": "Thinking box (awareness bubble) v1 plumbing, jobs/thinking-box/. Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Separate process beside the turn loop: clock-driven heartbeat, perception window, freeze on any turn, no model or network calls. NOT wired into live calls, HOT_START, close-out or the voice loop. Missing or unreadable config means OFF. Env override: THINKING_BOX_ENABLED=1|0; config path override: THINKING_BOX_CONFIG. Every value below is hot-reloaded by a running process (checked about once a second); setting enabled false makes a running process exit cleanly.",
+  "_comment": "Thinking box (awareness bubble) v1 plumbing, jobs/thinking-box/. Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Separate process beside the turn loop: clock-driven heartbeat, perception window, freeze on any turn, no model or network calls. NOT wired into live calls, HOT_START, close-out or the voice loop. Missing or unreadable config means OFF. Env override: THINKING_BOX_ENABLED=1|0; config path override: THINKING_BOX_CONFIG. beats_per_minute is the heartbeat control (Drayden, 10:21 PM MST: default 66 BPM, about 0.909 s per beat, clamped 1..600; knob: jobs/thinking-box/tbox.py bpm 66|+10|-10). Every value below is hot-reloaded by a running process (checked about once a second); setting enabled false makes a running process exit cleanly.",
   "thinking_box": {
     "enabled": false,
-    "heartbeat_seconds": 60,
+    "beats_per_minute": 66,
     "quiet_seconds_after_turn": 20,
     "freeze_poll_seconds": 0.25,
     "window_max_turns": 200,

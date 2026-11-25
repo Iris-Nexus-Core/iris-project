@@ -1,0 +1,922 @@
+#!/usr/bin/env python3
+"""Thinking box (awareness bubble) v1: plumbing only.
+
+Directed by Drayden on voice call 8d6121ae, 2026-11-24 about 10:15 PM MST. Built on Iris's
+computer (this box). Shipped OFF (config/thinking_box.json). Not wired into live calls,
+HOT_START, close-out or the voice loop.
+
+What it is
+  * A separate process with its own clock-driven heartbeat, set in beats per minute
+    (default 66 BPM, about 0.909 s per beat; clamped to 1..600 BPM). The loop rereads the
+    config every beat, so a change applies without a restart. Knob: tbox.py bpm 66|+10|-10.
+  * Each beat reads, from files only, whatever is new since the last beat:
+      - live turns from the voice monitor's capture (/workspace/voice-monitor/live-capture/
+        day-YYYY-MM-DD.jsonl: relayed requests from the call and Iris's replies),
+      - finished call files (agent voice-calls/call-*.json: the full spoken turns, both sides),
+      - new raw transcript pointers (ai-memory/transcripts/MANIFEST.jsonl),
+      - the existing summary files (SUMMARIES.md, hot/HOT_START.txt, memory_focus.md, ...).
+    Byte offsets and seen-sets are kept so nothing is counted twice or dropped.
+  * A bounded perception window (newest first) of recent turns plus summary context.
+  * A handoff point: handoff/perception_snapshot.json plus read_snapshot(), which a turn loop
+    COULD read later. Nothing reads it today.
+  * Hard preemption: a watcher thread polls cheap file stats every 0.25 s. Any sign of a turn
+    (new live-capture bytes, a new call file, a search-index write, a ping on run/TURN) or the
+    manual sentinel run/FREEZE freezes the loop at once. A beat in progress checks the freeze
+    between every line and chunk, aborts, and commits nothing. The loop resumes only after a
+    quiet period (default 20 s) with no activity, and never while run/FREEZE exists.
+  * Idle beats write nothing and print nothing. No model calls, no network, standard library only.
+"""
+import copy
+import hashlib
+import json
+import logging
+import logging.handlers
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+JOB = Path(__file__).resolve().parent
+ROOT = JOB.parents[1]
+DEFAULT_CONFIG = ROOT / "config" / "thinking_box.json"
+MST = timezone(timedelta(hours=-7), "MST")
+AGENT_DIR = Path("/home/box/agent-data")
+VOICE_CALLS = AGENT_DIR / "agents" / "4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82" / "voice-calls"
+AIM = ROOT / "ai-memory"
+
+DEFAULTS = {
+    "enabled": False,
+    "beats_per_minute": 66.0,
+    "quiet_seconds_after_turn": 20.0,
+    "freeze_poll_seconds": 0.25,
+    "window_max_turns": 200,
+    "window_max_chars_per_turn": 20000,
+    "window_max_total_chars": 400000,
+    "summary_excerpt_chars": 4000,
+    "backfill_hours_on_first_run": 24.0,
+    "debug_log_idle_beats": False,
+}
+BPM_MIN, BPM_MAX = 1.0, 600.0
+DEFAULT_BPM = 66.0
+SEEN_IDS_CAP = 5000
+RAW_POINTERS_CAP = 20
+FULL_SUMMARY_BYTES = 20000
+SCHEMA = "thinking-box/perception-snapshot/v1"
+
+
+def default_paths():
+    return {
+        "state_dir": str(JOB / "state"),
+        "run_dir": str(JOB / "run"),
+        "log_dir": str(JOB / "logs"),
+        "handoff_dir": str(JOB / "handoff"),
+        "live_capture_dir": "/workspace/voice-monitor/live-capture",
+        "voice_calls_dir": str(VOICE_CALLS),
+        "manifest": str(AIM / "transcripts" / "MANIFEST.jsonl"),
+        "summary_files": [
+            str(AIM / "transcripts" / "summaries" / "SUMMARIES.md"),
+            str(AIM / "transcripts" / "CLOSEOUT_NOTES.md"),
+            str(AIM / "hot" / "HOT_START.txt"),
+            str(AIM / "hot" / "memory_focus.md"),
+            str(AIM / "hot" / "where_we_are.md"),
+            str(AIM / "hot" / "present_shape.md"),
+            str(AIM / "hot" / "near_field_digest.txt"),
+            str(AIM / "hot" / "epicenter.md"),
+            str(AIM / "hot" / "standing_goals.md"),
+        ],
+        # Turn-activity signals for preemption. mode: file | dir | newest (newest match of glob in a dir)
+        "activity": [
+            {"name": "live-capture", "mode": "newest", "path": "/workspace/voice-monitor/live-capture", "glob": "day-*.jsonl"},
+            {"name": "voice-calls", "mode": "dir", "path": str(VOICE_CALLS)},
+            {"name": "search-index-wal", "mode": "file", "path": str(AGENT_DIR / "search-index.db-wal")},
+            {"name": "search-index", "mode": "file", "path": str(AGENT_DIR / "search-index.db")},
+            {"name": "turn-ping", "mode": "file", "path": str(JOB / "run" / "TURN")},
+        ],
+    }
+
+
+# ----------------------------------------------------------------- config / toggle
+def config_path():
+    p = os.environ.get("THINKING_BOX_CONFIG", "").strip()
+    return Path(p) if p else DEFAULT_CONFIG
+
+
+def _resolve(p):
+    p = Path(os.path.expanduser(str(p)))
+    return p if p.is_absolute() else (JOB / p)
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return f if f == f and f not in (float("inf"), float("-inf")) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def clamp_bpm(v):
+    return round(min(BPM_MAX, max(BPM_MIN, float(v))), 3)
+
+
+def load_config(path=None):
+    """Return the merged config dict. Missing or unreadable config means enabled False (fail closed)."""
+    path = Path(path) if path else config_path()
+    block = {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        b = raw.get("thinking_box", {})
+        block = b if isinstance(b, dict) else {}
+    except (OSError, ValueError):
+        block = {}
+    cfg = dict(DEFAULTS)
+    for k in DEFAULTS:
+        if k in block:
+            cfg[k] = block[k]
+    cfg["enabled"] = block.get("enabled") is True
+    env = os.environ.get("THINKING_BOX_ENABLED", "").strip()
+    if env in ("0", "1"):
+        cfg["enabled"] = env == "1"
+    # Heartbeat: beats_per_minute is the control (Drayden, 10:21 PM MST). A legacy heartbeat_seconds
+    # is honoured only when beats_per_minute is absent. Bad values fall back to 66 BPM.
+    bpm = None
+    if "beats_per_minute" in block:
+        bpm = _num(block["beats_per_minute"])
+    elif "heartbeat_seconds" in block:
+        hs = _num(block["heartbeat_seconds"])
+        bpm = 60.0 / hs if hs and hs > 0 else None
+    cfg["beats_per_minute"] = clamp_bpm(bpm if bpm is not None else DEFAULT_BPM)
+    cfg["heartbeat_seconds"] = 60.0 / cfg["beats_per_minute"]
+    for k in ("quiet_seconds_after_turn", "freeze_poll_seconds", "backfill_hours_on_first_run"):
+        try:
+            cfg[k] = max(0.0, float(cfg[k]))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    cfg["freeze_poll_seconds"] = min(max(cfg["freeze_poll_seconds"], 0.05), 5.0)
+    for k in ("window_max_turns", "window_max_chars_per_turn", "window_max_total_chars", "summary_excerpt_chars"):
+        try:
+            cfg[k] = max(1, int(cfg[k]))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    paths = default_paths()
+    over = block.get("paths", {})
+    if isinstance(over, dict):
+        paths.update(over)
+    for k in ("state_dir", "run_dir", "log_dir", "handoff_dir", "live_capture_dir", "voice_calls_dir", "manifest"):
+        paths[k] = _resolve(paths[k])
+    paths["summary_files"] = [_resolve(p) for p in paths["summary_files"]]
+    acts = []
+    for a in paths["activity"]:
+        a = dict(a)
+        a["path"] = _resolve(a["path"])
+        acts.append(a)
+    paths["activity"] = acts
+    cfg["paths"] = paths
+    cfg["_config_file"] = str(path)
+    return cfg
+
+
+# ----------------------------------------------------------------- crash-safe files
+def atomic_write_bytes(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def atomic_write_json(path, obj):
+    atomic_write_bytes(path, (json.dumps(obj, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+
+
+def fresh_state():
+    return {"version": 1, "beats_committed": 0, "first_run_done": False, "committed_at": None,
+            "live": {"offsets": {}, "seen_ids": [], "call_ids": {}},
+            "calls": {"dir_mtime_ns": None, "seen": {}},
+            "manifest": {"offset": 0},
+            "summaries": {},
+            "window": {"turns": [], "raw_transcripts": []}}
+
+
+def load_state(state_dir):
+    """Newest valid of state.json, then state.prev.json; otherwise a fresh state."""
+    for name in ("state.json", "state.prev.json"):
+        p = Path(state_dir) / name
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("version") == 1:
+                return d, name
+        except (OSError, ValueError):
+            continue
+    return fresh_state(), None
+
+
+def save_state(state_dir, state):
+    state_dir = Path(state_dir)
+    cur = state_dir / "state.json"
+    if cur.exists():
+        try:
+            old = cur.read_bytes()
+            json.loads(old)
+            atomic_write_bytes(state_dir / "state.prev.json", old)
+        except (OSError, ValueError):
+            pass
+    atomic_write_json(cur, state)
+
+
+# ----------------------------------------------------------------- preemption
+class Preempted(Exception):
+    """Raised inside a beat when the conversation needs the floor. The beat commits nothing."""
+
+
+def _sig(spec):
+    p = spec["path"]
+    try:
+        mode = spec.get("mode", "file")
+        if mode == "dir":
+            st = os.stat(p)
+            return (st.st_mtime_ns,)
+        if mode == "newest":
+            names = sorted(e.name for e in os.scandir(p) if e.is_file() and Path(e.name).match(spec.get("glob", "*")))
+            if not names:
+                return ("empty",)
+            st = os.stat(Path(p) / names[-1])
+            return (names[-1], st.st_mtime_ns, st.st_size)
+        st = os.stat(p)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+class Preemption:
+    """Freeze detector. poll() is cheap (a handful of stat calls). check() raises Preempted."""
+
+    def __init__(self, cfg_getter, log=None, clock=time.monotonic):
+        self._cfg = cfg_getter
+        self._clock = clock
+        self._log = log or logging.getLogger("thinking_box.null")
+        self._last = None
+        self.last_activity = None
+        self.last_reason = None
+        self._frozen = threading.Event()
+        self._lock = threading.Lock()
+        self.freezes = 0
+
+    @property
+    def sentinel(self):
+        return Path(self._cfg()["paths"]["run_dir"]) / "FREEZE"
+
+    def poll(self):
+        cfg = self._cfg()
+        now = self._clock()
+        with self._lock:
+            sigs = {a["name"]: _sig(a) for a in cfg["paths"]["activity"]}
+            changed = []
+            if self._last is not None:
+                changed = [k for k, v in sigs.items() if self._last.get(k, v) != v]
+            self._last = sigs
+            if changed:
+                self.last_activity = now
+                self.last_reason = "activity:" + ",".join(changed)
+            hold = self.sentinel.exists()
+            quiet = cfg["quiet_seconds_after_turn"]
+            recent = self.last_activity is not None and (now - self.last_activity) < quiet
+            frozen = hold or recent
+            if frozen and not self._frozen.is_set():
+                self._frozen.set()
+                self.freezes += 1
+                self._log.info("FREEZE reason=%s", "sentinel:FREEZE" if hold and not changed else self.last_reason)
+            elif not frozen and self._frozen.is_set():
+                self._frozen.clear()
+                self._log.info("RESUME quiet_for=%.1fs", (now - self.last_activity) if self.last_activity else -1)
+            return frozen
+
+    def is_frozen(self):
+        return self._frozen.is_set()
+
+    def check(self):
+        if self._frozen.is_set():
+            raise Preempted(self.last_reason or "frozen")
+
+
+class NeverFrozen:
+    def check(self):
+        pass
+
+    def is_frozen(self):
+        return False
+
+
+# ----------------------------------------------------------------- sources
+def _mst_epoch(s):
+    try:
+        return datetime.strptime(s.replace(" MST", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=MST).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def _fmt(t):
+    return datetime.fromtimestamp(t, MST).strftime("%Y-%m-%d %H:%M:%S MST") if t else None
+
+
+def _clip(text, cap):
+    text = text if isinstance(text, str) else ("" if text is None else str(text))
+    return (text[:cap], True) if len(text) > cap else (text, False)
+
+
+def _live_files(d):
+    try:
+        return sorted(e.name for e in os.scandir(d) if e.is_file() and e.name.startswith("day-") and e.name.endswith(".jsonl"))
+    except OSError:
+        return []
+
+
+def ingest_live(work, cfg, pre, now, first_run):
+    d = cfg["paths"]["live_capture_dir"]
+    live = work["live"]
+    seen = set(live["seen_ids"])
+    new_turns, cap = [], cfg["window_max_chars_per_turn"]
+    cutoff = now - cfg["backfill_hours_on_first_run"] * 3600
+    for name in _live_files(d):
+        p = Path(d) / name
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        off = live["offsets"].get(name)
+        if off is None:
+            off = st.st_size if (first_run and st.st_mtime < cutoff) else 0
+        if st.st_size < off:  # truncated or replaced: re-read, entry ids stop duplicates
+            off = 0
+        if st.st_size == off:
+            live["offsets"][name] = off
+            continue
+        with open(p, "rb") as f:
+            f.seek(off)
+            while True:
+                pre.check()
+                line = f.readline()
+                if not line or not line.endswith(b"\n"):
+                    break  # partial last line stays unread until it is complete
+                off += len(line)
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("type") == "reconciled":
+                    for eid in rec.get("entry_ids") or []:
+                        live["call_ids"][eid] = rec.get("call_id")
+                    continue
+                if rec.get("type") != "item":
+                    continue
+                eid = rec.get("entry_id") or f"{name}:{off}"
+                if eid in seen:
+                    continue
+                seen.add(eid)
+                live["seen_ids"].append(eid)
+                kind, role = rec.get("kind"), rec.get("role")
+                side = "iris" if role == "assistant" else ("drayden (relayed by the call agent)" if kind == "relay" else "call system")
+                text, trunc = _clip(rec.get("text"), cap)
+                t = _mst_epoch(rec.get("time")) or now
+                new_turns.append({"key": "live:" + eid, "source": "live-capture", "file": name, "call_id": rec.get("call_id"),
+                                  "t": t, "time": _fmt(t), "side": side, "kind": kind, "text": text, "truncated": trunc})
+        live["offsets"][name] = off
+    if len(live["seen_ids"]) > SEEN_IDS_CAP:
+        live["seen_ids"] = live["seen_ids"][-SEEN_IDS_CAP:]
+    if len(live["call_ids"]) > SEEN_IDS_CAP:
+        live["call_ids"] = dict(list(live["call_ids"].items())[-SEEN_IDS_CAP:])
+    return new_turns
+
+
+def ingest_calls(work, cfg, pre, now, first_run):
+    d = cfg["paths"]["voice_calls_dir"]
+    calls = work["calls"]
+    try:
+        dm = os.stat(d).st_mtime_ns
+    except OSError:
+        return []
+    out, cap = [], cfg["window_max_chars_per_turn"]
+    cutoff = now - cfg["backfill_hours_on_first_run"] * 3600
+    try:
+        names = sorted(e.name for e in os.scandir(d) if e.is_file() and e.name.startswith("call-") and e.name.endswith(".json"))
+    except OSError:
+        return []
+    complete = True
+    for name in names:
+        pre.check()
+        p = Path(d) / name
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        sig = [st.st_mtime_ns, st.st_size]
+        if calls["seen"].get(name) == sig:
+            continue
+        if first_run and st.st_mtime < cutoff:
+            calls["seen"][name] = sig
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            complete = False  # being written; retry next beat
+            continue
+        cid = data.get("callId") or name[:-5]
+        for turn in data.get("turns") or []:
+            pre.check()
+            t = (turn.get("atMs") or data.get("startedAtMs") or now * 1000) / 1000.0
+            spk = turn.get("speaker")
+            text, trunc = _clip(turn.get("text"), cap)
+            out.append({"key": f"call:{cid}:{turn.get('id')}", "source": "voice-call-file", "file": name, "call_id": cid,
+                        "t": t, "time": _fmt(t), "side": "drayden" if spk == "user" else ("iris" if spk == "assistant" else str(spk)),
+                        "kind": "spoken", "text": text, "truncated": trunc})
+        calls["seen"][name] = sig
+    if complete:
+        calls["dir_mtime_ns"] = dm
+    return out
+
+
+def ingest_manifest(work, cfg, pre, first_run):
+    p = cfg["paths"]["manifest"]
+    m = work["manifest"]
+    try:
+        size = os.stat(p).st_size
+    except OSError:
+        return []
+    if first_run and not m.get("offset"):
+        m["offset"] = size
+        return []
+    off = m.get("offset", 0)
+    if size < off:
+        off = 0
+    out = []
+    with open(p, "rb") as f:
+        f.seek(off)
+        while True:
+            pre.check()
+            line = f.readline()
+            if not line or not line.endswith(b"\n"):
+                break
+            off += len(line)
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            out.append({k: r.get(k) for k in ("filename", "name", "kind", "bytes", "call_start", "sha256")})
+    m["offset"] = off
+    return out
+
+
+def ingest_summaries(work, cfg, pre):
+    """Re-read a summary file only when its size or mtime changed. Returns names that changed."""
+    changed, n = [], cfg["summary_excerpt_chars"]
+    for p in cfg["paths"]["summary_files"]:
+        pre.check()
+        key = str(p)
+        try:
+            st = os.stat(p)
+        except OSError:
+            if key in work["summaries"]:
+                work["summaries"][key]["missing"] = True
+            continue
+        old = work["summaries"].get(key)
+        if old and old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
+            continue
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            while True:
+                pre.check()
+                b = f.read(65536)
+                if not b:
+                    break
+                h.update(b)
+            if st.st_size <= FULL_SUMMARY_BYTES:
+                f.seek(0)
+                body, part = f.read().decode("utf-8", "replace"), "full"
+            elif p.name == "SUMMARIES.md":  # append-only: the newest block is at the end
+                f.seek(max(0, st.st_size - n * 2))
+                body = f.read().decode("utf-8", "replace")
+                i = body.rfind("\n## ", 0, max(0, len(body) - 1))
+                body = body[i + 1:] if i >= 0 and len(body) - i <= n * 2 else body[-n:]
+                part = "tail"
+            else:
+                f.seek(0)
+                body, part = f.read(n * 2).decode("utf-8", "replace")[:n], "head"
+        work["summaries"][key] = {"path": key, "name": p.name, "mtime_ns": st.st_mtime_ns, "size": st.st_size,
+                                  "modified": _fmt(st.st_mtime), "sha256": h.hexdigest(), "excerpt_part": part,
+                                  "excerpt": body, "missing": False}
+        changed.append(p.name)
+    return changed
+
+
+def merge_window(window, new_turns, cfg):
+    by_key = {t["key"]: t for t in window["turns"]}
+    for t in new_turns:
+        by_key.setdefault(t["key"], t)
+    turns = sorted(by_key.values(), key=lambda t: (t["t"], t["key"]), reverse=True)[: cfg["window_max_turns"]]
+    total, kept = 0, []
+    for t in turns:
+        total += len(t["text"])
+        if kept and total > cfg["window_max_total_chars"]:
+            break
+        kept.append(t)
+    window["turns"] = kept
+
+
+def nothing_new(state, cfg):
+    """Cheap stat-only check; True means an idle beat (no reads, no writes)."""
+    if not state.get("first_run_done"):
+        return False
+    P = cfg["paths"]
+    offs = state["live"]["offsets"]
+    for name in _live_files(P["live_capture_dir"]):
+        try:
+            if os.stat(Path(P["live_capture_dir"]) / name).st_size != offs.get(name):
+                return False
+        except OSError:
+            continue
+    try:
+        if os.stat(P["voice_calls_dir"]).st_mtime_ns != state["calls"]["dir_mtime_ns"]:
+            return False
+    except OSError:
+        pass
+    try:
+        if os.stat(P["manifest"]).st_size != state["manifest"]["offset"]:
+            return False
+    except OSError:
+        pass
+    for p in P["summary_files"]:
+        old = state["summaries"].get(str(p))
+        try:
+            st = os.stat(p)
+        except OSError:
+            if old and not old.get("missing"):
+                return False
+            continue
+        if not old or old.get("mtime_ns") != st.st_mtime_ns or old.get("size") != st.st_size:
+            return False
+    return True
+
+
+def beat(state, cfg, pre=None, now=None):
+    """One heartbeat. Returns (new_state or None if idle, stats). Raises Preempted (nothing committed)."""
+    pre = pre or NeverFrozen()
+    now = time.time() if now is None else now
+    pre.check()
+    if nothing_new(state, cfg):
+        return None, {"idle": True}
+    work = copy.deepcopy(state)
+    first = not work.get("first_run_done")
+    live = ingest_live(work, cfg, pre, now, first)
+    calls = ingest_calls(work, cfg, pre, now, first)
+    raw = ingest_manifest(work, cfg, pre, first)
+    summ = ingest_summaries(work, cfg, pre)
+    for t in live:
+        if not t.get("call_id"):
+            t["call_id"] = work["live"]["call_ids"].get(t["key"][5:])
+    merge_window(work["window"], live + calls, cfg)
+    if raw:
+        work["window"]["raw_transcripts"] = (list(reversed(raw)) + work["window"]["raw_transcripts"])[:RAW_POINTERS_CAP]
+    pre.check()  # last chance: the conversation still wins before anything is committed
+    if work == state:  # e.g. only a partial line arrived: nothing to commit, stay idle
+        return None, {"idle": True}
+    work["first_run_done"] = True
+    work["beats_committed"] = work.get("beats_committed", 0) + 1
+    work["committed_at"] = _fmt(now)
+    return work, {"idle": False, "live_turns": len(live), "call_turns": len(calls), "raw_pointers": len(raw),
+                  "summaries_changed": summ, "window_turns": len(work["window"]["turns"])}
+
+
+# ----------------------------------------------------------------- handoff point
+def build_snapshot(state, cfg):
+    w = state["window"]
+    return {"schema": SCHEMA, "generated_at": state.get("committed_at"), "beat": state.get("beats_committed"),
+            "not_wired": True,
+            "note": "Read-only perception window from the thinking box (v1 plumbing). Nothing reads this yet.",
+            "window_order": "newest first",
+            "counts": {"turns": len(w["turns"]), "summary_files": len(state["summaries"]), "raw_transcripts": len(w["raw_transcripts"])},
+            "turns": [{k: t[k] for k in ("time", "side", "kind", "source", "call_id", "text", "truncated")} for t in w["turns"]],
+            "summary_context": [{k: s.get(k) for k in ("name", "path", "modified", "size", "sha256", "excerpt_part", "excerpt", "missing")}
+                                for s in sorted(state["summaries"].values(), key=lambda s: s.get("mtime_ns") or 0, reverse=True)],
+            "raw_transcripts": w["raw_transcripts"]}
+
+
+def snapshot_path(cfg=None):
+    cfg = cfg or load_config()
+    return Path(cfg["paths"]["handoff_dir"]) / "perception_snapshot.json"
+
+
+def read_snapshot(path=None, max_age_seconds=None):
+    """Handoff point for a future turn loop. Returns the snapshot dict, or None if absent/unreadable/stale.
+    Read-only: never blocks, never writes, never starts anything."""
+    p = Path(path) if path else snapshot_path()
+    try:
+        st = p.stat()
+        if max_age_seconds is not None and time.time() - st.st_mtime > max_age_seconds:
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if d.get("schema") == SCHEMA else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def ping_turn(cfg=None):
+    """What a turn loop COULD call when a turn starts: touches run/TURN, which freezes the box at once."""
+    cfg = cfg or load_config()
+    p = Path(cfg["paths"]["run_dir"]) / "TURN"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a"):
+        os.utime(p, None)
+
+
+# ----------------------------------------------------------------- daemon
+def _logger(cfg):
+    log = logging.getLogger("thinking_box")
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        h.close()
+    d = Path(cfg["paths"]["log_dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    h = logging.handlers.RotatingFileHandler(d / "thinking_box.log", maxBytes=262144, backupCount=2, encoding="utf-8")
+    fmt = logging.Formatter("%(asctime)s MST | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    fmt.converter = lambda *a: datetime.now(MST).timetuple()
+    h.setFormatter(fmt)
+    log.addHandler(h)
+    return log
+
+
+class Box:
+    def __init__(self, cfg_path=None):
+        self.cfg_path = Path(cfg_path) if cfg_path else config_path()
+        self.cfg = load_config(self.cfg_path)
+        self._cfg_mtime = self._mtime()
+        self.log = _logger(self.cfg)
+        self.stop = threading.Event()
+        self.pre = Preemption(lambda: self.cfg, self.log)
+        self.state, src = load_state(self.cfg["paths"]["state_dir"])
+        self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
+
+    def _mtime(self):
+        try:
+            return os.stat(self.cfg_path).st_mtime_ns
+        except OSError:
+            return None
+
+    def reload(self):
+        m = self._mtime()
+        if m != self._cfg_mtime:
+            self._cfg_mtime = m
+            old = self.cfg
+            self.cfg = load_config(self.cfg_path)
+            if old["beats_per_minute"] != self.cfg["beats_per_minute"]:
+                self.log.info("BPM changed %s -> %s (heartbeat %.3fs)", old["beats_per_minute"],
+                              self.cfg["beats_per_minute"], self.cfg["heartbeat_seconds"])
+            self.log.info("config reloaded: bpm=%s heartbeat=%.3fs quiet=%ss poll=%ss enabled=%s",
+                          self.cfg["beats_per_minute"], self.cfg["heartbeat_seconds"], self.cfg["quiet_seconds_after_turn"],
+                          self.cfg["freeze_poll_seconds"], self.cfg["enabled"])
+            return old
+        return None
+
+    def _watch(self):
+        while not self.stop.is_set():
+            try:
+                self.pre.poll()
+            except Exception as e:  # never let the watcher die silently
+                self.log.error("watcher error: %r", e)
+            self.stop.wait(self.cfg["freeze_poll_seconds"])
+
+    def commit(self, new_state):
+        save_state(self.cfg["paths"]["state_dir"], new_state)
+        atomic_write_json(snapshot_path(self.cfg), build_snapshot(new_state, self.cfg))
+        self.state = new_state
+
+    def run(self):
+        self.pre.poll()  # baseline signatures: starting up is not a turn
+        t = threading.Thread(target=self._watch, name="freeze-watcher", daemon=True)
+        t.start()
+        self.log.info("START pid=%s bpm=%s heartbeat=%.3fs quiet=%ss poll=%ss", os.getpid(), self.cfg["beats_per_minute"],
+                      self.cfg["heartbeat_seconds"],
+                      self.cfg["quiet_seconds_after_turn"], self.cfg["freeze_poll_seconds"])
+        last_end = time.monotonic() - self.cfg["heartbeat_seconds"]  # first beat right away
+        deferred = False
+        while not self.stop.is_set():
+            self.reload()
+            if not self.cfg["enabled"]:
+                self.log.info("toggle is OFF: exiting")
+                break
+            now = time.monotonic()
+            due = last_end + self.cfg["heartbeat_seconds"]
+            if now >= due:
+                if self.pre.is_frozen():
+                    if not deferred:
+                        self.log.debug("beat deferred: frozen")
+                        deferred = True
+                else:
+                    deferred = False
+                    try:
+                        new, stats = beat(self.state, self.cfg, self.pre)
+                        if new is not None:
+                            self.commit(new)
+                            self.log.info("beat %s: %s", new["beats_committed"], json.dumps(stats))
+                        elif self.cfg["debug_log_idle_beats"]:
+                            self.log.debug("idle beat")
+                        last_end = time.monotonic()
+                    except Preempted as e:
+                        self.log.info("PREEMPTED beat aborted, nothing committed (%s)", e)
+                    except Exception as e:
+                        self.log.exception("beat error: %r", e)
+                        last_end = time.monotonic()
+                due = last_end + self.cfg["heartbeat_seconds"]
+            self.stop.wait(max(0.05, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))
+        self.stop.set()
+        t.join(timeout=5)
+        self.log.info("STOP pid=%s", os.getpid())
+
+
+def _pidfile(cfg):
+    return Path(cfg["paths"]["run_dir"]) / "thinking_box.pid"
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def _read_pid(cfg):
+    try:
+        return int(_pidfile(cfg).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_run():
+    import fcntl
+    cfg = load_config()
+    if not cfg["enabled"]:
+        print("thinking box is OFF (config/thinking_box.json enabled=false); not running", file=sys.stderr)
+        return 3
+    rd = Path(cfg["paths"]["run_dir"])
+    rd.mkdir(parents=True, exist_ok=True)
+    lockf = open(rd / "thinking_box.lock", "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another thinking box is already running", file=sys.stderr)
+        return 4
+    box = Box()
+    atomic_write_bytes(_pidfile(cfg), f"{os.getpid()}\n".encode())
+    signal.signal(signal.SIGTERM, lambda *a: box.stop.set())
+    signal.signal(signal.SIGINT, lambda *a: box.stop.set())
+    try:
+        box.run()
+    finally:
+        if _read_pid(cfg) == os.getpid():
+            _pidfile(cfg).unlink(missing_ok=True)
+    return 0
+
+
+def cmd_start():
+    cfg = load_config()
+    if not cfg["enabled"]:
+        print("thinking box is OFF (config/thinking_box.json enabled=false). Not started.")
+        return 3
+    pid = _read_pid(cfg)
+    if pid and _alive(pid):
+        print(f"already running, pid {pid}")
+        return 0
+    ld = Path(cfg["paths"]["log_dir"])
+    ld.mkdir(parents=True, exist_ok=True)
+    err = open(ld / "daemon.err", "ab")
+    p = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "run"], stdin=subprocess.DEVNULL,
+                         stdout=err, stderr=err, start_new_session=True, env=os.environ.copy())
+    for _ in range(50):
+        time.sleep(0.1)
+        if _read_pid(cfg) == p.pid:
+            print(f"started, pid {p.pid}")
+            return 0
+        if p.poll() is not None:
+            print(f"failed to start (exit {p.returncode}); see {ld / 'daemon.err'}")
+            return 1
+    print(f"started, pid {p.pid} (pid file not yet written)")
+    return 0
+
+
+def cmd_stop():
+    cfg = load_config()
+    pid = _read_pid(cfg)
+    if not pid or not _alive(pid):
+        _pidfile(cfg).unlink(missing_ok=True)
+        print("not running")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(100):
+        if not _alive(pid):
+            print(f"stopped pid {pid}")
+            return 0
+        time.sleep(0.1)
+    print(f"pid {pid} did not stop within 10 s")
+    return 1
+
+
+def cmd_status():
+    cfg = load_config()
+    pid = _read_pid(cfg)
+    st, src = load_state(cfg["paths"]["state_dir"])
+    print(json.dumps({"enabled": cfg["enabled"], "config": cfg["_config_file"], "running": bool(pid and _alive(pid)),
+                      "pid": pid if pid and _alive(pid) else None, "beats_per_minute": cfg["beats_per_minute"],
+                      "heartbeat_seconds": round(cfg["heartbeat_seconds"], 3), "quiet_seconds_after_turn": cfg["quiet_seconds_after_turn"],
+                      "freeze_sentinel": (Path(cfg["paths"]["run_dir"]) / "FREEZE").exists(),
+                      "state_file": src, "beats_committed": st.get("beats_committed"), "committed_at": st.get("committed_at"),
+                      "window_turns": len(st["window"]["turns"]), "snapshot": str(snapshot_path(cfg))}, indent=1))
+    return 0
+
+
+def cmd_bpm(arg=None, path=None):
+    """Show or set the heartbeat in beats per minute: bpm | bpm 66 | bpm +10 | bpm -10.
+    Writes only thinking_box.beats_per_minute in the config, atomically; a running box applies it
+    on its next beat without a restart. Clamped to 1..600."""
+    path = Path(path) if path else config_path()
+    cur = load_config(path)["beats_per_minute"]
+    if arg is None:
+        print(f"{cur:g} BPM ({60.0 / cur:.3f} s per beat)")
+        return 0
+    a = str(arg).strip()
+    try:
+        val = cur + float(a) if a[:1] in "+-" else float(a)
+    except ValueError:
+        print("usage: bpm [N | +N | -N]", file=sys.stderr)
+        return 2
+    if _num(val) is None:
+        print("usage: bpm [N | +N | -N]", file=sys.stderr)
+        return 2
+    new = clamp_bpm(val)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(f"cannot read {path}; not changed", file=sys.stderr)
+        return 1
+    blk = raw.setdefault("thinking_box", {})
+    blk["beats_per_minute"] = new
+    blk.pop("heartbeat_seconds", None)
+    atomic_write_json(path, raw)
+    cfg = load_config(path)
+    log = _logger(cfg)
+    log.info("BPM set by knob: %s -> %s%s", cur, new, " (clamped)" if new != round(val, 3) else "")
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        h.close()
+    print(f"{cur:g} -> {new:g} BPM ({60.0 / new:.3f} s per beat)" + (" (clamped to 1..600)" if new != round(val, 3) else ""))
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    cfg = None
+    if cmd == "run":
+        return cmd_run()
+    if cmd == "start":
+        return cmd_start()
+    if cmd == "stop":
+        return cmd_stop()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "bpm":
+        return cmd_bpm(argv[2] if len(argv) > 2 else None)
+    if cmd in ("freeze", "thaw", "ping"):
+        cfg = load_config()
+        s = Path(cfg["paths"]["run_dir"]) / "FREEZE"
+        s.parent.mkdir(parents=True, exist_ok=True)
+        if cmd == "freeze":
+            s.write_text(f"held {_fmt(time.time())}\n")
+        elif cmd == "thaw":
+            s.unlink(missing_ok=True)
+        else:
+            ping_turn(cfg)
+        print(cmd, "ok")
+        return 0
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|freeze|thaw|ping", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
