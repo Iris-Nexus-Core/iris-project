@@ -943,3 +943,37 @@ At Drayden's decision (chat, 7:18 PM), after side-by-side tests 1-3 all MATCHED 
   - The API accepted `reasoning_effort: none`.
   - The budget recorded 828 tokens this hour and $0.001149 today, with the breaker CLOSED.
 - **CPU:** about 2.0% of one core at 30 beats per second, with about 36 MB of memory.
+
+## 2026-11-24, 11:06 PM to 11:20 PM MST: summary write stamps, age-weighted triage, and the contemplation focus (built, then stopped)
+- Why: the first live THOUGHT (11:03 PM) worked from summaries written at 7:24 PM, so it described a stale state. Drayden asked at 11:06 PM for honest write times on every summary and for triage to weigh them.
+- New: core/write_stamp.py. It writes "Last written: YYYY-MM-DD HH:MM:SS MST" lines in real America/Phoenix time, at the moment of writing. A line marks one of three scopes: the whole file, part of a file, or one appended block. A "Section last written:" line marks a single section.
+- Writers changed (each backed up as *.backup-2026-11-24-2312-pre-stamps):
+  - core/hot_tables.py build: HOT_START line 2. The stamp counts toward the 13,000 B cap; a staged build came to 12,491 B, with the same collapse as before.
+  - core/hot_tables.py move-wwa: stamps the section it touched, plus a "partial" file stamp.
+  - core/closeout.py step 09 (where_we_are): stamps each head section, plus a "partial" file stamp. The tail is kept byte for byte, with no stamp added.
+  - core/closeout.py step 10 (present_shape): the stamp counts toward the 2,048 B cap.
+  - core/closeout.py appended SUMMARIES blocks (addenda, pointer): the new block only.
+  - core/closeout.py compare: now ignores stamp lines.
+  - core/archive_call.py summary and jobs/freshness-gate/relay_closeout.py (summary and topup): the new block only.
+  - ai-memory/build_digest.py: stamp under "# Built:".
+  - core/epicenter.py: line 2; the parser ignores it.
+  - jobs/continuity/memory_weight.py write_focus.
+- Unchanged and not written by any script: CLOSEOUT_NOTES.md (written by hand) and standing_goals.md (Drayden's file). Existing content was not stamped or backdated. SUMMARIES.md and raw transcripts were not edited.
+- core_gate.py: none of these are gated core files. `core_gate.py check` passed before and after the edits (7 hashes match).
+- Triage (jobs/thinking-box/triage.py):
+  - Each summary section is dated by its own stamp. Otherwise it uses the whole-file stamp. Otherwise it uses the file mtime, labeled "file mtime (no stamp)", or "section may be older" when the file carries only a partial stamp.
+  - Separate decay for turns and summaries.
+  - New knobs, with defaults: triage_turn_half_life_hours 6, triage_turn_age_floor 0.35, triage_summary_half_life_hours 2, triage_summary_age_floor 0.10, triage_supersede_min_terms 2, triage_supersede_factor 0.5. `tbox.py halflife [summary H|turn H]` changes them.
+  - Supersede rule: a summary section older than newer turns that share 2 or more thread terms is multiplied by 0.5 and ranks below each such scored turn.
+  - THOUGHT prompts now show each item's age, e.g. "(written 3.6 h ago)" or "(said 5 min ago)". Items dated by mtime are marked "by file date, may be older". The system prompt says older notes may be outdated.
+- Contemplation focus:
+  - 11:08 PM: Drayden asked for it. The parent stopped it at 11:10 PM: "this isn't where presence comes from." Model calls were switched off (`tbox.py model off`).
+  - The code stays built but idle: `tbox.py focus "<q>" --minutes M` / `focus clear`, run/FOCUS.json, and model_client.build_contemplation_messages.
+  - No focus was ever set on the live box, and no contemplation thought landed.
+  - Correction: two automatic THOUGHT calls ran on the old code, at 11:08:45 and 11:10:44 PM. They used old marked items, and the second was already in flight when the model was switched off.
+  - Correction: one new test called the real model client from my shell. It ran from 11:09 PM, until about 11:16 PM when the test was fixed. Tests now remove XAI_API_KEY in setUp. Details are in the report.
+- Tests:
+  - tests/test_thinking_box.py: 76 OK (mocks only).
+  - New tests/test_write_stamp.py: 7 OK.
+  - Official suite: 1,781 ran, 58 failed, 5 errors, 2 skipped. The failing set is the same as before (16 new tests).
+- Box restarted at 11:18 PM (pid 1735184). It runs at 1800 BPM, model_enabled false, about 2.3% CPU.
