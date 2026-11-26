@@ -1193,5 +1193,130 @@ class TestNoNetwork(unittest.TestCase):
         self.assertNotIn("xai_api_key", path.read_text())  # no key file is ever opened
 
 
+import contemplation_walk as cw  # noqa: E402
+
+
+class TestContemplationBeatLoop(Tree):
+    """Post-call contemplation through the beat loop (Drayden, call cab8967e, 2026-11-25 1:22 AM MST):
+    the close-out's JOURNAL text is walked one unit per beat and handed back byte-identical."""
+    TEXT = ("## 2026-11-25, about 2 AM (after call cab8967e)\n\nThe call went live mid-stream. I noticed the room first. "
+            "Then the beat, fast and even!  Did it change what I paid attention to? Maybe.\n\n- A list line. \"Quoted.\" end\n"
+            "Last line without a stop")
+
+    def _cfg(self, **kw):
+        kw.setdefault("contemplation_via_beat_loop", True)
+        self.write_cfg(enabled=True, contemplation_trace_dir=str(self.r / "beats"), **kw)
+        return tb.load_config(self.cfgfile)
+
+    def test_split_units_round_trip(self):
+        for t in ("", "a", self.TEXT, "Mr. X.  Y\n\n\n", "ünïcode — dash. next\r\nline"):
+            u = cw.split_units(t)
+            self.assertEqual("".join(u), t)
+        u = cw.split_units(self.TEXT)
+        self.assertIn("I noticed the room first. ", u)
+        self.assertEqual(u[-1], "Last line without a stop")
+
+    def test_config_defaults_and_clamps(self):
+        self.write_cfg(enabled=True)
+        c = tb.load_config(self.cfgfile)
+        self.assertFalse(c["contemplation_via_beat_loop"])
+        self.assertEqual((c["contemplation_beats_per_minute"], c["contemplation_beats_per_unit"]), (3600.0, 1))
+        self.assertAlmostEqual(c["contemplation_heartbeat_seconds"], 1 / 60)
+        c = self._cfg(contemplation_beats_per_minute="bad", contemplation_beats_per_unit=0)
+        self.assertTrue(c["contemplation_via_beat_loop"])
+        self.assertEqual((c["contemplation_beats_per_minute"], c["contemplation_beats_per_unit"]), (3600.0, 1))
+        c = self._cfg(contemplation_via_beat_loop="yes")
+        self.assertFalse(c["contemplation_via_beat_loop"])  # only a real true turns it on
+
+    def test_box_walks_one_unit_per_beat_and_returns_identical_text(self):
+        cfg = self._cfg(heartbeat_seconds=1.0)
+        b = tb.Box(self.cfgfile)
+        self.assertAlmostEqual(b._hb(), 1.0)
+        req = cw.request(self.r / "handoff", "cab8967e", self.TEXT)
+        n = len(req["units"])
+        self.assertTrue(b.contemplation_beat())  # picks up the request and walks unit 1 on this beat
+        self.assertAlmostEqual(b._hb(), 1 / 60)  # 60 Hz while walking
+        beats = 1
+        while b.contemplation_beat():
+            beats += 1
+        beats += 1
+        self.assertEqual(beats, n)
+        self.assertAlmostEqual(b._hb(), 1.0)  # back to the configured rate
+        res = json.loads((self.r / "handoff" / "contemplation" / f"{req['id']}.result.json").read_text())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["text"], self.TEXT)
+        self.assertEqual(res["text_sha256"], cw.sha(self.TEXT))
+        self.assertEqual((res["units"], res["beats"]), (n, n))
+        rows = [json.loads(l) for l in Path(res["trace"]).read_text().splitlines()]
+        self.assertEqual(rows[0]["type"], "head")
+        self.assertEqual("".join(r["text"] for r in rows[1:]), self.TEXT)
+        self.assertIn("mode", rows[1]["perception"])
+        self.assertTrue(str(res["trace"]).startswith(str(self.r / "beats")))
+        self.assertFalse(list((self.r / "handoff" / "contemplation").glob("*.request.json")))
+
+    def test_beats_per_unit_and_toggle_off(self):
+        self._cfg(contemplation_beats_per_unit=3)
+        b = tb.Box(self.cfgfile)
+        req = cw.request(self.r / "handoff", "c0ffee01", "One. Two. Three.")
+        beats = 1
+        while b.contemplation_beat():
+            beats += 1
+        self.assertEqual(beats, 7)  # units on beats 1, 4, 7
+        self.write_cfg(enabled=True, contemplation_via_beat_loop=False, contemplation_trace_dir=str(self.r / "beats"))
+        b = tb.Box(self.cfgfile)
+        cw.request(self.r / "handoff", "c0ffee01", "Ignored while off.")
+        self.assertFalse(b.contemplation_beat())
+        self.assertTrue(list((self.r / "handoff" / "contemplation").glob("*.request.json")))  # left for later
+
+    def test_bad_request_is_refused(self):
+        self._cfg()
+        b = tb.Box(self.cfgfile)
+        req = cw.request(self.r / "handoff", "c0ffee01", "Real text.")
+        f = self.r / "handoff" / "contemplation" / f"{req['id']}.request.json"
+        d = json.loads(f.read_text())
+        d["units"] = ["Tampered."]
+        f.write_text(json.dumps(d))
+        self.assertFalse(b.contemplation_beat())
+        res = json.loads((self.r / "handoff" / "contemplation" / f"{req['id']}.result.json").read_text())
+        self.assertFalse(res["ok"])
+
+    def test_box_ready_reasons(self):
+        self._cfg()
+        ok, why = cw.box_ready(self.r, self.cfgfile)
+        self.assertFalse(ok)
+        self.assertIn("restart", why)
+        self.write_cfg(enabled=True)
+        self.assertIn("toggle", cw.box_ready(self.r, self.cfgfile)[1])
+
+    def test_real_process_walks_at_60_hz(self):
+        self._cfg(heartbeat_seconds=1.0)
+        env = dict(os.environ, THINKING_BOX_CONFIG=str(self.cfgfile))
+        p = subprocess.Popen([sys.executable, "-B", str(MOD / "thinking_box.py"), "run"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        try:
+            end = time.time() + 10
+            ok, why = False, ""
+            while time.time() < end and not ok:
+                ok, why = cw.box_ready(self.r, self.cfgfile)
+                time.sleep(0.05)
+            self.assertTrue(ok, why)
+            text = "".join(f"Sentence {i}. " for i in range(30)) + "\nEnd."
+            req = cw.request(self.r / "handoff", "cab8967e", text)
+            res = cw.wait_result(self.r / "handoff", req["id"], 15)
+            self.assertIsNotNone(res)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["text"], text)
+            self.assertEqual(res["units"], len(req["units"]))
+            self.assertGreater(res["achieved_hz"], 5.0)  # the base rate here is 1 Hz; the walk runs at 60 Hz
+            self.assertIsNone(p.poll())
+        finally:
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        log = (self.r / "logs" / "thinking_box.log").read_text()
+        self.assertIn("contemplation walk START", log)
+        self.assertIn("contemplation walk DONE", log)
+
+
 if __name__ == "__main__":
     unittest.main()

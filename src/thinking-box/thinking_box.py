@@ -60,6 +60,7 @@ import budget as budget_mod  # noqa: E402  thinking budget: ready but unused (10
 import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
 import model_client  # noqa: E402  THOUGHT calls (10:58 PM MST); fires only when model_enabled
 import contemplation_walk as cwalk  # noqa: E402  post-call contemplation through the beat loop (2026-11-25 1:22 AM MST)
+import awareness_loop as aw  # noqa: E402  live awareness loop: anchor, one-hop drift, depth dives, decaying threads (2026-11-25 9:20 AM MST)
 import queue  # noqa: E402
 
 
@@ -136,6 +137,8 @@ DEFAULTS = {
     "contemplation_beats_per_minute": 3600.0,
     "contemplation_beats_per_unit": 1,
     "contemplation_trace_dir": str(AIM / "contemplation" / "beats"),
+    # live awareness loop (Drayden, call 9634dedb, 2026-11-25 9:18-9:20 AM MST); see awareness_loop.py. Off = unchanged box.
+    **aw.DEFAULTS,
 }
 BPM_MIN, BPM_MAX = 1.0, 36000.0  # raised from 3600 by Drayden 2026-11-25 1:12 AM MST (600 Hz test); was 600 before 2026-11-24 10:44 PM
 DEFAULT_BPM = 66.0
@@ -270,6 +273,7 @@ def load_config(path=None):
         cfg["contemplation_beats_per_unit"] = min(600, max(1, int(cfg["contemplation_beats_per_unit"])))
     except (TypeError, ValueError):
         cfg["contemplation_beats_per_unit"] = DEFAULTS["contemplation_beats_per_unit"]
+    cfg.update(aw.normalize(cfg))
     cfg["contemplation_trace_dir"] = str(_resolve(str(cfg["contemplation_trace_dir"] or DEFAULTS["contemplation_trace_dir"])))
     qms = _num(cfg["quiet_beat_budget_ms"])
     cfg["quiet_beat_budget_ms"] = min(1000.0, max(1.0, qms if qms is not None else DEFAULTS["quiet_beat_budget_ms"]))
@@ -1155,6 +1159,8 @@ class Box:
         self.focus, self._focus_sig, self._focus_next, self._focus_check = None, None, 0.0, 0.0
         self.walker = cwalk.Walker(self.cfg["paths"]["handoff_dir"], self.cfg["contemplation_trace_dir"], self.log)
         self._walk_tr, self._walk_tr_t = None, None
+        self.aware = aw.Awareness(triage_mod.tokens, Path(self.cfg["paths"]["state_dir"]) / "awareness.json", self.log)
+        self.aware.load()
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1235,7 +1241,7 @@ class Box:
     def write_capabilities(self):
         try:
             atomic_write_json(Path(self.cfg["paths"]["run_dir"]) / "capabilities.json",
-                              {"pid": os.getpid(), "features": [cwalk.CAPABILITY], "started": _fmt(time.time()),
+                              {"pid": os.getpid(), "features": [cwalk.CAPABILITY, "awareness_loop"], "started": _fmt(time.time()),
                                "note": "written at box start; the close-out driver hands the post-call contemplation to the "
                                        "beat loop only when this pid matches run/thinking_box.pid"})
         except Exception as e:
@@ -1516,6 +1522,12 @@ class Box:
                             self.contemplation_beat()
                         except Exception as e:
                             self.log.exception("contemplation walk error: %r", e)
+                        if self.cfg["awareness_loop_enabled"]:  # live awareness loop: cheap unless a step is due
+                            try:
+                                self.aware.tick(self.state["window"]["turns"], {k: self.cfg[k] for k in aw.DEFAULTS})
+                            except Exception as e:
+                                self.log.exception("awareness loop error: %r", e)
+                                self.cfg["awareness_loop_enabled"] = False  # off until the next config reload
                     due = last_full + self._hb()
                 # triage: full state only, after the file check, only when dirty (none while quiet)
                 if self.pre.mode == FULL:
@@ -1541,6 +1553,11 @@ class Box:
                 self.log.info("quiet-state progress persisted at stop")
             except Exception as e:
                 self.log.error("persist at stop failed: %r", e)
+        try:
+            if self.cfg.get("awareness_loop_enabled"):
+                self.aware.write(force=True)
+        except Exception as e:
+            self.log.error("awareness write at stop failed: %r", e)
         self.log.info("STOP pid=%s", os.getpid())
 
 

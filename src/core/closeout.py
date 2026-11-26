@@ -994,6 +994,21 @@ def cmd_run(a):
         r.state.update({k: old[k] for k in ("done", "raw_before", "log", "log_kind", "relay_start", "relay_end", "ended") if k in old})
         r.state["resumed_from"] = old.get("failed_step")
         r.state["done"] = [d for d in r.state["done"] if d != "preflight"]
+        # finish_preflight() only runs after relay_dump; on resume that step is skipped, so copy
+        # the already-resolved fields onto the Run (2026-11-25: resume of cab8967e hit AttributeError on self.log).
+        r.log = old.get("log")
+        r.log_kind = old.get("log_kind")
+        r.relay_start = old.get("relay_start")
+        r.relay_end = old.get("relay_end")
+        r.ended = old.get("ended")
+        r.gaps = list(old.get("gaps") or [])
+        r.warnings = list(old.get("warnings") or [])
+        r.results = dict(old.get("results") or {})
+        if r.log_kind == "partial":
+            g = f"official {r.log} is secured only as a PARTIAL snapshot"
+            if r.log and g not in r.gaps:
+                r.gaps.append(g)
+        r.ctx = {"CALL8": call8, "LOG": r.log or f"relay-{call8}"}
     return r.go()
 
 

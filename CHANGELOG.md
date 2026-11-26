@@ -1149,3 +1149,4 @@ A 50-second real-time test on that finished recording was started at about 12:37
 **Rollback.** Set `contemplation_via_beat_loop` false (hot-reloaded; close-out goes back to the old direct write at once), or restore the backups.
 
 **Takes effect.** The close-out side is live now. The box side starts working at the next thinking-box restart (`jobs/thinking-box/stop.sh` then `start.sh`, after the call). Until then, close-outs write the journal directly, exactly as before, with a "box restart needed" warning.
+

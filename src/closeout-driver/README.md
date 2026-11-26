@@ -83,3 +83,13 @@ The live event log (`jobs/closeout-driver/logs/events.jsonl`) is written only by
    - MATCH or CLOSE means the driver did the same thing.
    - DIFFER comes with a `.diff` file for that artifact.
 6. After 2 or 3 MATCH results, Drayden decides whether to set `enabled` to true. After that, step 3 becomes the real close-out and step 4 is dropped.
+
+## Step 12 through the thinking box's beat loop (2026-11-25, call cab8967e)
+
+The notes and the journal content are unchanged. When `config/thinking_box.json` `contemplation_via_beat_loop` is true and the running thinking box has announced the capability (`jobs/thinking-box/run/capabilities.json`), step 12 hands the filled JOURNAL text to the box. The box walks it one sentence or line per beat at 60 Hz and hands the identical text back (sha256-checked). The driver then appends that text exactly as before.
+
+In every other case the driver appends the same text directly and adds a **warning** (not a gap) that says why: toggle off, box not running, box started before the code existed, shadow run, timeout (30 s + 3x the expected walk), or mismatch.
+
+The step result in `state.json` names the route, and `state.json` `contemplation_walk` holds the walk summary. The per-beat trace is in `ai-memory/contemplation/beats/`.
+
+**No new hangup step.** The box just has to be running code from 2026-11-25 1:24 AM MST or later (one restart after the call).

@@ -200,3 +200,5 @@ continues, decay (half-life `awareness_half_life_seconds`) when it does not, and
 or live recognised word). State: `state/awareness.json`; log lines start `AWARENESS`. No model calls. Tests:
 `python3 -B test_awareness_loop.py`. Rollback: set the toggle false, or restore the `.backup-2026-11-25-0920-pre-anchor-drift`
 files and restart.
+Dive pacing (9:26 AM MST): cooldown 20 steps; `awareness_dive_term_memory_seconds` 300 (a term dives once per anchor or per
+300 s); `awareness_dive_path_novelty` true (no repeated first hop under one anchor; spent thin terms stay one hop).
