@@ -13,7 +13,10 @@ observations and HOT_OVERFLOW.md are only appended to (prefix hash checked after
   closeout.py compare --driver <run-dir> --manual <reviews/closeout-<call8>-<date>> [--manual-root DIR]
                                                            side-by-side diff of driver outputs vs a manual close-out
   closeout.py deps [--root DIR]                            dependency check (scripts, subcommands, markers); read-only
-  closeout.py template <call8>                             print a notes skeleton
+  closeout.py template <call8>                             print a notes skeleton (stdout); the latest solo-window
+                                                           notices go to stderr so the skeleton itself is unchanged
+  closeout.py solo-notices [--n 3] [--json]                latest solo contemplation window summaries (read-only;
+                                                           mechanical records from jobs/thinking-box/solo_window.py)
 
 Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d and CLOSEOUT_NOTES.md):
   00 preflight   toggle/mode, deps, live-call guard (refuses for real if the close-out buffer watcher or an app
@@ -35,6 +38,10 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
                  Drayden, call cab8967e, 2026-11-25 1:22 AM MST); the walked text must come back byte-identical and is
                  then appended exactly as before. Otherwise (toggle off, box down or old code, shadow run, timeout)
                  the same text is appended directly and a warning says why. Content is identical either way.
+                 Before writing the JOURNAL section, read `closeout.py solo-notices` (also printed to stderr by
+                 `template`): what the model-free solo window noticed since the last contemplation, so the
+                 language comes after the noticing (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST). Read-only;
+                 the driver's steps and the journal text are unchanged.
   13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
   14 warm        archive_call.py warm <log> (optional WARM section)
   15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
@@ -278,6 +285,27 @@ call {{CALL8}} / official {{LOG}} ... (one paragraph)
 === OVERFLOW: where_we_are.md > Open threads | replaced at close-out of {{CALL8}} ===
 (optional, repeatable: text moved verbatim to HOT_OVERFLOW.md before the trim)
 """
+
+
+def solo_notices(n=3, as_json=False, solo_dir=None):
+    """Latest solo-window summaries as text (or JSON). Read-only; never raises (returns a one-line note instead)."""
+    try:
+        mod_file = LIVE_ROOT / "jobs" / "thinking-box" / "solo_window.py"
+        job = str(mod_file.parent)
+        added = job not in sys.path
+        if added:
+            sys.path.insert(0, job)  # solo_window imports awareness_loop from its own folder
+        try:
+            spec = _ilu.spec_from_file_location("iris_solo_window", mod_file)
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            if added:
+                sys.path.remove(job)
+        rows = mod.latest_summaries(solo_dir, n)
+        return json.dumps(rows, ensure_ascii=False, indent=1) if as_json else mod.brief(rows)
+    except Exception as e:
+        return f"(solo-window notices unavailable: {type(e).__name__})"
 
 
 # ---------------------------------------------------------------- dependency check
@@ -1160,6 +1188,8 @@ def main(argv=None):
     c.add_argument("--manual-root"); c.add_argument("--out")
     d = sp.add_parser("deps"); d.add_argument("--root")
     t = sp.add_parser("template"); t.add_argument("call8")
+    so = sp.add_parser("solo-notices"); so.add_argument("--n", type=int, default=3); so.add_argument("--json", action="store_true")
+    so.add_argument("--dir")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "run":
@@ -1171,7 +1201,11 @@ def main(argv=None):
             print(json.dumps({"ok": not problems, "problems": problems, "notes": notes, "toggle_enabled": driver_enabled(),
                               "toggle_file": str(toggle_config_path())}))
             return 0 if not problems else 1
+        if a.cmd == "solo-notices":
+            print(solo_notices(max(1, a.n), a.json, a.dir))
+            return 0
         print(template(a.call8[:8]))
+        print("# " + solo_notices(3).replace("\n", "\n# "), file=sys.stderr)  # read before writing JOURNAL; stdout unchanged
         return 0
     except Refused as e:
         print(str(e.code), file=sys.stderr)
