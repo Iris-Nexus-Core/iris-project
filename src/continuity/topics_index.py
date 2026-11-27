@@ -13,7 +13,9 @@ Output: ai-memory/topics_index.json (cap 512 KB; refuses larger).
 
 Commands:
   topics_index.py build                 rebuild from the sources (manual entries are kept)
-  topics_index.py find <words> [-n 8]   ranked lookup; open the pointer before answering
+  topics_index.py find <words> [-n 8]   ranked lookup (memory_search.py when enabled;
+                                      set config/memory_search.json enabled=false to roll back);
+                                      open the pointer before answering
   topics_index.py add "<topic>" --gist "..." [--call call-...txt] [--pointer ...]   curated entry
   topics_index.py stats
 """
@@ -149,7 +151,8 @@ def build():
     return len(entries), n
 
 
-def find(q, n=8):
+def find_legacy(q, n=8):
+    """Original word-overlap finder (used when memory_search.json enabled=false)."""
     qw = set(words(q))
     scored = []
     for e in load().get("entries", []):
@@ -160,6 +163,18 @@ def find(q, n=8):
             scored.append((s, e.get("last_call") or "", e))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [e for _, _, e in scored[:n]]
+
+
+def find(q, n=8, now_call=None, now_time=None):
+    """Everyday recall lookup. BM25 memory_search when enabled; else word overlap."""
+    try:
+        import memory_search as ms
+        if ms.is_enabled():
+            hits = ms.find(q, n=n, now_call=now_call or ms.infer_now_call(), now_time=now_time)
+            return ms.as_topic_rows(hits)
+    except Exception:
+        pass
+    return find_legacy(q, n)
 
 
 def add(topic, gist, call=None, pointer=None):

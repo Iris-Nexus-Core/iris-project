@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "backend": "lexical_v1",
+  "k1": 1.5,
+  "b": 0.75,
+  "title_dup": 3,
+  "alts_dup": 2,
+  "note": "Everyday memory search installed 2026-11-27. Set enabled to false to roll back to the old topics_index word-overlap find. The previous topics_index.py is at jobs/continuity/topics_index.py.backup-2026-11-27-1452-pre-memory-search. The new engine is jobs/continuity/memory_search.py (also: python3 /workspace/iris/jobs/continuity/memory_search.py find ...).",
+  "rollback": {
+    "set_enabled_false": "Restores the previous overlap finder on topics_index.py find, with no other file changes.",
+    "backup": "/workspace/iris/jobs/continuity/topics_index.py.backup-2026-11-27-1452-pre-memory-search"
+  }
+}
