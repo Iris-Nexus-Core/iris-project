@@ -1,0 +1,43 @@
+# Epicenter buffer: usage (phase 1, box and relay only)
+
+Built: November 19, 2026, about 1:46 PM MST, at Drayden's go on voice call efafef42.
+Live wiring: November 19, 2026, about 2:38 PM MST, voice call 299d0f81 (Drayden approved open question 2, and Q9/Q6 wiring).
+Design: `ai-memory/design/Epicenter_Buffer_Design_2026-11-19.md`. Script: `/workspace/iris/epicenter.py` (standard library only, no network, no key). Tests: `tests/test_epicenter.py`.
+
+## What it is
+
+A small resident file, `ai-memory/hot/epicenter.md`, that holds the last 3 exchanges (6 entries, 2,048-byte cap, 280 characters per entry) and a focus header with four fields (topic, open, waiting, owed). The script copies, redacts, trims and anchors turn text. It never writes prose. Only Iris writes the focus header, and only when the focus changes. Depth is pointed to by id (`->cm29`) and never copied. An evicted entry leaves one pointer line, with no text, in `ai-memory/warm/epicenter_ledger.jsonl` (append-only, never loaded at call start).
+
+## The command each turn (box, during a call)
+
+During every call, at the start of handling each relayed turn, run this once. It commits my last reply, adds the new turn, evicts, writes the file atomically and prints the buffer. Writing and re-reading happen in one command:
+
+    python3 /workspace/iris/epicenter.py turn --call <call8> --in "<relayed text>" --prev-reply "<what I said last turn>"
+
+Add `--focus "topic | open | waiting | owed"` only when the focus changes (limits 80/120/120/80 characters; a field over its limit is refused, not trimmed). Use `--prev-state cut` if my last reply was cut off. Use `--speaker Other` for another person's turn, which is stored only as `Other (not stored)` with an anchor. On an interruption, follow design section 9 (center-point recovery): read the focus line for what Drayden was waiting on, restate only the last full Iris turn that was cut off, and go back to his thread.
+
+Other commands:
+
+- `reply --call <id> --text "..." [--state pending|spoken|cut]` stages my reply. A pending reply becomes spoken on the next turn.
+- `focus --call <id> --focus "a | b | c | d"` sets the header by itself.
+- `read [--call <id>]` prints the buffer if it is fresh. Exit code 1 means skipped, and the digest is the authority. It skips when the buffer is for a closed call (`last_call_closed.json` or a relay with `# Ended`), for another call, or was last updated more than 10 minutes ago. `--show` prints it anyway, flagged.
+- `turn --relay <relay or PC log>` ingests turns after the stored cursor from a file, opened read-only. Used for dry runs and a later PC sidecar. Fragments are merged with `post_interaction_capture.parse_turns`, which is imported unchanged. Tool, system and harness rows are skipped.
+- `init` writes a clean empty buffer. Do not run it on a live or useful buffer; it wipes the file. `close --call <call8>` stamps `state closed` and is in the close-out order, immediately before `build_digest.py`, which stays LAST.
+- `open --call <call8>` starts a live buffer for that call without adding a turn. It is idempotent if the buffer is already live for that call. A different call is ledger-pointed and replaced. Wired from the call-start-watcher notify path only when `epicenter_open_at_notify` is on (shipped OFF).
+- Close-out helper (shipped OFF): `python3 /workspace/iris/jobs/epicenter-lifecycle/close_and_snapshot.py <call8>` closes only a matching buffer and packages `snapshot_<call8>.txt`. A mismatch is recorded as a gap; the wrong buffer is not closed. See `/workspace/iris/reviews/midcall-helpers-2026-11-24/HOW_TO_ENABLE.md`.
+
+## Rules the script enforces
+
+- Atomic write (temp, fsync, `os.replace`), one `epicenter.md.prev`, and a lock file `.epicenter.md.lock`.
+- Trim: Drayden turns keep the first 60 and last 200 characters with ` [cut] `. Iris turns keep the first and last sentences. Over the byte cap, the oldest entries become `[see anchor]` first. The newest exchange is never cut below the 280-character rule.
+- Redaction at write time covers email addresses, SSN patterns, account and card numbers (9 or more digits, or an "account number ..." phrase), and passwords, passcodes and PINs.
+- Echo: a Drayden line matching an Iris line within 10 seconds is dropped. PC-format logs also go through `perception_flag.echo_lines`, imported unchanged.
+- Overlap: turns are ordered by start time, with log order breaking ties, and marked `overlap`. Merging never crosses a change of speaker.
+- Text only. No audio or voiceprints. Raw transcripts and relays are read-only. Nothing is mirrored per turn.
+
+## Still not wired (not approved)
+
+- Q4: the live voice loop and IrisCall do not use the buffer. That needs a separate discussion with Drayden.
+- Phase 2: no PC sidecar, and nothing on the PC.
+
+Wired 2026-11-19, about 2:38 PM MST, call 299d0f81: the call-start read plan in MEMORY_BOOTSTRAP.md loads `hot/epicenter.md` as the ANCHOR (2,048 B cap), side by side with HOT_START and the digest; `hot_tables.py` READ_PLAN agrees. `epicenter.py close --call <call8>` is in the close-out order, immediately before `build_digest.py`.

@@ -47,6 +47,10 @@ Usage:
   python3 call_start_watcher.py notify <call8>
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import fcntl
@@ -62,14 +66,14 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("America/Phoenix")
-JOB = Path("/workspace/iris/jobs/call-start-watcher")
+JOB = Path(f"{PROJECT_ROOT}/jobs/call-start-watcher")
 DEFAULT_CONFIG = JOB / "config.json"
 PID_FILE = JOB / "run" / "watcher.pid"
 STOP_FILE = JOB / "STOP"
 LOCK_FILE = JOB / "run" / "watcher.lock"
 LOG_FILE = JOB / "logs" / "watcher.log"
-START_BUFFER_SH = Path("/workspace/iris/jobs/closeout-buffer/start_buffer.sh")
-EPICENTER_PY = Path("/workspace/iris/epicenter.py")
+START_BUFFER_SH = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer/start_buffer.sh")
+EPICENTER_PY = Path(f"{PROJECT_ROOT}/core/epicenter.py")
 
 SESSION_RE = re.compile(r"^pc-(\d{8})-(\d{6})$")
 START_LINE_RE = re.compile(r"start\s+(pc-\d{8}-\d{6})\b")
@@ -108,9 +112,9 @@ def load_config(path: Path | None = None) -> dict:
             "/home/box/sand-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls",
         ],
         "drop_dir": str(JOB / "drop"),
-        "auto_root": "/workspace/iris/ai-memory/closeout-buffer/_auto",
-        "buffer_root": "/workspace/iris/ai-memory/closeout-buffer",
-        "snapshot_dir": "/workspace/iris/experiments/epicenter-snapshot-injection",
+        "auto_root": f"{PROJECT_ROOT}/ai-memory/closeout-buffer/_auto",
+        "buffer_root": f"{PROJECT_ROOT}/ai-memory/closeout-buffer",
+        "snapshot_dir": f"{PROJECT_ROOT}/experiments/epicenter-snapshot-injection",
         "start_buffer_cmd": [str(START_BUFFER_SH)],
         "typical_pipe_lag_seconds": 7,
         "match_window_before_seconds": 5,
