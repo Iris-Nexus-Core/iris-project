@@ -3,7 +3,6 @@
   "version": 1,
   "doc_path": "/workspace/iris/ai-memory/topics/Audio_Pipe_Maintenance_System.md",
   "alert_config": "/workspace/iris/config/audio_pipe_alert.json",
-
   "timing": {
     "reconnect_reset_seconds": 2.0,
     "reconnect_backoff_max_seconds": 60.0,
@@ -20,7 +19,6 @@
       "start_resend_min_interval_seconds": "Minimum gap between two sealed start commands. Read by the watchdog (cfg control_min_interval_seconds)."
     }
   },
-
   "enforced_in": {
     "reconnect_reset_seconds": "jobs/audio-enrich/audio_receiver.py (main loop: back = 2.0 after a session with packets)",
     "reconnect_backoff_max_seconds": "jobs/audio-enrich/audio_receiver.py (back = min(60.0, back * 2))",
@@ -30,7 +28,6 @@
     "red_seconds": "jobs/audio-enrich/pipe_watchdog.py (tick; reads this file)",
     "start_resend_min_interval_seconds": "jobs/audio-enrich/pipe_watchdog.py (send_start; reads this file)"
   },
-
   "components": [
     {
       "id": "pc_sender",
@@ -48,10 +45,10 @@
     },
     {
       "id": "pc_helper",
-      "role": "Always-on helper that listens for the sealed start command and launches start_features.bat only if no sender is running.",
+      "role": "Always-on helper that listens for sealed start/status commands and launches start_features.bat if no sender is running. Also owns local sender-process restart: if audio_features_pc.py dies while no STOP file and no Guest pause are set, it restarts the sender without waiting for a box command. That is the fix for the 2026-11-27 4:52 PM silent death.",
       "owner": "pipe_helper.py (PC)",
       "location": "pc/pipe_helper.py, pc/start_pipe_helper.bat, pc/install_pipe_helper.ps1, pc/INSTALL_PIPE_HELPER.md",
-      "state": "staged, not installed"
+      "state": "installed 2026-11-27 5:29 PM MST (task IrisAudioPipeHelper); pid-query fix copied at 5:33 PM; running after 5:34:33 PM restart"
     },
     {
       "id": "receiver",
@@ -82,27 +79,109 @@
       "state": "owned by Drayden; not changed by this system"
     }
   ],
-
   "recovery_actions": {
-    "reconnect_box_to_pc_link": {"owner": "receiver", "how": "main loop in audio_receiver.py; 2 s reset after a session with packets, doubling to 60 s on failed attempts", "not_owned_by": ["watchdog", "recognizer", "pc_helper"]},
-    "reconnect_recognizer_to_fanout": {"owner": "recognizer", "how": "stream_box.py re-dials 127.0.0.1:18795 every 0.5 s; local only", "not_owned_by": ["receiver", "watchdog"]},
-    "keepalive_box_end": {"owner": "receiver", "how": "websockets ping 20 s / timeout 60 s", "not_owned_by": ["watchdog"]},
-    "keepalive_pc_end": {"owner": "pc_door", "how": "websockets ping 20 s / timeout 60 s (staged)", "not_owned_by": ["pc_sender"]},
-    "request_pc_sender_start": {"owner": "watchdog", "how": "send_start() is the only sender of the sealed start command. Two triggers (call open with no audio; silence at pc_start_seconds) go through the same function and the same resend throttle", "not_owned_by": ["receiver", "recognizer", "chat_routine"]},
-    "launch_pc_sender": {"owner": "pc_helper", "how": "starts start_features.bat only if no sender process exists", "not_owned_by": ["watchdog", "pc_sender"]},
-    "reestablish_tunnel": {"owner": "pc_sender", "how": "tunnel retry with backoff and cloudflared restart inside audio_features_pc.py", "not_owned_by": ["pc_helper", "receiver"]},
-    "raise_and_resolve_red": {"owner": "watchdog", "how": "alerts/active/audio_pipe_*.json, alerts/alerts.log, alerts/status.json, alerts/call_open.txt", "not_owned_by": ["chat_routine"]},
-    "message_drayden_in_chat": {"owner": "chat_routine", "how": "reads alerts/status.json every 5 minutes", "not_owned_by": ["watchdog"]},
-    "restart_receiver_process": {"owner": "manual (Iris on Drayden's instruction)", "how": "no automatic restart exists, on purpose; a dead receiver shows up as RED", "not_owned_by": ["watchdog", "recognizer", "pc_helper"]},
-    "restart_recognizer_process": {"owner": "manual (Iris on Drayden's instruction)", "how": "no automatic restart exists, on purpose; the watchdog reports a recognizer that is down", "not_owned_by": ["watchdog", "receiver"]}
+    "reconnect_box_to_pc_link": {
+      "owner": "receiver",
+      "how": "main loop in audio_receiver.py; 2 s reset after a session with packets, doubling to 60 s on failed attempts",
+      "not_owned_by": [
+        "watchdog",
+        "recognizer",
+        "pc_helper"
+      ]
+    },
+    "reconnect_recognizer_to_fanout": {
+      "owner": "recognizer",
+      "how": "stream_box.py re-dials 127.0.0.1:18795 every 0.5 s; local only",
+      "not_owned_by": [
+        "receiver",
+        "watchdog"
+      ]
+    },
+    "keepalive_box_end": {
+      "owner": "receiver",
+      "how": "websockets ping 20 s / timeout 60 s",
+      "not_owned_by": [
+        "watchdog"
+      ]
+    },
+    "keepalive_pc_end": {
+      "owner": "pc_door",
+      "how": "websockets ping 20 s / timeout 60 s (staged)",
+      "not_owned_by": [
+        "pc_sender"
+      ]
+    },
+    "request_pc_sender_start": {
+      "owner": "watchdog",
+      "how": "send_start() is the only sender of the sealed start command. Two triggers (call open with no audio; silence at pc_start_seconds) go through the same function and the same resend throttle",
+      "not_owned_by": [
+        "receiver",
+        "recognizer",
+        "chat_routine"
+      ]
+    },
+    "launch_pc_sender": {
+      "owner": "pc_helper",
+      "how": "starts start_features.bat only if no sender process exists (sealed start command, or local supervisor)",
+      "not_owned_by": [
+        "watchdog",
+        "pc_sender"
+      ]
+    },
+    "reestablish_tunnel": {
+      "owner": "pc_sender",
+      "how": "tunnel retry with backoff and cloudflared restart inside audio_features_pc.py",
+      "not_owned_by": [
+        "pc_helper",
+        "receiver"
+      ]
+    },
+    "raise_and_resolve_red": {
+      "owner": "watchdog",
+      "how": "alerts/active/audio_pipe_*.json, alerts/alerts.log, alerts/status.json, alerts/call_open.txt",
+      "not_owned_by": [
+        "chat_routine"
+      ]
+    },
+    "message_drayden_in_chat": {
+      "owner": "chat_routine",
+      "how": "reads alerts/status.json every 5 minutes",
+      "not_owned_by": [
+        "watchdog"
+      ]
+    },
+    "restart_receiver_process": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart exists, on purpose; a dead receiver shows up as RED",
+      "not_owned_by": [
+        "watchdog",
+        "recognizer",
+        "pc_helper"
+      ]
+    },
+    "restart_recognizer_process": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart exists, on purpose; the watchdog reports a recognizer that is down",
+      "not_owned_by": [
+        "watchdog",
+        "receiver"
+      ]
+    },
+    "restart_sender_on_silent_death": {
+      "owner": "pc_helper",
+      "how": "local supervisor in pipe_helper.py: if audio_features_pc.py is gone, and no STOP and no Guest pause, start start_features.bat. Does not wait for a box start command. Will not start a second copy if a process listing already shows a sender, or if the listing itself failed.",
+      "not_owned_by": [
+        "watchdog",
+        "receiver",
+        "pc_sender"
+      ]
+    }
   },
-
   "overlap_audit": {
-    "audited": "2026-11-27 about 5:15 PM MST",
+    "audited": "2026-11-27 about 5:25 PM MST (updated after the 4:52 PM silent-death incident)",
     "result": "No second restart loop, cron entry, or other watchdog was found. Documented overlaps are listed in the doc (section 5). Nothing was deleted; nothing needed disabling except the duplicated timing keys, which were renamed with an underscore in config/audio_pipe_alert.json.",
     "routines": "Routines are not readable from the box. Only the chat routine audio-pipe-red-flag-alert is known. Drayden should check that no other routine messages about audio-pipe drops or starts/stops the receiver or recognizer."
   },
-
   "diagnostics": {
     "_label": "TEMPORARY, read-only diagnostic taps for use during migration off the PC pipe. They are not lasting architecture and must not be extended. Nothing in the recovery path depends on the PC-side taps. Two box-side taps are ALSO read by the watchdog as live-call evidence (see watchdog_input); replace that signal before removing them.",
     "sunset_note": "remove after migration off the PC pipe",
@@ -146,7 +225,6 @@
       "sunset_note": "remove after migration off the PC pipe"
     }
   },
-
   "routine_contract": {
     "routine": "audio-pipe-red-flag-alert",
     "owner": "Drayden",
