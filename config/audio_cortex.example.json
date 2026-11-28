@@ -1,0 +1,24 @@
+{
+  "_doc": "Audio cortex source selector and browser-capture settings. Created 2026-11-27 about 6:20 PM MST (America/Phoenix) at Drayden's direction on voice call 7af6abd8. Exactly ONE source is active: pc_pipe (live today, receiver fan-out 18795), browser (staged, this config keeps it OFF), owned_app (future, not implemented). The browser source never publishes on 18795; its sibling fan-out is fanout_port and is only opened when route_to_recognizer is true. Docs: ai-memory/topics/Audio_Cortex_Browser_Capture.md. Code: jobs/audio-cortex/.",
+  "version": 1,
+  "active_source": "pc_pipe",
+  "guest_config": "/workspace/iris/config/thinking_box.json",
+  "sources": {
+    "pc_pipe": {"recognizer_port": 18795, "owner": "receiver (audio_receiver.py)", "state": "live"},
+    "browser": {"recognizer_port": 18796, "owner": "browser_ingest.py", "state": "staged, off"},
+    "owned_app": {"recognizer_port": null, "owner": "none yet", "state": "not implemented"}
+  },
+  "browser_capture": {
+    "enabled": false,
+    "listen_host": "127.0.0.1",
+    "listen_port": 18797,
+    "route_to_recognizer": false,
+    "fanout_port": 18796,
+    "echo_cancellation_default": true,
+    "allow_echo_cancel_off": true,
+    "aec_off_also_disables_ns_agc": true,
+    "ticket_ttl_seconds": 21600,
+    "ring_seconds": 30.0,
+    "max_msg_samples": 1600
+  }
+}
