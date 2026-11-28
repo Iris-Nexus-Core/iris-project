@@ -165,9 +165,21 @@ def start_beats(p):
     state.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
     stop, pidf, logf = state / "BEATS_STOP", state / "beats_from_fan.pid", logs / "beats_from_fan.log"
-    py = enrich / ".venv" / "bin" / "python"
-    if not py.is_file():
-        py = Path(sys.executable)
+    # 2026-11-28 (Drayden 10:39 AM): the interpreter lives in the non-dot folder venv-keep (a box refresh wipes dot-named
+    # caches such as .venv). NEVER fall back to the system python: refuse, and let the audio supervisor's venv_guard
+    # rebuild it from the pinned requirements and raise the alert.
+    py = enrich / "venv-keep" / "bin" / "python"
+    chk = None
+    if py.is_file():
+        try:
+            chk = subprocess.run([str(py), "-B", "-c", "import numpy"], capture_output=True, timeout=30).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            chk = 1
+    if chk != 0:
+        class Refused:
+            returncode = 1
+            stdout = f"refused: {py} missing or cannot import numpy; audio supervisor venv_guard rebuilds it (no system-python fallback)"
+        return Refused
     out = open(logf, "a", encoding="utf-8")
     proc = subprocess.Popen(
         [str(py), "-B", str(enrich / "beats_from_fan.py"), "run", "--stop-file", str(stop)],
