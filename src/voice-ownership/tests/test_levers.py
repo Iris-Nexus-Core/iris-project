@@ -1,4 +1,4 @@
-import sys, unittest
+import json, sys, tempfile, unittest
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -83,6 +83,107 @@ class T(unittest.TestCase):
         self.assertEqual(pk.payload[-1], {"role": "user", "content": "hello"})
         pk = L.build_packet("hello", lev(), SRC)
         self.assertTrue(pk.payload.endswith("hello")); self.assertIn("present_shape", pk.dropped)
+
+
+    def test_total_cap_always_includes_where_we_are_in_source_order(self):
+        """Under a binding cap, where_we_are is kept (head / source order)
+        and locked slices are never trimmed; lower-flex items may shrink."""
+        l = lev()
+        l["total_cap_tokens"] = 800
+        l["pinned_notes"]["cap_tokens"] = 400
+        l["recent_words_tokens"] = 400
+        l["active_turn_extras"]["where_we_are"]["cap_tokens"] = 400
+        src = dict(SRC)
+        src["pinned"] = "# PINNED\n# Built\n\n" + "\n".join(f"- pinned line {i} " + "x " * 80 for i in range(30))
+        src["where_we_are"] = "## WHERE\n### Next call\n- next item stays first\n### Open threads\n" + "\n".join(
+            f"- thread {i} " + "y " * 40 for i in range(20))
+        report = {}
+        pk = L.apply_levers(l, src, report=report)
+        names = [p.name for p in pk]
+        self.assertEqual(names[:2], ["identity_core", "guardrails"])
+        self.assertIn("where_we_are", names)
+        w = next(p for p in pk if p.name == "where_we_are")
+        self.assertTrue(w.text.startswith("## WHERE"))
+        self.assertIn("- next item stays first", w.text)
+        g = next(p for p in pk if p.name == "guardrails")
+        self.assertEqual(g.text, GUARD)
+        self.assertFalse(g.truncated)
+        self.assertTrue(g.load_time)
+        lt = sum(p.tokens for p in pk if p.load_time)
+        self.assertLessEqual(sum(p.tokens for p in pk if not p.load_time), max(0, 800 - lt))
+        self.assertNotIn("where_we_are", report.get("dropped_for_cap", []))
+
+    def test_where_we_are_reserve_trims_pinned_keeps_recent_and_locked(self):
+        """Pinned (TRIM_FOR_WWA) shrinks so recent_turns stay and where_we_are is present."""
+        l = lev()
+        l["total_cap_tokens"] = 900
+        l["pinned_notes"]["cap_tokens"] = 600
+        l["recent_words_tokens"] = 200
+        l["active_turn_extras"]["epicenter"]["cap_tokens"] = 80
+        l["active_turn_extras"]["where_we_are"]["cap_tokens"] = 250
+        src = dict(SRC)
+        src["pinned"] = "# PINNED\n# Built\n\n" + "\n".join(f"- pinned line {i} " + "x " * 60 for i in range(40))
+        src["recent_turns"] = REC
+        src["where_we_are"] = "## WHERE\n### Next call\n- keep-me-head\n" + "\n".join(
+            f"- later {i} " + "z " * 30 for i in range(20))
+        report = {}
+        before_sizes = {p.name: p.tokens for p in L.per_turn_sections(l, src)}
+        pk = L.apply_levers(l, src, report=report)
+        names = [p.name for p in pk]
+        self.assertIn("where_we_are", names)
+        self.assertIn("recent_turns", names)
+        self.assertEqual(next(p for p in pk if p.name == "guardrails").text, GUARD)
+        w = next(p for p in pk if p.name == "where_we_are")
+        self.assertIn("- keep-me-head", w.text)
+        lt = sum(p.tokens for p in pk if p.load_time)
+        self.assertLessEqual(sum(p.tokens for p in pk if not p.load_time), max(0, 900 - lt))
+        if "pinned" in names:
+            self.assertLessEqual(next(p for p in pk if p.name == "pinned").tokens, before_sizes["pinned"])
+        trimmed_names = [t["name"] for t in report.get("trimmed_to_fit", [])]
+        dropped = report.get("dropped_for_cap", [])
+        self.assertTrue("pinned" in trimmed_names or "pinned" in dropped or "pinned" not in names)
+
+    def test_monitor_logs_sizes_and_flags_trim(self):
+        l = lev()
+        l["total_cap_tokens"] = 900
+        l["pinned_notes"]["cap_tokens"] = 600
+        l["recent_words_tokens"] = 200
+        l["active_turn_extras"]["where_we_are"]["cap_tokens"] = 250
+        src = dict(SRC)
+        src["pinned"] = "# PINNED\n# Built\n\n" + "\n".join(f"- pinned line {i} " + "x " * 60 for i in range(40))
+        src["where_we_are"] = "## WHERE\n### Next call\n- keep-me-head\n" + "\n".join(
+            f"- later {i} " + "z " * 30 for i in range(20))
+        with tempfile.TemporaryDirectory() as td:
+            mon = Path(td) / "wwa.jsonl"
+            al = Path(td) / "alerts.log"
+            pk = L.build_packet("hello", l, src, monitor=False)
+            rec = L.record_wwa_monitor(pk, pk.meta.get("cap_report") or {}, l["total_cap_tokens"],
+                                       monitor_path=mon, alerts_path=al)
+            self.assertTrue(mon.is_file())
+            row = json.loads(mon.read_text().splitlines()[-1])
+            self.assertTrue(row["where_we_are_included"])
+            self.assertEqual(row["packet_tokens"], pk.est_tokens)
+            self.assertEqual(row["cap"], 900)
+            self.assertLessEqual(row["packet_tokens"], 900)
+            self.assertIn("where_we_are_tokens", row)
+            self.assertTrue(row["under_cap"])
+            if rec["flags"]:
+                self.assertIn("trimmed_other", rec["flags"])
+                self.assertTrue(al.is_file())
+                alert = json.loads(al.read_text().splitlines()[-1])
+                self.assertEqual(alert["event"], "FLAG")
+                self.assertEqual(alert["id"], "where_we_are_monitor")
+            mon2 = Path(td) / "wwa2.jsonl"
+            import os
+            os.environ["IRIS_WWA_MONITOR_PATH"] = str(mon2)
+            os.environ["IRIS_WWA_ALERTS_PATH"] = str(Path(td) / "alerts2.log")
+            try:
+                pk2 = L.build_packet("hello", l, src, monitor=True)
+            finally:
+                os.environ.pop("IRIS_WWA_MONITOR_PATH", None)
+                os.environ.pop("IRIS_WWA_ALERTS_PATH", None)
+            self.assertTrue(mon2.is_file())
+            self.assertIn("wwa_monitor", pk2.meta)
 
 
 if __name__ == "__main__":
