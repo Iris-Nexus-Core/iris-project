@@ -38,6 +38,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import os
 import re
@@ -970,6 +971,21 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
     return result
 
 
+
+def _box_keepalive_tick():
+    """Start missing Iris daemons; respects stop files. Does not touch pull/recognizer."""
+    try:
+        path = Path("/workspace/iris/jobs/box-keepalive/ensure_daemons.py")
+        if not path.is_file():
+            return
+        env = dict(os.environ)
+        env["BOX_KEEPALIVE_SOURCE"] = "pipe-watchdog"
+        subprocess.Popen([sys.executable, "-B", str(path), "once"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    except Exception:
+        pass
+
+
 def run_loop(cfg, stop=None):
     state = load_state(cfg)
     append_watch_log(cfg, time.time(), f"watchdog start enabled={cfg.get('enabled')} poll={cfg.get('poll_seconds')}s")
@@ -981,6 +997,7 @@ def run_loop(cfg, stop=None):
             tick(cfg, state, lookup_outage=True)
         except Exception as e:
             append_watch_log(cfg, time.time(), f"tick error: {type(e).__name__}: {e}")
+        _box_keepalive_tick()
         time.sleep(float(cfg.get("poll_seconds") or 2))
 
 
