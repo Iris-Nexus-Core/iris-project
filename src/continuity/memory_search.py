@@ -1042,6 +1042,218 @@ def previous_call(now_call: str, all_calls: list[str]) -> str | None:
     return prior[-1] if prior else None
 
 
+
+# --------------- prior turns and earlier-call context (phase 2) ---------------
+
+LINE_RE = re.compile(
+    r"^(20\d{2}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} [AP]M) MST\s+(You|Bot):\s*(.*)$"
+)
+OTHER_SPEAKER_RE = re.compile(r"^\s*(Guest|PersonB|PersonC|Pilot)\s*:", re.I)
+# Words that usually mark a mid-call interruption, status update, or audio glitch
+# rather than the topic the speaker wants to return to.
+META_CONTEXT_WORDS = {
+    "audio", "interrupt", "interrupted", "interruption", "lag", "clip", "clipped",
+    "cutting", "cutoff", "buffer", "hello", "logging", "watcher", "status",
+    "approval", "card", "resend", "resending", "mic", "stream", "opus",
+    "preempt", "preemption",
+}
+META_STEMS = {stem(w) for w in META_CONTEXT_WORDS}
+PRIOR_TURNS = 12
+PRIOR_STEM_CAP = 24
+PREV_CALLS_FALLBACK = 3
+
+
+def _raw_call_path(name: str) -> Path | None:
+    if not name:
+        return None
+    raw = cc.TRANSCRIPTS / "raw"
+    pth = raw / name
+    if pth.exists() and not _is_audio(pth):
+        return pth
+    return None
+
+
+def _load_turns(call_name: str) -> list[tuple]:
+    """Spoken text turns from a call-*.txt log. No audio files are read."""
+    path = _raw_call_path(call_name)
+    if not path:
+        return []
+    out = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for ln in text.splitlines():
+        if ln.startswith("#"):
+            continue
+        m = LINE_RE.match(ln)
+        if not m:
+            continue
+        who, body = m.group(2), (m.group(3) or "").strip()
+        if not body or OTHER_SPEAKER_RE.match(body):
+            continue
+        try:
+            when = parse_now(m.group(1))
+        except Exception:
+            continue
+        out.append((when, who, body))
+    return out
+
+
+def _dedupe_playback(turns: list[tuple]) -> list[tuple]:
+    """Drop a You-line that is just the Bot line played back on the microphone."""
+    kept = []
+    for when, who, body in turns:
+        if who == "You" and kept:
+            prev_t, prev_who, prev_body = kept[-1]
+            if prev_who == "Bot" and abs((when - prev_t).total_seconds()) <= 8:
+                a, b = _norm(body), _norm(prev_body)
+                if a and (a in b or b in a):
+                    continue
+        kept.append((when, who, body))
+    return kept
+
+
+def _is_meta_or_event(text: str, event: set[str]) -> bool:
+    st = set(content_stems(text))
+    if not st:
+        return True
+    if event and (st & event):
+        return True
+    if st & META_STEMS and (len(st & META_STEMS) / max(len(st), 1) >= 0.3 or len(st) <= 6):
+        return True
+    if re.search(r"\bhello\?\b", text or "", re.I):
+        return True
+    return False
+
+
+def _drop_trailing_event(turns: list[tuple], event: set[str]) -> list[tuple]:
+    """Strip a trailing interruption/update cluster so 'this' can resolve earlier."""
+    if not turns:
+        return turns
+    i = len(turns)
+    while i > 0 and _is_meta_or_event(turns[i - 1][2], event):
+        i -= 1
+    if 0 < i < len(turns):
+        return turns[:i]
+    if i == 0:
+        return []
+    return turns
+
+
+def _calls_on_disk_up_to(now_call: str) -> list[str]:
+    raw = cc.TRANSCRIPTS / "raw"
+    names = []
+    if raw.exists():
+        for pth in raw.glob("call-*.txt"):
+            if any(s in pth.name for s in (".partial", ".prev", "variant")):
+                continue
+            if CALL_RE.search(pth.name) and not _is_audio(pth):
+                names.append(pth.name)
+    if now_call and now_call not in names:
+        names.append(now_call)
+    key = call_sort_key(now_call) if now_call else ("9999", 99)
+    names = [n for n in names if call_sort_key(n) <= key]
+    return sorted(set(names), key=call_sort_key)
+
+
+def prior_turn_context(query: str, now_call: str | None, now_time) -> str:
+    """Content words from prior turns, used to resolve 'this' / 'that' / 'where were we'.
+
+    Uses the current call first, skipping a trailing interruption or 'update' cluster.
+    If that leaves too little, walks earlier call logs newest-first (up to three),
+    plus the previous call's intent line. Never reads turns at or after now_time,
+    and never reads a later call than now_call.
+    """
+    if not now_call:
+        return ""
+    now = parse_now(now_time)
+    event = event_stems(query)
+    if re.search(r"\bbefore\b|\bprior to\b", query or "", re.I) is None:
+        # still skip generic trailing meta, but don't treat every event stem as a wall
+        event = event  # keep; harmless if empty
+    def turns_before(name, until):
+        rows = _dedupe_playback(_load_turns(name))
+        return [r for r in rows if r[0] < until and len(r[2]) >= 8]
+
+    core = _drop_trailing_event(turns_before(now_call, now), event)
+    blobs = [r[2] for r in core[-PRIOR_TURNS:]]
+
+    def stem_count(parts: list[str]) -> int:
+        return len({s for s in content_stems(" ".join(parts)) if s not in META_STEMS})
+
+    if stem_count(blobs) < 6:
+        earlier = _calls_on_disk_up_to(now_call)
+        earlier = [c for c in earlier if c != now_call]
+        # newest first
+        for name in reversed(earlier[-PREV_CALLS_FALLBACK:]):
+            # completed earlier call: take its last topical turns
+            end = parse_now("2099-01-01 12:00:00 PM")
+            rows = _drop_trailing_event(turns_before(name, end), event)
+            extra = [r[2] for r in rows[-PRIOR_TURNS:]]
+            blobs = extra + blobs
+            meta = (load_call_meta() or {}).get(name) or {}
+            if meta.get("intent"):
+                blobs.append(meta["intent"])
+            for lead in (meta.get("decisions") or [])[:3]:
+                blobs.append(lead)
+            if stem_count(blobs) >= 6:
+                break
+
+    if re.search(r"\bbefore\b|\bprior to\b", query or "", re.I):
+        mid_turns = _drop_trailing_event(turns_before(now_call, now - timedelta(minutes=3)), event)
+        mid = [r[2] for r in mid_turns[-PRIOR_TURNS:]]
+        if mid:
+            blobs = mid + blobs
+
+    ev = event_stems(query) | META_STEMS
+    # Keep original words (not stems) so alias phrases like "presence window"
+    # and "context map" can still fire in expand_query.
+    words = []
+    seen = set()
+    for blob in blobs:
+        for w in raw_tokens(blob):
+            if w in STOP or len(w) <= 1:
+                continue
+            if stem(w) in ev:
+                continue
+            if w in seen:
+                continue
+            seen.add(w)
+            words.append(w)
+            if len(words) >= PRIOR_STEM_CAP:
+                break
+        if len(words) >= PRIOR_STEM_CAP:
+            break
+    return " ".join(words)
+
+
+def calls_back(name: str, now_call: str, ordered: list[str]) -> int | None:
+    """How many completed calls sit between this row and the current call (0 = this call).
+
+    Later calls than now_call are ignored (no looking into the future).
+    """
+    if not name or not now_call or not CALL_RE.search(name):
+        return None
+    if not name.endswith(".txt"):
+        m = CALL_RE.search(name)
+        if m:
+            name = f"call-{m.group(1)}-{m.group(2)}.txt"
+    if call_sort_key(name) > call_sort_key(now_call):
+        return None
+    if name == now_call:
+        return 0
+    if now_call in ordered and name in ordered:
+        return ordered.index(now_call) - ordered.index(name)
+    # fall back to position among names up to now
+    upto = [c for c in ordered if call_sort_key(c) <= call_sort_key(now_call)]
+    if name not in upto:
+        upto = sorted(set(upto + [name, now_call]), key=call_sort_key)
+    if now_call not in upto or name not in upto:
+        return None
+    return upto.index(now_call) - upto.index(name)
+
+
 def rank(
     query: str,
     docs: list[dict] | None = None,
@@ -1062,45 +1274,59 @@ def rank(
     flags = time_flags(query)
     thin = flags["thin"]
     lexical = query
+    prior_stems = ""
     if thin:
         lexical = ANCHOR_RE.sub(" ", query)
         lexical = RESUME_RE.sub(" ", lexical)
+        prior_stems = prior_turn_context(query, now_call, now_time)
+        if prior_stems:
+            lexical = (lexical + " " + prior_stems).strip()
     expanded = expand_query(lexical)
     q_tokens = content_stems(expanded)
     raw_scores = index.scores(q_tokens)
     peak = max(raw_scores) if raw_scores else 0.0
     scale = peak if peak else 1.0
     call_meta = load_call_meta()
+    has_prior = thin and len([s for s in content_stems(prior_stems) if s]) >= 2
 
     all_calls = collect_calls(docs)
+    # Include on-disk call logs so recency can see earlier calls even if a
+    # catalog row has no call stamp.
+    for n in _calls_on_disk_up_to(now_call or ""):
+        if n not in all_calls:
+            all_calls.append(n)
+    all_calls = sorted(set(all_calls), key=call_sort_key)
     prev = previous_call(now_call, all_calls) if now_call else None
-    recent = last_n_calls(now_call, all_calls, n=3) if now_call else []
+    recent = last_n_calls(now_call, all_calls, n=8) if now_call else []
     now_date = call_date(now_call) if now_call else now.date()
     now_key = call_sort_key(now_call) if now_call else None
+    ordered_upto = [c for c in all_calls if now_call and call_sort_key(c) <= call_sort_key(now_call)]
 
     def recency_of(calls: set[str]) -> float:
-        """1.0 = this call, 0.7 = previous call, 0.45 = earlier today, 0.25 = last 3 calls."""
+        """Decay across earlier calls, not only within the current one.
+
+        1.0 = this call; about 0.65 one call back; still some weight ~8 calls back.
+        Later calls than now_call contribute nothing.
+        """
         if not now_call:
             return 0.0
-        keys = []
+        best = None
         for c in calls:
             if not CALL_RE.search(c):
                 continue
-            name = c if c.endswith(".txt") else c
-            keys.append((name, call_sort_key(name), call_date(name)))
-        if not keys:
+            name = c if str(c).endswith(".txt") else (
+                f"call-{CALL_RE.search(c).group(1)}-{CALL_RE.search(c).group(2)}.txt"
+            )
+            back = calls_back(name, now_call, ordered_upto or all_calls)
+            if back is None or back < 0:
+                continue
+            if best is None or back < best:
+                best = back
+        if best is None:
             return 0.0
-        r = 0.0
-        for name, key, d in keys:
-            if name == now_call or key == now_key:
-                r = max(r, 1.0)
-            elif prev and name == prev:
-                r = max(r, 0.70)
-            elif d == now_date and now_key and key < now_key:
-                r = max(r, 0.45)
-            elif name in recent:
-                r = max(r, 0.25)
-        return r
+        if best > 10:
+            return 0.0
+        return 1.0 / (1.0 + 0.55 * best)
 
     ranked = []
     for d, s in zip(docs, raw_scores):
@@ -1120,12 +1346,30 @@ def rank(
             score += 0.30 * scale
         if flags["earlier_in_call"] and rec >= 1.0:
             score += 0.40 * scale
-        # Thin "where were we" asks: recency and the last few calls are the main signal.
-        # Prefer topic / context-map rows from those calls over standing file headings.
+        # Thin "where were we" asks.
+        # If prior turns resolved a subject, BM25 on that subject leads, and
+        # recency across recent earlier calls is only a tie-break.
+        # If there is still no subject, recency across the last several calls leads.
         if thin and now_call:
-            score = 0.15 * score + rec * scale
-            if rec >= 0.45 and d.get("area") in {"topics", "context_map"}:
-                score += 0.20 * scale
+            if has_prior:
+                score = score + 0.22 * scale * rec
+                if rec >= 0.5 and d.get("area") in {"topics", "context_map"}:
+                    score += 0.08 * scale
+                # If prior turns named a two-word phrase that is also in the
+                # title, that is the resolved "this" and should outrank a
+                # same-call row that only shares recency.
+                pw = raw_tokens(prior_stems)
+                tw = raw_tokens(d.get("title") or "")
+                if len(pw) >= 2 and len(tw) >= 2:
+                    pbi = {" ".join(pw[i:i+2]) for i in range(len(pw)-1)}
+                    tbi = {" ".join(tw[i:i+2]) for i in range(len(tw)-1)}
+                    hit = pbi & tbi
+                    if hit:
+                        score += 0.40 * scale * min(len(hit), 2)
+            else:
+                score = 0.15 * score + rec * scale
+                if rec >= 0.45 and d.get("area") in {"topics", "context_map"}:
+                    score += 0.20 * scale
             # Exclusive to this call ranks above a row that merely also lists it.
             if rec >= 1.0 and calls and all(
                 (c == now_call or call_sort_key(c) == now_key or not CALL_RE.search(c))

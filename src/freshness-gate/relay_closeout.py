@@ -129,6 +129,13 @@ def summaries_text():
 
 
 def append(block):
+    """Append one block; the NEW block gets a write stamp under its '## ' header (older blocks are never touched)."""
+    ws = ac._write_stamp()
+    lines = block.split("\n")
+    k = next((i for i, l in enumerate(lines) if l.startswith("## ")), None)
+    if k is not None:
+        lines.insert(k + 1, ws.block_stamp("jobs/freshness-gate/relay_closeout.py", prefix="- "))
+        block = "\n".join(lines)
     ac.SUMMARIES.parent.mkdir(parents=True, exist_ok=True)
     with open(ac.SUMMARIES, "a", encoding="utf-8") as f:
         f.write(block)

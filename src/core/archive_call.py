@@ -71,6 +71,17 @@ STAMP_RE = re.compile(rb"^(\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} [AP]M \w+)\s+(?
 REQUIRED = ["Intent", "Decisions", "Open threads", "Feel of the call", "Side conversations", "Personal/contentious"]
 
 
+def _write_stamp():
+    """core/write_stamp.py, found next to this script's tree (stamps: real MST time at write, never backdated)."""
+    import importlib.util as _u
+    for _d in Path(__file__).resolve().parents:
+        _f = _d / "core" / "write_stamp.py"
+        if _f.is_file():
+            _s = _u.spec_from_file_location("iris_write_stamp", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+            return _m
+    raise ImportError("core/write_stamp.py not found")
+
+
 def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -248,7 +259,8 @@ def summary(name, src):
         raise SystemExit(f"REFUSED: summary missing fields: {', '.join(missing)} (see: template)")
     block = (f"\n## {name} | {r['call_start']} to {r['call_end']}\n"
              f"- Source: transcripts/{r['filename']} | sha256 {r['sha256']} | {r['bytes']} bytes | {r['kind']}\n"
-             f"- Summary appended: {now()}\n\n{text}\n\n---\n")
+             f"- Summary appended: {now()}\n"
+             f"{_write_stamp().block_stamp('core/archive_call.py summary', prefix='- ')}\n\n{text}\n\n---\n")
     SUMMARIES.parent.mkdir(parents=True, exist_ok=True)
     with open(SUMMARIES, "a", encoding="utf-8") as f:
         f.write(block)

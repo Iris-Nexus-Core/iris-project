@@ -40,8 +40,11 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
                  the same text is appended directly and a warning says why. Content is identical either way.
                  Before writing the JOURNAL section, read `closeout.py solo-notices` (also printed to stderr by
                  `template`): what the model-free solo window noticed since the last contemplation, so the
-                 language comes after the noticing (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST). Read-only;
-                 the driver's steps and the journal text are unchanged.
+                 language comes after the noticing (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST). Read-only.
+                 Every JOURNAL entry must end with its own open question that arose from that call, not a repeat
+                 (Drayden, 2026-11-28, t3005u). The last real line must be 'Open question: ...' or
+                 '**Open question for next time.** ...'; the driver refuses otherwise, so the solo window has a
+                 fresh seed.
   13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
   14 warm        archive_call.py warm <log> (optional WARM section)
   15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
@@ -346,6 +349,32 @@ def fill(text: str, ctx: dict) -> str:
     return text
 
 
+# Keep in sync with jobs/thinking-box/solo_window.py OPEN_RE
+OPEN_QUESTION_RE = re.compile(r"^\s*\**\s*open questions?(?: for (?:next time|later|tomorrow))?\s*[:.]\s*\**\s*(.+)$", re.I)
+
+
+def journal_closing_question(text):
+    """The question text if the last real journal line is a non-empty Open question; else None.
+
+    Blank lines and '# ' comments are ignored; '## ' headings count as real lines and are not questions.
+    """
+    for ln in reversed((text or "").splitlines()):
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#") and not s.startswith("##"):
+            continue
+        m = OPEN_QUESTION_RE.match(s)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+        return None
+    return None
+
+
+def journal_ends_with_open_question(text):
+    return bool(journal_closing_question(text))
+
+
 def template(call8):
     return f"""call: {call8}
 log: auto
@@ -382,6 +411,11 @@ ended: auto
 call {{CALL8}} / official {{LOG}} ... (one paragraph)
 === JOURNAL ===
 ## date, about time (after call {{CALL8}})
+# Required: end this entry with its own open question that arose from this call, not a repeat of an earlier one.
+# The last line must be a genuine question, in one of these forms so the solo window can pick it as a seed:
+#   Open question: ...
+#   **Open question for next time.** ...
+Open question:
 === OBSERVATIONS ===
 (optional) ## {{STAMP}} — ... for call {{CALL8}}
 === OVERFLOW: where_we_are.md > Open threads | replaced at close-out of {{CALL8}} ===
@@ -675,6 +709,10 @@ class Run:
         missing = [s for s in REQUIRED_SECTIONS if not secs.get(s, "").strip()]
         if missing:
             raise Refused("REFUSED: notes missing sections: " + ", ".join(missing))
+        if not journal_ends_with_open_question(secs.get("JOURNAL", "")):
+            raise Refused("REFUSED: notes section JOURNAL must end with its own open question "
+                          "(a genuine question that arose from this call, not a repeat). "
+                          "Use a last line like 'Open question: ...' or '**Open question for next time.** ...'")
         lacking = [k for k in REQUIRED_FIELDS if k.lower() not in secs["SUMMARY"].lower()]
         if lacking:
             raise Refused("REFUSED: SUMMARY lacks fields: " + ", ".join(lacking))
@@ -808,6 +846,9 @@ class Run:
         txt = self.secs.get("JOURNAL", "").strip()
         if not txt:
             raise Refused("notes section JOURNAL empty")
+        if not journal_ends_with_open_question(txt):
+            raise Refused("notes section JOURNAL must end with its own open question "
+                          "(a genuine question that arose from this call, not a repeat)")
         if not self.p("journal").is_file():
             raise Refused(f"missing {REL['journal']}")
         self.step_backup("journal", ["journal"])

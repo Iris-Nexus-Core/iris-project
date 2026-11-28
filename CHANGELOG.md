@@ -1,5 +1,13 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 2:30 PM MST: cortex phase 1 rewritten as Qwen3-4B only (Drayden, call ed23df2e; decision made 11:45 AM MST, call 8f602fd3)
+
+Drayden chose by intuition to start phase 1 with Qwen in the after-processor and skip the embeddings-only baseline ("I just want to start with the thing that I assume is going to be the more powerful thing"; if Qwen proves wrong, run the embeddings baseline then). At 11:45:53 AM Iris said she would update the design doc; it was updated now.
+
+- **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.2: phase 1 is Qwen3-4B-Instruct-2507 only (already downloaded); the embeddings-only phase is dropped (kept in reserve as the fallback), no duplicate build. Added the dated decision record with his quoted reasoning. The after-processor runs after calls or when no call is live (measured 52.1-322.0 s per turn, too slow for live). Shadow hook: normal and enriched packages built side by side and both logged; only the normal package goes to the frontier model. No-API / local-only is a current-phase decision only. The 12-ID cap with reason codes stays a proposal pending Drayden. Prior version: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1`. OneDrive mirror overwritten. `/workspace/opentrain` is a symlink to `/workspace/iris`, so there is no separate opentrain copy.
+- **Config and live flags.** `context_cortex/cortex_config.json` untouched: `shadow_enabled_live` false, `use_for_live_packets` false. No packager, supervisor, audio or identity file was edited.
+- **Backup.** `CHANGELOG.md.backup-20261128-1430-pre-cortex-qwen-phase1`. Nothing deleted.
+
 ## 2026-11-28, about 12:02 PM MST: close-out of call 8f602fd3 (relay-only)
 
 Voice call 8f602fd3 (app 10:54:54 AM–hung-up 11:51:21 AM MST, ~56.45 min, 329 app turns). Close-out ran through `core/closeout.py` (driver-120000). SUMMARIES is relay-only; no official PC log was staged or secured. Epicenter closed copy saved at hang-up (`hot/epicenter_closed/8f602fd3_2026-11-28-115123.md`). Close-out buffer GAP.
