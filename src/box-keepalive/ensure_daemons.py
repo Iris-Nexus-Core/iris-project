@@ -4,7 +4,7 @@
 Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
 path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
 
-Targets: voice_monitor, epicenter_daemon, call_start_watcher, beats_from_fan.
+Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan.
 Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
 
 Usage:
@@ -36,6 +36,7 @@ def paths():
         "iris": iris,
         "voice_monitor": vm,
         "epicenter": iris / "jobs" / "epicenter-daemon",
+        "rolling_follower": iris / "jobs" / "rolling-follower",
         "watcher": iris / "jobs" / "call-start-watcher",
         "enrich": enrich,
     }
@@ -61,6 +62,7 @@ def stop_files_for(p):
     return {
         "voice_monitor": [],
         "epicenter_daemon": [p["epicenter"] / "state" / "DAEMON_STOP"],
+        "rolling_follower": [p["rolling_follower"] / "state" / "DAEMON_STOP"],
         "call_start_watcher": [p["watcher"] / "STOP"],
         "beats_from_fan": [enrich / "state" / "BEATS_STOP", *guest, *helper],
     }
@@ -140,6 +142,13 @@ def start_epicenter(p):
         cwd=str(p["epicenter"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
     )
 
+def start_rolling_follower(p):
+    return subprocess.run(
+        [sys.executable, "-B", str(p["rolling_follower"] / "rolling_follower.py"), "start"],
+        cwd=str(p["rolling_follower"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
 
 def start_watcher(p):
     # start.sh unlinks STOP; the caller must already have refused if STOP exists.
@@ -182,6 +191,9 @@ def specs(p=None):
         {"name": "epicenter_daemon", "pid_files": [p["epicenter"] / "state" / "daemon.pid"],
          "cmdline": "epicenter_daemon.py run", "stop_files": stops["epicenter_daemon"],
          "start": lambda: start_epicenter(p)},
+        {"name": "rolling_follower", "pid_files": [p["rolling_follower"] / "state" / "daemon.pid"],
+         "cmdline": "rolling_follower.py run", "stop_files": stops["rolling_follower"],
+         "start": lambda: start_rolling_follower(p)},
         {"name": "call_start_watcher", "pid_files": [p["watcher"] / "run" / "watcher.pid"],
          "cmdline": "call_start_watcher.py run", "stop_files": stops["call_start_watcher"],
          "start": lambda: start_watcher(p)},
