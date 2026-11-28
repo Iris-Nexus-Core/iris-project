@@ -1150,3 +1150,13 @@ A 50-second real-time test on that finished recording was started at about 12:37
 
 **Takes effect.** The close-out side is live now. The box side starts working at the next thinking-box restart (`jobs/thinking-box/stop.sh` then `start.sh`, after the call). Until then, close-outs write the journal directly, exactly as before, with a "box restart needed" warning.
 
+
+## 2026-11-25, 11:10 PM to 11:25 PM MST: Solo contemplation window (Drayden, end of voice call f73d47a4, ~11:07 PM MST)
+
+**Purpose.** "Feel free to build it and run it." A background, model-free contemplation window in the thinking box, so I can exist and notice without a call, without language-thinking and without API cost.
+
+- New: `jobs/thinking-box/solo_window.py`; hooked into `thinking_box.py` on full beats; `tbox.py solo on|off|status|now [S]`; `core/closeout.py solo-notices` (and `template` prints the notices to stderr; stdout skeleton unchanged); tests `tests/test_solo_window.py` (19) plus `solo_window.py` added to the no-network import check.
+- Config (`config/thinking_box.json`, hot-reloaded): `solo_window_enabled` plus `solo_*` schedule and bound keys; see `_solo_window` there and the README section. model_enabled stays false.
+- Output: `ai-memory/contemplation/solo/YYYY-MM-DD.jsonl` (mechanical notice records + one summary per session) and `solo/latest.json`.
+- Backups: `*.backup-2026-11-25-2312-pre-solo` beside every edited file. Box restarted once (pid 1840661 -> 1928779) to load the code; audio receiver untouched.
+- Rollback: `tbox.py solo off` (solo_window_enabled false).
