@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import math
 import re
 import sys
@@ -1570,18 +1571,41 @@ def main(argv=None) -> int:
     return 0
 
 
+def _hot_cache_two_pass_enabled() -> bool:
+    """Conversation/transcript path only. Fact lookups do not use this. Revert with HOT_CACHE_TWO_PASS=0 or two_pass.json enabled=false."""
+    env = os.environ.get("HOT_CACHE_TWO_PASS")
+    if env == "0":
+        return False
+    if env == "1":
+        return True
+    cfg = PROJECT_ROOT / "hot_cache" / "two_pass.json"
+    if cfg.is_file():
+        try:
+            return bool(json.loads(cfg.read_text(encoding="utf-8")).get("enabled", True))
+        except (OSError, json.JSONDecodeError):
+            return True
+    return True
+
+
 def hot_cache_first(q: str, n: int = 5) -> str:
     """Recall-first (2026-11-28): full verbatim call transcripts from the hot cache come BEFORE the summary/index hits.
+    Conversation path uses two-pass search (find2) when enabled; fact find()/rank() is unchanged.
     Never raises; returns '' when the cache is missing or has no hit."""
     try:
         import subprocess
         hc = PROJECT_ROOT / "hot_cache" / "hot_cache.py"
         if not hc.is_file():
             return ""
-        cp = subprocess.run([sys.executable, str(hc), "recall", "-n", str(n), *q.split()], capture_output=True, text=True, timeout=20)
+        two = _hot_cache_two_pass_enabled()
+        cmd = [sys.executable, str(hc), "find2" if two else "recall", "-n", str(n), *q.split()]
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if not cp.stdout.strip():
             return ""
-        return ("== HOT CACHE: full transcripts, verbatim (searched first; exact search: hot_cache/hc find <words>; "
+        if two:
+            hint = "two-pass: hot_cache/hc find2 <topic>; exact AND: hot_cache/hc find --one-pass <words>"
+        else:
+            hint = "exact search: hot_cache/hc find --one-pass <words>; two-pass disabled"
+        return ("== HOT CACHE: full transcripts, verbatim (searched first; " + hint + "; "
                 "context: hot_cache/hc show <id> -g <regex>) ==\n" + cp.stdout + "== index/summary hits ==\n")
     except Exception:
         return ""
