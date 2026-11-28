@@ -216,8 +216,10 @@ def _levers_module():
 def build_shadow_packet(user_text: str, query_text: str | None = None, sources: dict | None = None,
                         levers: dict | None = None, segdir: Path | None = None) -> tuple[object, dict]:
     """Deterministic packet + fast-lane section. The fast lane is reserved off the total cap first, so the
-    packet stays within total_cap_tokens; lower-priority per-turn sections drop to make room, as the levers
-    packager already does. Returns (PackagedContext, report)."""
+    packet stays within total_cap_tokens. The levers packager always keeps where_we_are (source-order head)
+    and trims TRIM_FOR_WWA (pinned first) if needed; locked load-time slices are never touched.
+    build_packet is called with monitor=False so flags go only into this report / shadow_turns.jsonl.
+    Returns (PackagedContext, report)."""
     t0 = time.perf_counter()
     lv = _levers_module()
     base = levers or lv.baseline()
@@ -230,7 +232,7 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
     lev2 = copy.deepcopy(base)
     # reserve the fast lane and the message itself, so the whole packet (message included) stays within the cap
     lev2["total_cap_tokens"] = max(0, cap - fl_tok - est_tokens(user_text))
-    pkt = lv.build_packet(user_text, levers=lev2, sources=sources)
+    pkt = lv.build_packet(user_text, levers=lev2, sources=sources, monitor=False)
     pieces = list(pkt.pieces)
     if fl_text:
         n_lt = sum(1 for p in pieces if p.load_time)
@@ -264,7 +266,8 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
         "monitor": {"where_we_are_present": "where_we_are" in secs,
                     "where_we_are_tokens": secs.get("where_we_are", {}).get("tokens", 0),
                     "where_we_are_source_tokens": est_tokens(wwa_src),
-                    "within_cap": total <= cap, "guardrails_ok": g_ok, "flags": flags},
+                    "within_cap": total <= cap, "guardrails_ok": g_ok, "flags": flags,
+                    "cap_report": pkt.meta.get("cap_report") or {}},
         "fast_lane": fl.summary() | {"section_tokens": fl_tok},
         "timing_ms": {"fast_lane": round((t1 - t0) * 1000, 2), "package": round((t2 - t1) * 1000, 2),
                       "total": round((t2 - t0) * 1000, 2)},
