@@ -51,6 +51,9 @@ STOP_FILE = HERE / "HELPER_STOP"
 SENDER_STOP = HERE / "STOP"
 SUPERVISE_INTERVAL_S = 5.0
 SUPERVISE_RETRY_S = 15.0
+# 2026-11-27 ~7:10 PM MST: the PC audio sender (audio_features_pc.py) is RETIRED; the browser capture page is the source.
+# Supervision is off so nothing restarts it. To bring the old pipe back: set True (and remove the STOP file).
+SENDER_SUPERVISION = False
 
 
 def iso():
@@ -264,6 +267,7 @@ def supervise_loop(stop=None, state=None, start_fn=None, pids_query=None, here=N
 def status_obj(extra=None):
     pids, ok = sender_pids_query()
     d = {
+        "sender_retired": not SENDER_SUPERVISION,
         "running": bool(pids),
         "pids": pids,
         "pid_query_ok": ok,
@@ -276,12 +280,18 @@ def status_obj(extra=None):
     return d
 
 
+DUTIES = None
+
+
 def handle_cmd(token, obj, start_fn=None):
     cmd = obj.get("cmd")
     if obj.get("type") != "cmd" or cmd not in pipe_control.CMDS:
         return None
     extra = {"reply_to": obj.get("nonce"), "cmd": cmd}
-    if cmd == "start":
+    if cmd in ("start", "call_end") and not SENDER_SUPERVISION and DUTIES is not None and start_fn is None:
+        DUTIES.on_cmd(cmd)          # call open / end drives the capture-page duties; the old sender is not started
+        extra["cortex"] = DUTIES.watch["call_open"]
+    elif cmd == "start":
         result = (start_fn or start_sender)()
         extra.update(result)
         log("start command: " + json.dumps({k: result[k] for k in result if k != "pids"}))
@@ -295,22 +305,32 @@ def handle_cmd(token, obj, start_fn=None):
 
 
 def listen_loop(token, stop=None):
-    url = f"{pipe_control.NTFY_BASE}/{pipe_control.topic(token)}/json"
+    # since=20s on every (re)connect: a message sent while a connection was being (re)established is not lost;
+    # repeats are dropped by nonce (2026-11-27: the first connection after a start once missed messages for ~2 min).
+    url = f"{pipe_control.NTFY_BASE}/{pipe_control.topic(token)}/json?since=20s"
+    seen = []
     log("helper listening for sealed start/status commands")
     state = {}
-    threading.Thread(
-        target=supervise_loop,
-        kwargs={"stop": stop, "state": state},
-        name="sender-supervisor",
-        daemon=True,
-    ).start()
+    if SENDER_SUPERVISION:
+        threading.Thread(
+            target=supervise_loop,
+            kwargs={"stop": stop, "state": state},
+            name="sender-supervisor",
+            daemon=True,
+        ).start()
+    else:
+        log("sender supervision OFF (audio_features_pc.py retired 2026-11-27)")
+    import cortex_duties  # noqa: E402
+    global DUTIES
+    DUTIES = cortex_duties.Duties()
+    threading.Thread(target=DUTIES.loop, kwargs={"stop_file": stop}, name="cortex-duties", daemon=True).start()
     while True:
         if stop is not None and Path(stop).exists():
             log("stop file seen; exiting")
             return
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/x-ndjson"})
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=45) as r:
                 for raw in r:
                     if stop is not None and Path(stop).exists():
                         log("stop file seen; exiting")
@@ -328,6 +348,12 @@ def listen_loop(token, stop=None):
                     if not obj:
                         continue
                     if obj.get("type") == "cmd":
+                        n = obj.get("nonce")
+                        if n and n in seen:
+                            continue
+                        if n:
+                            seen.append(n)
+                            del seen[:-50]
                         handle_cmd(token, obj)
         except Exception as e:
             log(f"listen loop error: {type(e).__name__}; retry in 5 s")
