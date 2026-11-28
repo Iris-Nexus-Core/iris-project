@@ -29,7 +29,7 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
   06 close-flag  archive_call.py close-flag <log> --call-id <call8> --ended <relay end>
   07 wins        Wins_and_Misses_Log.md append
   08 overflow    hot_tables.py overflow add <section> (optional OVERFLOW sections; verbatim, before any trim)
-  09 where_we_are  head replaced up to '### Design decisions' (tail kept byte for byte)
+  09 where_we_are  the whole file is rewritten from the notes (live items only; no Design decisions / Philosophical tail)
   10 present_shape (<= 2,048 B)
   11 recap       LAST_CALL_RECAP in core/hot_tables.py (syntax and value verified)
   12 journal     contemplation/journal.md append. With config/thinking_box.json contemplation_via_beat_loop true and a
@@ -126,6 +126,12 @@ WWA_MARKER = "### Design decisions"
 # 11:20 PM MST). where_we_are.md carries one pointer line instead; the close-out driver adds it and moves any guardrail
 # sentence a head accidentally restates to HOT_OVERFLOW.md (verbatim, with a warning) so it is never silently re-inserted.
 GUARD_POINTER = "Guardrails and Guest's consent: ai-memory/GUARDRAILS.md (locked, load-time)."
+LAYER_POINTER = "Standing talk preferences and philosophical threads: IDENTITY_CORE.md Layer 2 / Layer 3 (load-time)."
+# Legacy tail headings. They no longer belong in where_we_are.md (Drayden, call 36357d6c, 11:22 PM MST,
+# 2026-11-27): preferences live in IDENTITY_CORE Layer 2, philosophical threads in Layer 3. The driver
+# rewrites the whole file and moves any leftover section to HOT_OVERFLOW.md. The marker is optional;
+# its absence is not an error.
+WWA_LEGACY_SECTIONS = ("### Design decisions", "### Philosophical threads")
 GUARD_PATTERNS = [re.compile(x, re.I) for x in (
     r"guest'?s? (speech[- ]layer )?consent", r"\bguest_here\b", r"\bethics boundary\b", r"\bpersonb guard\b",
     r"\bdo not contact (personb|persond|persone)\b", r"\bcontact no one\b", r"\bdo not contact anyone\b", r"changes on the pc (still )?need", r"\bsend nothing\b", r"\bdo not delete (the )?iriscall\b",
@@ -223,14 +229,62 @@ def pid_alive(pid: int) -> bool:
 
 
 # ---------------------------------------------------------------- guardrail scrub
+def _strip_legacy_wwa_sections(text: str):
+    """Cut '### Design decisions' and '### Philosophical threads' sections (to the next ### or end).
+    Returns (clean, removed_blocks)."""
+    removed = []
+    lines = text.split("\n")
+    out, skip, buf, title = [], False, [], None
+    for line in lines:
+        if line.startswith("### ") and line.strip() in WWA_LEGACY_SECTIONS:
+            if skip and buf:
+                removed.append((title, "\n".join(buf).rstrip()))
+            skip, buf, title = True, [line], line.strip()
+            continue
+        if skip and line.startswith("### "):
+            removed.append((title, "\n".join(buf).rstrip()))
+            skip, buf, title = False, [], None
+        if skip:
+            buf.append(line)
+        else:
+            out.append(line)
+    if skip and buf:
+        removed.append((title, "\n".join(buf).rstrip()))
+    return "\n".join(out), removed
+
+
+def _ensure_pointer(lines: list[str], pointer: str, after: str | None = None) -> list[str]:
+    """Leave a pointer where it is if it already appears once; otherwise place it under the title,
+    or immediately after the 'after' pointer line when that is present."""
+    if sum(1 for l in lines if l.strip() == pointer) == 1:
+        return lines
+    lines = [l for l in lines if l.strip() != pointer]
+    if after:
+        for i, l in enumerate(lines):
+            if l.strip() == after:
+                lines.insert(i + 1, pointer)
+                return lines
+    for i, l in enumerate(lines):
+        if l.startswith("## "):
+            lines.insert(i + 1, pointer)
+            return lines
+    lines.insert(0, pointer)
+    return lines
+
+
 def scrub_wwa_head(head: str):
-    """Return (clean_head, removed). Pure. Strips sentences that restate GUARDRAILS.md content from a where_we_are head,
-    drops duplicate pointer lines, and makes sure exactly one GUARD_POINTER line sits right under the '## ' title.
-    'removed' lists the verbatim sentences or whole lines taken out (the caller moves them to HOT_OVERFLOW.md)."""
-    removed, out = [], []
+    """Return (clean_head, removed). Pure. Strips sentences that restate GUARDRAILS.md content,
+    strips leftover Design decisions / Philosophical threads sections, and makes sure the
+    GUARDRAILS and IDENTITY_CORE Layer 2/3 pointer lines are present once.
+    'removed' lists verbatim sentences or whole sections taken out (the caller moves them to HOT_OVERFLOW.md)."""
+    head, legacy = _strip_legacy_wwa_sections(head)
+    removed = []
+    for title, body in legacy:
+        removed.append(body)
+    out = []
     for line in head.split("\n"):
         s = line.strip()
-        if s == GUARD_POINTER or s.startswith("### ") or not s:
+        if s in (GUARD_POINTER, LAYER_POINTER) or s.startswith("### ") or not s:
             out.append(line)
             continue
         m = re.match(r"^(\s*(?:[-*]\s+|#\s+)?)(.*)$", line)
@@ -244,16 +298,10 @@ def scrub_wwa_head(head: str):
         removed.append(line if not keep else " ".join(gone))
         if keep and len(" ".join(keep)) > 3:
             out.append(prefix + " ".join(keep))
-    if sum(1 for l in out if l.strip() == GUARD_POINTER) == 1:
-        return "\n".join(out), removed          # already exactly one pointer: leave it where it is (idempotent)
-    lines = [l for l in out if l.strip() != GUARD_POINTER]
-    for i, l in enumerate(lines):
-        if l.startswith("## "):
-            lines.insert(i + 1, GUARD_POINTER)
-            break
-    else:
-        lines.insert(0, GUARD_POINTER)
-    return "\n".join(lines), removed
+    out = _ensure_pointer(out, GUARD_POINTER)
+    out = _ensure_pointer(out, LAYER_POINTER, after=GUARD_POINTER)
+    return "\n".join(out), removed
+
 
 
 # ---------------------------------------------------------------- notes
@@ -319,14 +367,15 @@ ended: auto
 === WINS ===
 ## {{STAMP}} — Close-out, call {{CALL8}} / official {{LOG}} ...
 === WHERE_WE_ARE ===
-## WHERE WE ARE (date, close-out of {{CALL8}}; pointers + one line)
-(everything above '{WWA_MARKER}'; the rest of where_we_are.md is kept)
+## WHERE WE ARE (date, close-out of {{CALL8}}; live items only)
+# The driver rewrites the WHOLE file from this block. Do not include ### Design decisions or ### Philosophical threads
+# (those live in IDENTITY_CORE.md Layer 2 / Layer 3). If they appear here, the driver moves them to HOT_OVERFLOW.md.
 # Do NOT restate guardrails or Guest's consent here: they live in ai-memory/GUARDRAILS.md (locked, load-time). The driver adds
-# the pointer line itself and moves any guardrail sentence it finds here to HOT_OVERFLOW.md with a warning.
+# the GUARDRAILS and Layer 2/3 pointer lines itself and moves any guardrail sentence it finds here to HOT_OVERFLOW.md with a warning.
 # Enriched style is accepted: free text; '- ' bullets under ### Next call / ### Open threads, each one fact plus an optional
-# 'Why:' or 'Context:' sentence; mark expiries as '[until ...]'. Keep the whole file at or under about 1,500 tokens (4 chars/token).
+# 'Why:' or 'Context:' sentence; mark expiries as '[until ...]'. Target about 800-1,200 tokens, and stay at or under about 1,500 (4 chars/token).
 # Do not repeat current-call turns or status (hot/epicenter.md carries those). Put 'Waiting on Drayden:' and 'Goal:' bullets
-# inside ### Open threads (only Open threads and Philosophical threads reach HOT_START).
+# inside ### Open threads (only Open threads reach HOT_START).
 === PRESENT_SHAPE ===
 # Present shape (close-out of {{CALL8}}, {{STAMP}})
 === LAST_CALL_RECAP ===
@@ -379,8 +428,8 @@ def deps(root: Path):
         if t.count(RECAP_START) != 1 or RECAP_END not in t:
             problems.append("core/hot_tables.py LAST_CALL_RECAP markers not found exactly once")
     wwa = root / REL["where_we_are"]
-    if not wwa.is_file() or WWA_MARKER not in wwa.read_text(encoding="utf-8"):
-        problems.append(f"{REL['where_we_are']} has no '{WWA_MARKER}' marker")
+    if not wwa.is_file():
+        problems.append(f"missing {REL['where_we_are']}")
     for k in ("summaries", "manifest", "wins", "journal", "present_shape", "hot_start"):
         if not (root / REL[k]).is_file():
             problems.append(f"missing {REL[k]}")
@@ -632,16 +681,15 @@ class Run:
         n = len((secs["PRESENT_SHAPE"].strip("\n") + "\n").encode()) + 40  # + room for a filled {STAMP}
         if n > PRESENT_SHAPE_CAP:
             raise Refused(f"REFUSED: PRESENT_SHAPE is about {n} B (> {PRESENT_SHAPE_CAP}); shorten it")
-        if WWA_MARKER in secs["WHERE_WE_ARE"]:
-            raise Refused(f"REFUSED: WHERE_WE_ARE must stop above '{WWA_MARKER}' (the rest of the file is kept)")
+        # Design decisions / Philosophical threads no longer belong here; scrub_wwa_head moves them to overflow.
         clean, gone = scrub_wwa_head(secs["WHERE_WE_ARE"])
         secs["WHERE_WE_ARE"] = clean
         if gone:
-            overflow.append({"section": "where_we_are.md > Open threads | guardrail text removed from the head at close-out of {CALL8}",
-                             "reason": "restated GUARDRAILS.md content; the guardrails live only in ai-memory/GUARDRAILS.md",
+            overflow.append({"section": "where_we_are.md | text removed from the live file at close-out of {CALL8}",
+                             "reason": "restated GUARDRAILS.md content, or a leftover Design decisions / Philosophical threads section (those live in IDENTITY_CORE Layer 2 / Layer 3)",
                              "text": "\n".join(gone)})
-            self.warnings.append(f"WHERE_WE_ARE restated guardrail text ({len(gone)} item(s)); moved verbatim to HOT_OVERFLOW.md, "
-                                 f"pointer line kept instead. Write guardrails only through core_gate.")
+            self.warnings.append(f"WHERE_WE_ARE contained {len(gone)} item(s) that belong in GUARDRAILS.md or IDENTITY_CORE Layer 2/3; "
+                                 f"moved verbatim to HOT_OVERFLOW.md. Pointer lines kept instead.")
         log = (head.get("log") or "auto").strip()
         if log.lower() not in ("auto", "none") and not self.args_resume:
             stext = self.p("summaries").read_text(encoding="utf-8", errors="replace")
@@ -832,23 +880,20 @@ class Run:
     def do_where_we_are(self):
         self.step_backup("where_we_are", ["where_we_are"])
         p = self.p("where_we_are")
-        t = p.read_text(encoding="utf-8")
-        # Match the section heading at the start of a line only. A mid-line find() hits the
-        # Last-written stamp from a prior driver run ("up to '### Design decisions'"), keeps
-        # the old Next call / Open threads in the tail, and blows the HOT_START cap.
-        m = re.search(r"^" + re.escape(WWA_MARKER) + r"(?:\s|$)", t, re.M)
-        if not m:
-            raise Refused(f"where_we_are.md has no '{WWA_MARKER}' marker")
-        i = m.start()
-        tail = t[i:]
-        head = fill(self.secs["WHERE_WE_ARE"], self.ctx).rstrip("\n") + "\n\n"
-        ws = _write_stamp()  # head sections get their own stamp; the tail keeps its bytes (and has none added)
-        head = ws.set_file_stamp(ws.stamp_sections(head), "core/closeout.py step 09",
-                                 scope="partial: head rewritten up to the Design decisions section; unstamped sections may be older")
-        p.write_text(head + tail, encoding="utf-8")
-        if not p.read_text(encoding="utf-8").endswith(tail):
-            raise Refused("where_we_are tail changed")
-        self.results["where_we_are"] = f"{p.stat().st_size} B (tail from '{WWA_MARKER}' kept, {len(tail.encode())} B)"
+        # Whole-file rewrite (Drayden, call 36357d6c, 11:22 PM MST, 2026-11-27): no Design decisions /
+        # Philosophical tail is kept. The notes were already scrubbed in do_notes (pointers added,
+        # guardrail sentences and leftover legacy sections moved to overflow).
+        body = fill(self.secs["WHERE_WE_ARE"], self.ctx).rstrip("\n") + "\n"
+        ws = _write_stamp()
+        body = ws.set_file_stamp(ws.stamp_sections(body), "core/closeout.py step 09",
+                                 scope="whole file")
+        p.write_text(body, encoding="utf-8")
+        written = p.read_text(encoding="utf-8")
+        if any(s in written for s in WWA_LEGACY_SECTIONS):
+            raise Refused("where_we_are.md still contains a Design decisions or Philosophical threads section after the rewrite")
+        if written.count(GUARD_POINTER) != 1 or written.count(LAYER_POINTER) != 1:
+            raise Refused("where_we_are.md is missing its GUARDRAILS or IDENTITY_CORE Layer 2/3 pointer line")
+        self.results["where_we_are"] = f"{p.stat().st_size} B (whole file rewritten; live items only)"
 
     def do_present_shape(self):
         txt = fill(self.secs["PRESENT_SHAPE"], self.ctx).strip("\n") + "\n"
@@ -992,10 +1037,12 @@ class Run:
         if self.call8.encode() not in hs:
             inv.append("HOT_START does not name the call")
         _w = self.p("where_we_are").read_text(encoding="utf-8")
-        if WWA_MARKER not in _w:
-            inv.append("where_we_are lost its marker")
+        if any(s in _w for s in WWA_LEGACY_SECTIONS):
+            inv.append("where_we_are still contains a Design decisions or Philosophical threads section")
         if _w.count(GUARD_POINTER) != 1:
             inv.append("where_we_are does not carry exactly one GUARDRAILS pointer line")
+        if _w.count(LAYER_POINTER) != 1:
+            inv.append("where_we_are does not carry exactly one IDENTITY_CORE Layer 2/3 pointer line")
         pre = self.run_dir / "pre-edit-copies"
         for k in APPEND_ONLY:
             b = pre / REL[k]

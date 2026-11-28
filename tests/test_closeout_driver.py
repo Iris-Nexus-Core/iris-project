@@ -50,7 +50,7 @@ def build_tree(base: Path, epicenter_call=None):
     (tr / "relay").mkdir()
     hot = tree / "ai-memory/hot"
     hot.mkdir(parents=True)
-    (hot / "where_we_are.md").write_text("## WHERE WE ARE (old)\n### Open threads\n- old thread\n\n### Design decisions\n- keep this line\n")
+    (hot / "where_we_are.md").write_text("## WHERE WE ARE (old)\n### Open threads\n- old thread\n")
     (hot / "present_shape.md").write_text("# Present shape (old)\n")
     (hot / "HOT_START.txt").write_text("old\n")
     (hot / "HOT_OVERFLOW.md").write_text("# HOT_OVERFLOW test\n\n## 2026-11-18 2:05 PM MST | from: a | sha 111111111111\n```text\napple pie recipe\n```\n\n"
@@ -206,7 +206,11 @@ class DriverTests(unittest.TestCase):
         self.assertEqual((self.tree / "ai-memory/transcripts/raw" / self.log).read_bytes(), raw)
         wwa = (self.tree / "ai-memory/hot/where_we_are.md").read_text()
         self.assertIn("- new thread", wwa)
-        self.assertTrue(wwa.endswith("### Design decisions\n- keep this line\n"))
+        self.assertNotIn("### Design decisions", wwa)
+        self.assertNotIn("### Philosophical threads", wwa)
+        self.assertNotIn("- old thread", wwa)
+        self.assertEqual(wwa.count("Guardrails and Guest's consent: ai-memory/GUARDRAILS.md (locked, load-time)."), 1)
+        self.assertEqual(wwa.count("Standing talk preferences and philosophical threads: IDENTITY_CORE.md Layer 2 / Layer 3 (load-time)."), 1)
         self.assertIn("- old thread", (self.tree / "ai-memory/hot/HOT_OVERFLOW.md").read_text())
         hs = (self.tree / "ai-memory/hot/HOT_START.txt").read_bytes()
         self.assertLessEqual(len(hs), 13000)
@@ -283,15 +287,16 @@ class DriverTests(unittest.TestCase):
         self.assertIn("dependency check failed", r.stdout)
         self.assertNotIn(CALL, self.summaries())
 
-    def test_deps_recap_marker_and_wwa_marker(self):
+    def test_deps_recap_marker_and_missing_wwa(self):
         ht = self.tree / "core/hot_tables.py"
         ht.write_text(ht.read_text().replace("LAST_CALL_RECAP = ", "RECAP_GONE = "))
         wwa = self.tree / "ai-memory/hot/where_we_are.md"
-        wwa.write_text("## no marker\n")
+        wwa.unlink()
         r = self.run_driver("deps", "--root", str(self.tree))
         self.assertEqual(r.returncode, 1)
         self.assertIn("LAST_CALL_RECAP", r.stdout)
-        self.assertIn("Design decisions", r.stdout)
+        self.assertIn("where_we_are.md", r.stdout)
+        self.assertNotIn("Design decisions", r.stdout)
 
     def test_live_deps_ok(self):
         r = self.run_driver("deps")

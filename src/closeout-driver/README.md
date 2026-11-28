@@ -93,3 +93,7 @@ In every other case the driver appends the same text directly and adds a **warni
 The step result in `state.json` names the route, and `state.json` `contemplation_walk` holds the walk summary. The per-beat trace is in `ai-memory/contemplation/beats/`.
 
 **No new hangup step.** The box just has to be running code from 2026-11-25 1:24 AM MST or later (one restart after the call).
+
+## Solo-window notices before the JOURNAL (2026-11-25, Drayden, call f73d47a4)
+
+Before writing the notes' `=== JOURNAL ===` section, read `python3 core/closeout.py solo-notices` (also printed to stderr by `closeout.py template`). It lists the latest model-free solo contemplation window sessions (jobs/thinking-box/solo_window.py) as mechanical records: seed, anchor terms, where attention drifted, returns, spikes and quiet stretches. Read-only; the driver's steps and the journal write are unchanged.

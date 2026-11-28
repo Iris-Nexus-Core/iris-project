@@ -1,5 +1,11 @@
 # Iris Project Version Notes
 
+## 2026-11-27, about 11:22 PM to 11:42 PM MST: where_we_are split into IDENTITY_CORE, reference, projects, and an on-request archive (live call 36357d6c, Drayden approved at 11:22 PM)
+
+- **where_we_are.md** is live items only (1,123 tokens) plus pointers to GUARDRAILS.md, IDENTITY_CORE Layer 2/3, and the on-request files. Design decisions and Philosophical threads sections were removed.
+- **New, not loaded at call start or per turn:** `ai-memory/reference/SYSTEM_WIRING.md` (7 technical-wiring lines); 10 files under `ai-memory/projects/`; `ai-memory/archive/where_we_are_archive_2026-11-27.md` (old header, stamps, and open threads). HOT_OVERFLOW.md was left in place and is also not loaded every turn.
+- **closeout.py** now rewrites the whole where_we_are file (no Design decisions tail is kept); leftover legacy sections and guardrail sentences go to overflow. Tests updated.
+
 ## 2026-11-27, about 11:20 PM to 11:40 PM MST: GUARDRAILS.md split out as a locked, load-time file (live call 36357d6c, Drayden approved)
 
 - **New:** `ai-memory/GUARDRAILS.md` (mode 444; sha256 ebcf45cd…; Guest consent, ethics boundary, contact guards, behavior rules, standing do-nots, framing). Registered in `core/core_gate.py` (`GATED_LOAD_TIME`) and `core_files_manifest.json` (no reinit); logged in `core_change_log.md`.
