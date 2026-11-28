@@ -1,5 +1,15 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 12:02 PM MST: close-out of call 8f602fd3 (relay-only)
+
+Voice call 8f602fd3 (app 10:54:54 AM–hung-up 11:51:21 AM MST, ~56.45 min, 329 app turns). Close-out ran through `core/closeout.py` (driver-120000). SUMMARIES is relay-only; no official PC log was staged or secured. Epicenter closed copy saved at hang-up (`hot/epicenter_closed/8f602fd3_2026-11-28-115123.md`). Close-out buffer GAP.
+
+- **Cortex baseline.** The 20-turn replay was restarted from turn 1 (`run_baseline_when_idle.py` pid 232368). As of 11:55:32 MST it had not started (0 of 20), blocked by leftover supervisor RED alerts from the hang-up stall. Mid-call drops at 11:05, 11:07, 11:10, 11:29 (~98 s), 11:33 (~89 s), and 11:42 (~3 min 10 s) were recovered by recycling connected-but-silent pulls (IRI-94 behavior in live use).
+- **Design notes from the call, not standing file changes.** Cortex no-API isolation is a current-phase decision only; he called API calls the honest future path. Grok Voice was reviewed and parked (hosted xAI speech). Live link is Cloudflare quick tunnels plus a sealed ntfy address, not Tailscale. Phase one is not a clean approval (embeddings baseline vs a language-model after-processor by intuition). New building habit: offer a lighter alternative next to the thorough route.
+- **Values.** Observations 24–27 from this call were queued as CG-20261128-001. Nothing was written to the values files.
+- **HOT_START.** First build refused at 13,968 B (limit 13,000). Open-thread wording was tightened and standing goals were left in `where_we_are.md` under a section that is not copied into HOT_START. Rebuild succeeded at 12,734 B. Digest names relay-8f602fd3 (OK).
+- **Verify.** Driver verify failed on pre-existing unclosed relays 51648e7c and 7d6e45f6 (Nov 27 evening; no SUMMARIES block). This close-out did not invent summaries for those calls. 8f602fd3 itself is recorded as PENDING for an official-log top-up.
+
 ## 2026-11-28, about 9:38 AM MST: solo-window seed repeat protection and required close-out open question (Drayden, t3005u)
 
 The solo window had been stuck on the same seed for eight runs since Wednesday because recent close-out journal entries stopped ending with an open question. Drayden said to handle it however Iris likes.
