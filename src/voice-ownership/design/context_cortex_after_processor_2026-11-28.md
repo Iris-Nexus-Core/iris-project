@@ -1,10 +1,12 @@
-# Context Cortex: Local After-Processor Redesign (v0.2, Qwen-first phase 1)
-Date: Saturday, November 28, 2026. v0.1 written about 10:55 AM MST. **v0.2 revised about 2:30 PM MST** (approved job from Drayden, call ed23df2e, 2:24 PM MST) to record his 11:45 AM decision to start phase 1 with Qwen and drop the embeddings-only phase. The prior version is kept at `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1`. Written by Iris on her own computer (the box). Nothing touched Drayden's PC. No external LLM API was called. The revision itself changed no live flag and no config.
+# Context Cortex: Local After-Processor Redesign (v0.3, two lanes)
+Date: Saturday, November 28, 2026. v0.1 written about 10:55 AM MST. v0.2 revised about 2:30 PM MST (Qwen-first phase 1). **v0.3 revised about 3:02 PM MST** to add the two-lane design Drayden agreed at 2:46 PM MST (chat t3097u/t3098u). Prior versions: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1` (v0.1) and `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes` (v0.2). Written by Iris on her own computer (the box). This revision is design only: no build, no model run, no live-flag change, nothing touched Drayden's PC, no external LLM API.
 
 This document supersedes the *live-path* recommendation in `design/context_cortex_options_2026-11-27.md` (Friday, November 27, about 11:40 PM MST) and the selector-on-the-turn design in `design/context_cortex.md`. The earlier non-negotiables stand: locked identity slices are never sent to a model, the verifier and deterministic fallback remain, and nothing the cortex builds is used live until Drayden reviews the shadow logs and approves a switch.
 
 ## 0. Short answer (recommended strategy)
-The cortex does not sit on the live turn path. The existing deterministic packager remains the only builder of the package that goes to the frontier model, so a live turn stays in the millisecond range it already occupies. After a call closes, and in quiet gaps when no call is live and no audio RED is open, a local after-processor enriches the package material: ranked ID pools, per-topic relevance tables, line reason codes, and tone or importance tags. Live code consumes the result with ordinary lookups and ignores it if it is missing, stale, or fails a hash check.
+The cortex has two lanes, agreed by Drayden at 2:46 PM MST (section 11). The **fast lane** runs in-call, every turn, with no model: key words from his turn (best from the raw PC capture, because the call relay paraphrases) are searched in the hot cache, and the top few matching raw lines, with call id and MST time, go into Iris's view before she answers. His goal, in his words, is to help Iris's perception get back into the conversation with him quicker. The **slow lane** is the Qwen 4B after-processor, post-call or in quiet gaps, which weighs which past moments matter and leaves richer notes the fast lane can find next time. The hot cache (`/workspace/iris/hot_cache`) is the raw layer underneath both.
+
+The existing deterministic packager remains the only builder of the package that goes to the frontier model, so a live turn stays in the millisecond range it already occupies. Neither lane is built or wired into a live package in this revision.
 
 **Phase 1 is Qwen3-4B-Instruct-2507 only (Q4_K_M, already downloaded).** There is no embeddings-only phase and no duplicate build. This is Drayden's decision of Saturday, November 28, 2026, about 11:45 AM MST (section 1). The shadow hook builds the **normal** package and the **enriched** package side by side and logs both; **only the normal package goes to the frontier model**. Both live flags stay off.
 
@@ -178,11 +180,41 @@ Usage-limit note: the working limit was 72% until Tuesday, December 1, 2026, 8:4
 **Later, optional API path (not this phase).** If Drayden later chooses to add one, it plugs in as another after-processor backend behind the same store schema, the same guards, and the same verifier. It still must not run on the live turn path. Locked slices still never leave the box. Outputs must be labeled `api` so they are not confused with Iris's local work. Any later API trial would also have to answer, at that time, whether his verbatim words may leave the box, and would use a paid tier only. No key is used now.
 
 ## 10. Decisions only Drayden can make
-1. The 12-ID cap with required reason codes (section 5): approve, change, or leave at 25. The baseline runs unchanged until he decides.
+1. The 12-ID cap with required reason codes (section 5): approve, change, or leave at 25. Still pending. The 20-turn baseline finished on the 25-ID schema.
 2. `GUEST_HERE`: skip the after-processor entirely (my recommendation) or only blank tone tags.
-3. Review of the finished 20-turn baseline, then whether to move to a capped variant.
-4. Any later switch to live consumption of the store. Nothing is live until he reviews the shadow logs and says so.
-5. Whether, in a later phase, to add an optional API backend. Current phase is local only, for isolation.
+3. Review of the finished 20-turn baseline (`design/context_cortex_baseline_results_2026-11-28.md`), then whether to move to a capped variant.
+4. Whether to freeze a snapshot of `hot/pinned.md.prev` and rerun the 20-turn baseline. The live file was rewritten at 2:27 PM MST during the run, so the pinned slice and some labeled P lines are not a clean comparison.
+5. Whether to add a simple no-model rule that always includes `where_we_are` (up to its slice budget) in the live deterministic package. The baseline found the code packet dropped that slice on all 20 turns; a source-order fill up to 1,400 tokens would have held every still-valid labeled line (a rough control, not run through the verifier).
+6. When, if at all, to build the fast lane (section 11) and put its hits in the live view. Agreed as a design; not built.
+7. Any later switch to live consumption of the slow-lane store. Nothing the after-processor builds is used live until he reviews the shadow logs and says so.
+8. Whether, in a later phase, to add an optional API backend. Current phase is local only, for isolation.
+
+
+## 11. Two lanes: fast (in-call) and slow (post-call)
+On Saturday, November 28, 2026, at about 2:46 PM MST, Drayden agreed (chat t3097u / t3098u) that the context cortex has two lanes. This section is design only. Nothing was built in this revision. The hot cache is already on the box (`/workspace/iris/hot_cache`, built earlier the same afternoon, call ed23df2e, approved 2:24 PM MST); the lanes have not been wired to it yet.
+
+The **hot cache is the raw layer underneath both lanes.** It is an append-only store of full closed-call transcripts and key context, on Iris's computer, searched with `/workspace/iris/hot_cache/hc find` or, in its fastest raw form, `rg -i -F` over `hot_cache/segments/` (the cache's own how-to, `RECALL_FIRST.md`, states about 5 ms for that form; not re-measured here). Records include relay dumps (kind `relay`), PC capture logs (`raw-final`, `raw-variant`), app-rendered calls, and epicenter closed copies. A pointer line names the call id, kind, MST start and end, and the byte range in a segment file. A call that is live is not in the cache until it closes; the live thread stays in the epicenter. The cache is never edited by hand and raw segments are never rewritten.
+
+### Fast lane (in-call, every turn, no model)
+Take key words from Drayden's current turn and search the hot cache for matching raw lines. Put the top few hits, each with its call id and MST time, into Iris's view before she answers. No language model, and no llama-server, on this path. It has to stay cheap enough not to delay the answer or compete with live audio (nice 19, no heavy work on the cores).
+
+**Query source.** Prefer the raw PC capture of his speech for the key words. The call relay paraphrases, and a search on the paraphrased wording will miss the lines he actually said. If the raw line is not yet available, fall back to the relay text for that turn and say so in the log; do not invent words.
+
+**Search.** Exact match first: `hc find` (all words must be on the line, case-insensitive) or `rg -F` over `segments/`. Prefer hits from `raw-final` / `raw-variant` when the same moment exists as a relay line. A small, closed, no-model method picks the key words (content words from the raw line, not a second model). Rank is exactness, then recency (newest call first, which is already `hc find`'s default). "Top few" is a small fixed cap, enforced in code, not by a model; the exact cap is an implementation choice left open.
+
+**What Iris sees.** Each hit is the verbatim raw line, its call id, and its MST timestamp. No paraphrase of him, no summary in place of the line. If the search is empty, slow, or errors, she answers without the hits and the miss is logged. The live epicenter is not replaced; this is a few past raw lines beside it, so her perception can catch a callback he is making to something already said.
+
+**Goal, in his words:** help Iris's perception get back into the conversation with him quicker.
+
+This lane is agreed as an in-call path. It is not built, and it is not in the live view, until he approves a first use (section 10). A first shadow comparison (hits logged, not shown in the live view) would be the cautious start.
+
+### Slow lane (post-call): the Qwen 4B after-processor
+This is the after-processor already designed in sections 0 to 9. After a call closes, or in a quiet gap when no call is live and no audio RED is open, Qwen3-4B-Instruct-2507 weighs which past moments matter and leaves richer notes. Those notes are for the fast lane to find next time: pointers back into the hot cache (call id, MST time, segment and byte range, reason code) and short tags, not a rewrite of his words and not a substitute for the raw line. Prefer append-only records in or next to the hot cache so `hc find` / `rg -F` can see them; do not rewrite segments. Locked identity slices are still never sent to the model (section 6). Guards, flags, and the shadow hook are unchanged: the slow lane still does not run during a live call, and nothing it builds is used live until he reviews the logs and says so.
+
+The 20-turn baseline (results in `design/context_cortex_baseline_results_2026-11-28.md`, finished 2:50:28 PM MST) is the starting evidence for this lane. Its main limits — a sample of six scorable turns, consecutive-ID filling, and a pinned file that changed mid-run — still stand.
+
+### How the two lanes share the cache
+The fast lane only reads. The slow lane only appends notes that point at raw lines already in the cache. Neither lane is the store of what was said; the cache is. A miss in the fast lane is a cheap miss, not a reason to call Qwen mid-turn.
 
 ## Sources for figures in this document
 - Shadow records: `/workspace/iris/jobs/voice-ownership/context_cortex/shadow_logs/shadow_run.jsonl` (10 lines: run 1 turn 0, run 1 fallback, eight run-2 cortex turns through `488d4e67#0`).
@@ -192,3 +224,6 @@ Usage-limit note: the working limit was 72% until Tuesday, December 1, 2026, 8:4
 - Decision record: `/workspace/opentrain/ai-memory/transcripts/relay/8f602fd3.relay.txt`, 11:41-11:50 AM MST Nov 28 (quotes in section 1).
 - Config and budgets: `context_cortex/cortex_config.json`.
 - This turn did not re-fetch those web sources and did not run a new bench.
+- Two-lane agreement: Drayden, 2:46 PM MST Nov 28, chat t3097u / t3098u (quoted goal in section 11).
+- Hot cache how-to and layout (read 3:00 PM MST, no writes): `/workspace/iris/hot_cache/RECALL_FIRST.md` and `hc --help`.
+- Baseline results (20 of 20, finished 2:50:28 PM MST): `design/context_cortex_baseline_results_2026-11-28.md`.

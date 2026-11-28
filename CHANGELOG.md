@@ -1,5 +1,14 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 3:02 PM MST: cortex two-lane design (Drayden agreed 2:46 PM MST, chat t3097u/t3098u)
+
+Design only. No build, no model run, no live-flag change, no supervisor or packager edit.
+
+- **Agreement.** The context cortex has two lanes. Fast lane (in-call, every turn, no model): key words from Drayden's turn, preferably from the raw PC capture because the call relay paraphrases, are searched in the hot cache (`/workspace/iris/hot_cache`, `hc find` / `rg -F` over segments); the top few matching raw lines, with call id and MST time, go into Iris's view before she answers. His goal, in his words, is to help Iris's perception get back into the conversation with him quicker. Slow lane (post-call): the Qwen 4B after-processor weighs which past moments matter and leaves richer notes the fast lane can find next time. The hot cache is the raw layer underneath both.
+- **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.3. New section 11 records the two lanes. Section 0 points at them. Section 10 now also lists three open items from the baseline: the still-pending 12-ID cap, a frozen `pinned.md.prev` snapshot before any rerun, and a simple no-model rule to always include `where_we_are` in the live deterministic package. Prior version: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes`.
+- **OneDrive.** The revised design doc and `design/context_cortex_baseline_results_2026-11-28.md` are mirrored to the existing voice-ownership `design` folder.
+- **Backup.** `CHANGELOG.md.backup-20261128-1502-pre-two-lanes`. `/workspace/opentrain` is a symlink to `/workspace/iris`, so there is no separate copy.
+
 ## 2026-11-28, about 2:35 PM MST: cortex baseline replay resumed once WITHOUT the call_live gate (Drayden's order, 2:33 PM MST)
 
 
