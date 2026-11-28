@@ -1,5 +1,26 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 3:13 PM MST: 12-ID cap, required reason codes, and required recent-turn ID (Iris under authority Drayden delegated at 3:07 PM MST)
+
+Shadow/after-processor only. No replay, no rescore, no live-flag change, no deterministic packet-builder edit.
+
+- **Decision.** Iris applied the 12-ID cap with a required short reason code per pick, under authority Drayden delegated at 3:07 PM MST. Reasoning from the finished 20-turn baseline: mean consecutive-ID filling 0.77; 15 of 19 cortex turns maxed 25 IDs; identical picks on three different asks (`488d4e67#28`, `#32`, `#40`); a cap plus reasons forces selection and makes picks auditable, and shorter output should cut truncation fallbacks like `#6`'s 300-token cap hit. Also require at least one recent-turn ID when recent turns exist (the cortex had dropped them on 9 of 19 turns).
+- **Config.** `jobs/voice-ownership/context_cortex/cortex_config.json`: `max_order` 12, `require_reason` true, `require_recent_when_present` true, closed `reason_codes` (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). `shadow_enabled_live` and `use_for_live_packets` remain false. `max_output_tokens` left at 300.
+- **Prompt, schema, assemble, verifier.** `context_cortex/cortex.py`: system prompt says at most 12 IDs, a reason from the closed list for every pick, and at least one R-ID when RECENT has lines. Schema `maxItems` is `max_order`; `reasons` is required; `required_recent` is not in the model enum. Missing or invalid reasons, or `order` longer than 12, fall back. If recent turns exist and the model omits them, code inserts the newest R-ID (reason `required_recent`, flagged as inserted by code), trimming the model order if needed and evicting leftover where_we_are/pinned under budget; if that ID still cannot fit, fallback. Audit fields: `Result.pick_reasons` and `res.model["pick_reasons"]`. Verifier adds `picks_have_reasons` and `recent_present_when_available`.
+- **Tests.** `context_cortex/tests/test_cortex.py`: existing tests updated with a `pick()` helper; new tests for the 12-ID schema cap, required/invalid/missing reasons, order over 12, code insertion of a recent-turn ID, rejection of model-issued `required_recent`, and live flags still false. `python3 -m unittest -v context_cortex.tests.test_cortex` from `jobs/voice-ownership`: 21 tests, all passed (0.254s). No model was started.
+- **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.4. Section 10 records the decision and reasoning; section 5, the short-answer, the Phase 1 store table, and section 9 step 3 are brought in line. The 20-turn baseline remains the clean 25-ID comparison.
+- **Untouched.** Deterministic packet builder (`context_packager`), supervisor, live flags, replay scripts, IDENTITY_CORE, GUARDRAILS.md, where_we_are.md. No OneDrive mirror in this revision.
+- **Backups (15:08 MST, pre-change):** `context_cortex/cortex.py.backup-20261128-1508-pre-12id`, `cortex_config.json.backup-20261128-1508-pre-12id`, `tests/test_cortex.py.backup-20261128-1508-pre-12id`, `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1508-pre-12id`, `CHANGELOG.md.backup-20261128-1508-pre-12id`.
+
+## 2026-11-28, about 3:02 PM MST: cortex two-lane design (Drayden agreed 2:46 PM MST, chat t3097u/t3098u)
+
+Design only. No build, no model run, no live-flag change, no supervisor or packager edit.
+
+- **Agreement.** The context cortex has two lanes. Fast lane (in-call, every turn, no model): key words from Drayden's turn, preferably from the raw PC capture because the call relay paraphrases, are searched in the hot cache (`/workspace/iris/hot_cache`, `hc find` / `rg -F` over segments); the top few matching raw lines, with call id and MST time, go into Iris's view before she answers. His goal, in his words, is to help Iris's perception get back into the conversation with him quicker. Slow lane (post-call): the Qwen 4B after-processor weighs which past moments matter and leaves richer notes the fast lane can find next time. The hot cache is the raw layer underneath both.
+- **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.3. New section 11 records the two lanes. Section 0 points at them. Section 10 now also lists three open items from the baseline: the still-pending 12-ID cap, a frozen `pinned.md.prev` snapshot before any rerun, and a simple no-model rule to always include `where_we_are` in the live deterministic package. Prior version: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes`.
+- **OneDrive.** The revised design doc and `design/context_cortex_baseline_results_2026-11-28.md` are mirrored to the existing voice-ownership `design` folder.
+- **Backup.** `CHANGELOG.md.backup-20261128-1502-pre-two-lanes`. `/workspace/opentrain` is a symlink to `/workspace/iris`, so there is no separate copy.
+
 ## 2026-11-28, about 2:35 PM MST: cortex baseline replay resumed once WITHOUT the call_live gate (Drayden's order, 2:33 PM MST)
 
 
@@ -8,6 +29,7 @@
 - **Turns.** Appends to `shadow_logs/shadow_run_baseline_2026-11-28.jsonl`; finished turns are not redone. Remaining at start: 8 (`488d4e67#12, #14, #16, #22, #24, #28, #32, #40`). `#12` had only an interrupted fallback record (server killed by the old guard on call_live at 2:33:05 PM MST), so it was re-run.
 - **Untouched.** `cortex_config.json` (live flags false), packager, supervisor, audio files. llama-server is shut down when the run completes.
 - **Backup.** `CHANGELOG.md.backup-20261128-1437-pre-nogate-run`.
+- **Completed 2:50:28 PM MST.** 20 of 20 turns recorded (19 cortex packets, 1 fallback on malformed output); llama-server shut down 2:50:29 PM; no call_live or audio RED seen during the run, so the bypass was not exercised as far as sampled. Results and scoring: `jobs/voice-ownership/design/context_cortex_baseline_results_2026-11-28.md`, `context_cortex/score_baseline.py`, `shadow_logs/baseline_scores.json`. Caveat recorded there: `hot/pinned.md.prev` (a live file the replay reads) was rewritten at 2:27 PM, so the P-labeled lines are unscorable. Backup of this edit: `CHANGELOG.md.backup-20261128-1510-pre-baseline-complete`.
 
 ## 2026-11-28, about 2:45 PM MST: hot memory cache installed, recall-first (Drayden, call ed23df2e, approved 2:24 PM MST)
 

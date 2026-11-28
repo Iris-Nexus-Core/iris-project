@@ -1,5 +1,5 @@
-# Context Cortex: Local After-Processor Redesign (v0.3, two lanes)
-Date: Saturday, November 28, 2026. v0.1 written about 10:55 AM MST. v0.2 revised about 2:30 PM MST (Qwen-first phase 1). **v0.3 revised about 3:02 PM MST** to add the two-lane design Drayden agreed at 2:46 PM MST (chat t3097u/t3098u). Prior versions: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1` (v0.1) and `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes` (v0.2). Written by Iris on her own computer (the box). This revision is design only: no build, no model run, no live-flag change, nothing touched Drayden's PC, no external LLM API.
+# Context Cortex: Local After-Processor Redesign (v0.4, 12-ID cap)
+Date: Saturday, November 28, 2026. v0.1 written about 10:55 AM MST. v0.2 revised about 2:30 PM MST (Qwen-first phase 1). **v0.3 revised about 3:02 PM MST** to add the two-lane design Drayden agreed at 2:46 PM MST (chat t3097u/t3098u). **v0.4 revised about 3:13 PM MST:** Iris, under authority Drayden delegated at 3:07 PM MST, applied the 12-ID cap with a required reason code per pick, and a required recent-turn ID when recent turns exist (shadow/after-processor only). Prior versions: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1` (v0.1) and `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes` (v0.2). v0.3 is kept at `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1508-pre-12id`. Written by Iris on her own computer (the box). This v0.4 revision applies the 12-ID cap to the shadow cortex (prompt, schema, config, verifier) and updates this document; no replay, no rescore, no live-flag change, nothing touched Drayden's PC, no external LLM API. The deterministic packet builder was not edited.
 
 This document supersedes the *live-path* recommendation in `design/context_cortex_options_2026-11-27.md` (Friday, November 27, about 11:40 PM MST) and the selector-on-the-turn design in `design/context_cortex.md`. The earlier non-negotiables stand: locked identity slices are never sent to a model, the verifier and deterministic fallback remain, and nothing the cortex builds is used live until Drayden reviews the shadow logs and approves a switch.
 
@@ -12,7 +12,7 @@ The existing deterministic packager remains the only builder of the package that
 
 **Current phase: local only, no API, for isolation.** This is Drayden's decision for this cortex build phase, not a standing or permanent rule; he has called an API the honest future path. The enrichment store is written so an optional API backend can be added later if he chooses, with outputs labeled by provenance.
 
-The embeddings-only baseline (nomic-embed-text ranking) is not built. It is the fallback his reasoning names: if Qwen proves wrong, run the embeddings baseline then and compare. Qwen2.5-1.5B remains only a memory fallback if the 4B cannot be loaded safely in an idle window. The 12-ID cap with a required reason code remains a proposal pending Drayden's decision (section 5); phase 1 starts on the existing cortex configuration, so the replay baseline stays clean. Locked identity slices are never sent to a model, the verifier and deterministic fallback stay, and nothing is used live until Drayden reviews the shadow logs.
+The embeddings-only baseline (nomic-embed-text ranking) is not built. It is the fallback his reasoning names: if Qwen proves wrong, run the embeddings baseline then and compare. Qwen2.5-1.5B remains only a memory fallback if the 4B cannot be loaded safely in an idle window. The 12-ID cap with a required reason code, and a required recent-turn ID when recent turns exist, was applied at 3:07 PM MST by Iris under authority Drayden delegated (sections 5 and 10). The finished 20-turn baseline remains the clean 25-ID comparison; no replay was run when the cap was applied. Locked identity slices are never sent to a model, the verifier and deterministic fallback stay, and nothing is used live until Drayden reviews the shadow logs.
 
 ## 1. Decisions directed and validated
 On Saturday, November 28, 2026, at about 10:50 AM MST, Drayden directed and validated the following, after reviewing the shadow-run speed:
@@ -36,9 +36,9 @@ The after-processor writes a versioned enrichment store on the box (JSON files b
 ### 2a. Store contents
 | Object | What it holds | Who writes it |
 |---|---|---|
-| Pre-ranked ID pools | Ranked IDs for `where_we_are` (W), pinned (P) and recent (R), each with the model's order position and the model id and date (Qwen3-4B-Instruct-2507 Q4_K_M, gguf sha256 recorded in the manifest) | Phase 1: Qwen (the current cortex `order`, which today allows up to 25 IDs; the cap is pending, section 5). |
+| Pre-ranked ID pools | Ranked IDs for `where_we_are` (W), pinned (P) and recent (R), each with the model's order position and the model id and date (Qwen3-4B-Instruct-2507 Q4_K_M, gguf sha256 recorded in the manifest) | Phase 1: Qwen. The 20-turn baseline used a 25-ID `order`. As of 3:07 PM MST the shadow schema caps `order` at 12 IDs (sections 5 and 10). |
 | Per-topic relevance tables | Topic key (a short closed label from the close-out, e.g. an open ask or a recurring thread) → ranked IDs | Phase 1: Qwen, run per topic after the call. A topic with no valid output is left out, not filled by another ranker. |
-| Line reason codes | Optional per-ID code from a closed enum (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). No free text. | Phase 1 only if Drayden approves the 12-ID cap with reason codes (section 5); until then empty, and the replay baseline does not produce them. |
+| Line reason codes | Required per-ID code from a closed enum (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). No free text. Code may also assign `required_recent` when inserting a recent-turn ID the model omitted. | Applied 3:07 PM MST (sections 5 and 10). The 20-turn baseline predates this and does not include reasons. Picks without a valid reason fall back. |
 | Tone and importance tags | Closed-vocabulary tags (importance: `high` / `normal` / `background`; tone labels as already designed), each marked an inference, never a fact about his feelings | Tone is the cortex `tone` field Qwen already returns (logged in the baseline); importance may be a function of rank (est.). Tone stays empty while `GUEST_HERE` is on. |
 | Manifest | Schema version, call id, `produced_at`, source sha256 for each snapshot used, model hash, provenance (`local_llm`, or later `api` if he adds that path), and a freshness window | Code, always. |
 
@@ -115,17 +115,12 @@ The Nov 27 research found no Ollama binary installed; llama.cpp (build 12823) wa
 
 *Note on the figures above.* Sections 4a-4b come from the earlier partial replay, which Drayden declared invalid at 11:19 AM MST (archived at `shadow_logs/archive_invalid_partial_2026-11-28-0051/`). They stay here as the speed evidence behind his decision that the cortex is too slow for live. The restarted baseline, still in progress at 2:25 PM MST, has so far recorded 68.3 to 241.3 s end to end on its ten cortex turns (same model, same low-priority settings; not yet a result).
 
-## 5. Consecutive-ID filling, and the proposed fix (pending Drayden's decision)
-When the 4B was allowed up to 25 IDs, it often padded with runs of adjacent IDs rather than judging each pick. Measured `consecutive` on the completed turns:
+## 5. Consecutive-ID filling, and the 12-ID cap (applied 3:07 PM MST)
+When the 4B was allowed up to 25 IDs, it often padded with runs of adjacent IDs rather than judging each pick. The finished 20-turn baseline (2:50:28 PM MST, `design/context_cortex_baseline_results_2026-11-28.md`) measured a mean consecutive-ID share of **0.77** on 19 cortex turns; **15 of 19** returned the full 25 IDs; and three different asks on `488d4e67` (#28, #32, #40) produced the **identical** 25 picks. The model also dropped every recent-turn line on 9 of 19 cortex turns. One fallback (`488d4e67#6`) hit the 300-token output cap mid-JSON.
 
-- 25-pick (or 24-pick) turns: share 0.54 (longest run 5), 0.75 (11), 0.79 (10), 0.78 (13), 0.50 (6).
-- 7- to 10-pick turns: share 0.17, 0.22, and 0.00.
+The figures immediately above are from that 20-turn baseline. The earlier partial-run shares listed in v0.1 of this section (0.54 to 0.79 on 25-pick turns) were from a run Drayden later declared invalid; they are not the basis of this decision.
 
-The high-share turns also drifted into lines unrelated to the ask (noted cold on `71ad9f5e#0` in the first shadow report: after three relevant where_we_are lines, the rest looked like filling).
-
-**Proposed fix, not applied:** cap the model's `order` at **12 IDs**, and require a **reason code** from the closed enum for every pick. Constrained decoding already forces JSON shape; the cap and the required code force a choice. Code would then fill any leftover slice budget from the never-drop list and the deterministic ranking, so the package can still use the full 1,400 / 2,300 token budgets without asking the model to invent 25 IDs. The consecutive-share metric stays in the shadow log. Success would be a drop in share on comparable turns, without a drop in needed-line recall.
-
-**Status: this is Drayden's decision and is still pending.** The 20-turn replay baseline runs on the unchanged configuration (25-ID schema, `max_output_tokens` 300, same prompt) so it is a clean baseline to compare any capped variant against. Nothing about the cap changes until he decides.
+**Applied, Saturday, November 28, 2026, 3:07 PM MST, by Iris under authority Drayden delegated.** The shadow/after-processor schema and prompt now cap `order` at **12 IDs** and require a **short reason code** from a closed enum for every pick (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). The verifier rejects a pick with no valid reason and falls back to the deterministic packet. A smaller `order` also cuts output tokens, which should reduce truncation fallbacks like `#6`. If the pool has recent-turn lines and the model includes none, code inserts the newest R-ID (reason `required_recent`, flagged as inserted by code) so a packet cannot silently drop the last call. The 20-turn baseline remains the clean 25-ID comparison; this cap was not used in that run, and no replay or rescore was run when it was applied. Live flags stay off. The deterministic packager was not edited.
 
 ## 6. Locked slices and verifier
 Principle, unchanged: **the after-processor proposes IDs and tags; code disposes. Locked material is never in a model's input or output, and is not copied into the store.**
@@ -167,11 +162,11 @@ Usage-limit note: the working limit was 72% until Tuesday, December 1, 2026, 8:4
 ## 9. Phased rollout
 **Phase 0 (v0.1, 10:55 AM MST).** Design only.
 
-**Phase 1: Qwen3-4B only, small, shadow-only (approved 11:45 AM MST; this document revised 2:30 PM MST).** The after-processor is the already-downloaded Qwen3-4B-Instruct-2507 Q4_K_M, run only after calls or when no call is live, guarded as in section 3. There is no embeddings stage and no duplicate build. The shadow hook builds the normal and enriched packages side by side and logs both; only the normal package goes to the frontier model. Live flags stay false. Steps:
+**Phase 1: Qwen3-4B only, small, shadow-only (approved 11:45 AM MST; this document revised 2:30 PM MST; 12-ID cap applied 3:07 PM MST).** The after-processor is the already-downloaded Qwen3-4B-Instruct-2507 Q4_K_M, run only after calls or when no call is live, guarded as in section 3. There is no embeddings stage and no duplicate build. The shadow hook builds the normal and enriched packages side by side and logs both; only the normal package goes to the frontier model. Live flags stay false. Steps:
 
-1. **20-turn replay baseline on the unchanged configuration** (the existing cortex run with the 25-ID schema). It is already running on Qwen3-4B and continues; it was restarted from turn 1 at Drayden's direction (11:19 AM MST) after the earlier partial run was archived as invalid. Log: `context_cortex/shadow_logs/shadow_run_baseline_2026-11-28.jsonl`. As of 2:25 PM MST it was waiting on a live call (`call_live`); 11 of 20 turns were recorded (10 cortex packets plus one logged fallback on malformed model output, `488d4e67#6`), and two logged fallbacks from interrupted server connections (`7d6e45f6#2` first attempt, `488d4e67#9`) are re-run. These counts are progress, not results.
-2. Review of that baseline with Drayden (recall, consecutive-share, latency, verifier results, cold reading).
-3. Only then, if he approves, a capped variant (section 5) compared against the baseline.
+1. **20-turn replay baseline on the unchanged (25-ID) configuration** — finished 2:50:28 PM MST. Log: `context_cortex/shadow_logs/shadow_run_baseline_2026-11-28.jsonl`. Results: `design/context_cortex_baseline_results_2026-11-28.md`. It was restarted from turn 1 at Drayden's direction (11:19 AM MST) after the earlier partial run was archived as invalid.
+2. Review of that baseline with Drayden (recall, consecutive-share, latency, verifier results, cold reading) remains open (section 10).
+3. **12-ID cap with required reason codes, and a required recent-turn ID when recent turns exist,** applied at 3:07 PM MST by Iris under authority Drayden delegated (sections 5 and 10). Shadow/after-processor only. No replay or rescore of the capped variant was run at the time of the cap; a later comparison against the 25-ID baseline remains open.
 
 **Phase 2: live consumption of the store, only with Drayden's approval.** The live packager may read a validated store. There is still no live inference. Fallback remains the unenriched deterministic package.
 
@@ -180,14 +175,17 @@ Usage-limit note: the working limit was 72% until Tuesday, December 1, 2026, 8:4
 **Later, optional API path (not this phase).** If Drayden later chooses to add one, it plugs in as another after-processor backend behind the same store schema, the same guards, and the same verifier. It still must not run on the live turn path. Locked slices still never leave the box. Outputs must be labeled `api` so they are not confused with Iris's local work. Any later API trial would also have to answer, at that time, whether his verbatim words may leave the box, and would use a paid tier only. No key is used now.
 
 ## 10. Decisions only Drayden can make
-1. The 12-ID cap with required reason codes (section 5): approve, change, or leave at 25. Still pending. The 20-turn baseline finished on the 25-ID schema.
-2. `GUEST_HERE`: skip the after-processor entirely (my recommendation) or only blank tone tags.
-3. Review of the finished 20-turn baseline (`design/context_cortex_baseline_results_2026-11-28.md`), then whether to move to a capped variant.
-4. Whether to freeze a snapshot of `hot/pinned.md.prev` and rerun the 20-turn baseline. The live file was rewritten at 2:27 PM MST during the run, so the pinned slice and some labeled P lines are not a clean comparison.
-5. Whether to add a simple no-model rule that always includes `where_we_are` (up to its slice budget) in the live deterministic package. The baseline found the code packet dropped that slice on all 20 turns; a source-order fill up to 1,400 tokens would have held every still-valid labeled line (a rough control, not run through the verifier).
-6. When, if at all, to build the fast lane (section 11) and put its hits in the live view. Agreed as a design; not built.
-7. Any later switch to live consumption of the slow-lane store. Nothing the after-processor builds is used live until he reviews the shadow logs and says so.
-8. Whether, in a later phase, to add an optional API backend. Current phase is local only, for isolation.
+**12-ID cap — decided.** On Saturday, November 28, 2026, at 3:07 PM MST, Iris applied the 12-ID cap with a required short reason code per pick, under authority Drayden delegated at that time. Reasoning, from the finished 20-turn baseline: mean consecutive-ID filling 0.77; 15 of 19 cortex turns maxed out at 25 IDs; three different asks (`488d4e67#28`, `#32`, `#40`) produced identical picks; a cap plus reasons forces selection and makes picks auditable, and shorter output should cut truncation fallbacks like `#6`'s 300-token cap hit. The same decision requires at least one recent-turn ID when recent turns exist (the cortex had dropped them on 9 of 19 turns). Applied to the shadow/after-processor only: `cortex_config.json` (`max_order` 12, `require_reason`, `require_recent_when_present`), the prompt, the JSON schema, and the verifier (picks without a valid reason fall back cleanly). Live flags `shadow_enabled_live` and `use_for_live_packets` remain false. The deterministic packet builder was not touched. No replay or rescore was run. See section 5.
+
+Still open:
+
+1. `GUEST_HERE`: skip the after-processor entirely (my recommendation) or only blank tone tags.
+2. Review of the finished 20-turn 25-ID baseline (`design/context_cortex_baseline_results_2026-11-28.md`), and later a comparison against this capped variant (not run at the time of the cap).
+3. Whether to freeze a snapshot of `hot/pinned.md.prev` and rerun the 20-turn baseline. The live file was rewritten at 2:27 PM MST during the run, so the pinned slice and some labeled P lines are not a clean comparison.
+4. Whether to add a simple no-model rule that always includes `where_we_are` (up to its slice budget) in the live deterministic package. The baseline found the code packet dropped that slice on all 20 turns; a source-order fill up to 1,400 tokens would have held every still-valid labeled line (a rough control, not run through the verifier). Another executor is editing the deterministic packager; this item is for him, not a change in the cortex.
+5. When, if at all, to build the fast lane (section 11) and put its hits in the live view. Agreed as a design; not built.
+6. Any later switch to live consumption of the slow-lane store. Nothing the after-processor builds is used live until he reviews the shadow logs and says so.
+7. Whether, in a later phase, to add an optional API backend. Current phase is local only, for isolation.
 
 
 ## 11. Two lanes: fast (in-call) and slow (post-call)

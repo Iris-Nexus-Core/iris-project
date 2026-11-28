@@ -105,7 +105,10 @@ SYSTEM = (
     "You are Iris's context selector. You pick which numbered lines Iris should be briefed with for the "
     "current ask, most useful first. Rules: choose by relevance to the ask and the live thread; prefer current "
     "state over stale items; keep Drayden's own words when they bear on the ask. Return JSON only. "
-    "'order' lists the IDs to include, most important first (at most 25). 'compress' may shorten up to a few long "
+    "'order' lists the IDs to include, most important first (at most 12). Every ID in 'order' must have a "
+    "'reasons' entry {id, code} whose code is one of: matches_open_ask, recent_decision, standing_preference, "
+    "topic_support, continuity_from_last_call, low_relevance. If the RECENT section has any lines, 'order' must "
+    "include at least one R-ID. 'compress' may shorten up to a few long "
     "non-quoted Iris notes (only IDs offered as compressible); keep every name, number and negation; never change "
     "meaning. 'tone' is one short phrase about how the live thread reads, or empty.")
 
@@ -113,13 +116,18 @@ SYSTEM = (
 def schema(pool: list[Line]) -> dict:
     ids = [l.id for l in pool]
     comp = [l.id for l in pool if not l.drayden and l.tokens > 40] or ["NONE"]
+    max_order = int(CFG.get("max_order", 12))
+    codes = list(CFG.get("reason_codes") or [])
     return {"type": "object", "properties": {
-        "order": {"type": "array", "items": {"type": "string", "enum": ids}, "maxItems": 25},
+        "order": {"type": "array", "items": {"type": "string", "enum": ids}, "maxItems": max_order},
+        "reasons": {"type": "array", "maxItems": max_order, "items": {"type": "object", "properties": {
+            "id": {"type": "string", "enum": ids},
+            "code": {"type": "string", "enum": codes}}, "required": ["id", "code"]}},
         "compress": {"type": "array", "maxItems": CFG["max_compress"], "items": {"type": "object", "properties": {
             "id": {"type": "string", "enum": comp},
             "text": {"type": "string", "maxLength": CFG["max_compress_chars"]}}, "required": ["id", "text"]}},
         "tone": {"type": "string", "maxLength": 80}},
-        "required": ["order", "compress", "tone"]}
+        "required": ["order", "reasons", "compress", "tone"]}
 
 
 def render_prompt(pool: list[Line], ask: str, tone: dict | None, budgets: dict) -> tuple[str, str]:
@@ -179,6 +187,22 @@ def lexical_check(src: str, comp: str) -> list[str]:
 
 
 # ---------------- assembly + verification ----------------
+CODE_REASON = "required_recent"  # assigned only by code when inserting a required recent-turn line
+
+
+def reasons_by_id(model_out: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for r in model_out.get("reasons") or []:
+        if isinstance(r, dict) and r.get("id") and r.get("code"):
+            out[str(r["id"])] = str(r["code"])
+    return out
+
+
+def newest_recent_id(pool: list[Line]) -> str | None:
+    rec = [l.id for l in pool if l.source == "recent_turns"]
+    return rec[-1] if rec else None
+
+
 @dataclass
 class Result:
     used: str                    # "cortex" or "fallback"
@@ -190,6 +214,7 @@ class Result:
     text: str = ""
     checks: dict = field(default_factory=dict)
     model: dict = field(default_factory=dict)
+    pick_reasons: list = field(default_factory=list)
 
 
 def locked_block(lev: dict, sources: dict) -> tuple[list, dict]:
@@ -206,10 +231,30 @@ def locked_block(lev: dict, sources: dict) -> tuple[list, dict]:
 def assemble(model_out: dict, pool: list[Line], ask: str, lev: dict, sources: dict, budgets: dict) -> Result:
     res = Result("cortex")
     byid = {l.id: l for l in pool}
-    order = model_out.get("order", [])
+    max_order = int(CFG.get("max_order", 12))
+    allowed = set(CFG.get("reason_codes") or [])
+    order = list(model_out.get("order") or [])
+    rmap = reasons_by_id(model_out)
     unknown = [i for i in order if i not in byid]
     if unknown:
         res.reasons.append(f"unknown ids {unknown[:5]}")
+    if len(order) > max_order:
+        res.reasons.append(f"order has {len(order)} ids; max is {max_order}")
+    if CFG.get("require_reason", True):
+        missing = [i for i in order if i in byid and rmap.get(i) not in allowed]
+        if missing:
+            res.reasons.append(f"picks without a valid reason code: {missing[:5]}")
+    inserted_recent = None
+    recent_ids = [l.id for l in pool if l.source == "recent_turns"]
+    if CFG.get("require_recent_when_present", True) and recent_ids and not any(i in recent_ids for i in order):
+        inserted_recent = newest_recent_id(pool)
+        if inserted_recent:
+            kept = [i for i in order if i in byid][: max(0, max_order - 1)]
+            order = kept + [inserted_recent]
+            rmap[inserted_recent] = CODE_REASON
+            res.flags.append(f"required recent turn {inserted_recent} inserted by code")
+    res.pick_reasons = [{"id": i, "code": rmap.get(i),
+                         "by": "code" if i == inserted_recent else "model"} for i in order if i in byid]
     comp_raw = {c.get("id"): c.get("text", "") for c in model_out.get("compress", []) if isinstance(c, dict)}
     for cid in list(comp_raw):
         if cid not in byid:
@@ -247,6 +292,34 @@ def assemble(model_out: dict, pool: list[Line], ask: str, lev: dict, sources: di
             continue
         sec[src].append((l, text) if src != "epicenter" else l)
         spent[src] += t; used += t; seen.add(i)
+    # If a required recent turn was omitted or dropped by budget, force it in (evict leftover W/P if needed).
+    if CFG.get("require_recent_when_present", True) and recent_ids:
+        have = {l.id for l, _ in sec["recent_turns"]}
+        if not have:
+            rid = inserted_recent or newest_recent_id(pool)
+            l = byid[rid]
+            text = l.text
+            tkn = est_tokens(text + "\n")
+            for src in ("where_we_are", "pinned"):
+                while sec[src] and (spent["recent_turns"] + tkn > budgets.get("recent_turns", 0) or used + tkn > cap):
+                    drop, dtx = sec[src].pop()
+                    dt = est_tokens(dtx + "\n")
+                    spent[src] -= dt
+                    used -= dt
+                    seen.discard(drop.id)
+            if spent["recent_turns"] + tkn <= budgets.get("recent_turns", 0) and used + tkn <= cap:
+                sec["recent_turns"].append((l, text))
+                spent["recent_turns"] += tkn
+                used += tkn
+                seen.add(l.id)
+                if not any("required recent turn " + l.id in f for f in res.flags):
+                    res.flags.append(f"required recent turn {l.id} inserted by code")
+                if l.id not in rmap or rmap.get(l.id) != CODE_REASON:
+                    rmap[l.id] = CODE_REASON
+                if not any(pr.get("id") == l.id for pr in res.pick_reasons):
+                    res.pick_reasons.append({"id": l.id, "code": CODE_REASON, "by": "code"})
+            else:
+                res.reasons.append("could not include a required recent-turn line under budget")
     # render: load-time first (code, from disk), then per-turn sections in a fixed order
     parts = ["[Iris context - curated by Iris (cortex shadow); use it, do not repeat it]",
              "=== LOAD-TIME (never dropped; guardrails never trimmed) ==="]
@@ -278,6 +351,34 @@ def verify(res: Result, lt, expect: dict, sources: dict, pool: list[Line], cap: 
         l = byid[i]
         if l.drayden and l.text not in res.text:
             drayden_ok = False
+    allowed_codes = set(CFG.get("reason_codes") or [])
+    rmap = {pr["id"]: pr for pr in (res.pick_reasons or [])}
+    auto_epi = {l.id for l in pool if l.source == "epicenter"}
+    reason_ok = True
+    if CFG.get("require_reason", True):
+        for i in res.included_ids:
+            if i in auto_epi:
+                continue
+            pr = rmap.get(i)
+            if not pr:
+                reason_ok = False
+                break
+            if pr.get("by") == "code":
+                if pr.get("code") != CODE_REASON:
+                    reason_ok = False
+                    break
+            elif pr.get("code") not in allowed_codes:
+                reason_ok = False
+                break
+        for pr in res.pick_reasons or []:
+            if pr.get("by") == "model" and pr.get("code") not in allowed_codes:
+                reason_ok = False
+                break
+    recent_ok = True
+    if CFG.get("require_recent_when_present", True):
+        recent_pool = [l.id for l in pool if l.source == "recent_turns"]
+        if recent_pool:
+            recent_ok = any(i in recent_pool for i in res.included_ids)
     return {
         "identity_sha256_match": got.get("identity_core") == expect["identity_core"],
         "guardrails_sha256_match": got.get("guardrails") == expect["guardrails"],
@@ -285,6 +386,8 @@ def verify(res: Result, lt, expect: dict, sources: dict, pool: list[Line], cap: 
         "guest_consent_line_verbatim": bool(gl) and gl in res.text,
         "drayden_lines_verbatim": drayden_ok,
         "under_cap": res.tokens <= cap + 50,   # +50: section headers and joiners, counted conservatively
+        "picks_have_reasons": reason_ok,
+        "recent_present_when_available": recent_ok,
     }
 
 
@@ -331,4 +434,5 @@ def shadow_build(ask: str, sources: dict, lev: dict | None = None, tone: dict | 
     res = assemble(out, pool, ask, lev, sources, budgets)
     res.model = {k: v for k, v in info.items()}
     res.model["tone"] = out.get("tone", "")
+    res.model["pick_reasons"] = res.pick_reasons
     return res, det, extra
