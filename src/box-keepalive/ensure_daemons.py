@@ -4,7 +4,7 @@
 Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
 path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
 
-Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27).
+Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27), epicenter_standard_watch, shadow_watch (2026-11-28).
 Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
 
 Usage:
@@ -39,6 +39,7 @@ def paths():
         "rolling_follower": iris / "jobs" / "rolling-follower",
         "watcher": iris / "jobs" / "call-start-watcher",
         "enrich": enrich,
+        "memory_map": iris / "research" / "memory_map_test",
     }
 
 
@@ -65,6 +66,10 @@ def stop_files_for(p):
         "rolling_follower": [p["rolling_follower"] / "state" / "DAEMON_STOP"],
         "call_start_watcher": [p["watcher"] / "STOP"],
         "beats_from_fan": [enrich / "state" / "BEATS_STOP", *guest, *helper],
+        "epicenter_standard_watch": [
+            p["memory_map"] / "shadow" / "epicenter_standard" / "STOP"
+        ],
+        "shadow_watch": [p["memory_map"] / "shadow" / "WATCHER_STOP"],
     }
 
 
@@ -201,6 +206,106 @@ def start_audio_supervisor(p):
     )
 
 
+def _mm(p):
+    return p.get("memory_map") or (p["iris"] / "research" / "memory_map_test")
+
+
+def check_memory_map_venv(p):
+    """Return (ok, detail). Require the dedicated venv and a working torch import. Never fall back to system python."""
+    py = _mm(p) / "venv" / "bin" / "python"
+    if not py.is_file():
+        return False, (
+            f"memory-map venv interpreter missing: {py}. "
+            "The shadow watchers will not be started. Recreate it with: "
+            f"python3 -m venv {_mm(p) / 'venv'} && {py} -m pip install -r {_mm(p) / 'requirements-venv.txt'} "
+            "--extra-index-url https://download.pytorch.org/whl/cpu"
+        )
+    try:
+        r = subprocess.run(
+            [str(py), "-B", "-c", "import torch"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"memory-map venv at {py} could not be executed to import torch ({type(e).__name__})"
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:240]
+        return False, f"memory-map venv at {py} cannot import torch: {err or ('rc ' + str(r.returncode))}"
+    return True, "ok"
+
+
+def alert_memory_map_venv(p, detail):
+    """Log a clear alert and write a sticky notice. Do not start the watchers. Do not use audio alerts/active."""
+    msg = f"ALERT: memory-map shadow venv is not usable; refusing to start shadow watchers. {detail}"
+    notice = _mm(p) / "shadow" / "VENV_ALERT.txt"
+    already = False
+    try:
+        already = notice.is_file() and detail in notice.read_text(encoding="utf-8")
+    except OSError:
+        already = False
+    if not already:
+        log(f"source={os.environ.get('BOX_KEEPALIVE_SOURCE', 'ensure')} memory_map_venv {msg}")
+        try:
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            stamp = datetime.now(ZoneInfo("America/Phoenix")).strftime("%Y-%m-%d %I:%M:%S %p MST").replace(" 0", " ")
+            notice.write_text(f"{stamp}\n{msg}\n", encoding="utf-8")
+        except OSError:
+            pass
+    class Refused:
+        returncode = 1
+        stdout = f"refused: {detail}"
+    return Refused()
+
+
+def clear_memory_map_venv_alert(p):
+    notice = _mm(p) / "shadow" / "VENV_ALERT.txt"
+    try:
+        if notice.exists():
+            notice.unlink()
+    except OSError:
+        pass
+
+
+def _start_memory_map_script(p, script_name, log_path):
+    """Launch one shadow watcher with nice 10. Never unlinks a stop file."""
+    ok, detail = check_memory_map_venv(p)
+    if not ok:
+        return alert_memory_map_venv(p, detail)
+    clear_memory_map_venv_alert(p)
+    mm = _mm(p)
+    py = mm / "venv" / "bin" / "python"
+    script = mm / "run6" / "scripts" / script_name
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    out = open(log_path, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        ["nice", "-n", "10", str(py), "-u", str(script)],
+        cwd=str(script.parent), stdout=out, stderr=subprocess.STDOUT,
+        start_new_session=True, stdin=subprocess.DEVNULL,
+    )
+    time.sleep(0.8)
+    class R:
+        returncode = 0 if pid_alive(proc.pid) else 1
+        stdout = f"started pid {proc.pid}" if pid_alive(proc.pid) else "failed to stay up"
+    return R()
+
+
+def start_epicenter_standard_watch(p):
+    """Parallel epicenter -> standard+deductive shadow test. Official start is nice -n 10; STOP is never removed here."""
+    return _start_memory_map_script(
+        p, "epicenter_standard_watch.py",
+        _mm(p) / "shadow" / "epicenter_standard" / "watch.log",
+    )
+
+
+def start_shadow_watch(p):
+    """Transcript-tail shadow watcher (queries.jsonl). Resumes saved offsets; no historical backfill. WATCHER_STOP is never removed here."""
+    return _start_memory_map_script(
+        p, "shadow_watch.py",
+        _mm(p) / "shadow" / "watcher.log",
+    )
+
+
 def specs(p=None):
     p = p or paths()
     stops = stop_files_for(p)
@@ -224,6 +329,14 @@ def specs(p=None):
          "cmdline": "audio_supervisor.py run",
          "stop_files": [p["iris"] / "jobs" / "audio-supervisor" / "state" / "SUPERVISOR_STOP"],
          "start": lambda: start_audio_supervisor(p)},
+        {"name": "epicenter_standard_watch", "pid_files": [p["memory_map"] / "shadow" / "epicenter_standard" / "watch.pid"],
+         "cmdline": "run6/scripts/epicenter_standard_watch.py",
+         "stop_files": stops["epicenter_standard_watch"],
+         "start": lambda: start_epicenter_standard_watch(p)},
+        {"name": "shadow_watch", "pid_files": [p["memory_map"] / "shadow" / "watcher.pid"],
+         "cmdline": "run6/scripts/shadow_watch.py",
+         "stop_files": stops["shadow_watch"],
+         "start": lambda: start_shadow_watch(p)},
     ]
 
 
