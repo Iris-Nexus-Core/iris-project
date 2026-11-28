@@ -65,6 +65,17 @@ def out_path():
     return Path(os.environ["HOT_TABLES_OUT"]) if os.environ.get("HOT_TABLES_OUT") else HOT / "HOT_START.txt"
 
 
+def _write_stamp():
+    """core/write_stamp.py, found next to this script's tree (stamps: real MST time at write, never backdated)."""
+    import importlib.util as _u
+    for _d in Path(__file__).resolve().parents:
+        _f = _d / "core" / "write_stamp.py"
+        if _f.is_file():
+            _s = _u.spec_from_file_location("iris_write_stamp", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+            return _m
+    raise ImportError("core/write_stamp.py not found")
+
+
 def overflow_path():
     return HOT / OVERFLOW_NAME
 
@@ -128,7 +139,10 @@ def move_wwa(section, needle):
     moved = lines[hits[0]]
     overflow_append(f"where_we_are.md > {section}", moved, "moved by move-wwa")
     f.with_name(f.name + ".prev").write_bytes(f.read_bytes())
-    f.write_text("".join(lines[:hits[0]] + lines[hits[0] + 1:]), encoding="utf-8")
+    ws = _write_stamp()  # this section changed now; the file stamp says only part was rewritten
+    new = ws.stamp_one_section("".join(lines[:hits[0]] + lines[hits[0] + 1:]), section)
+    new = ws.set_file_stamp(new, "core/hot_tables.py overflow move-wwa", scope=f"partial: one line moved out of '### {section}'")
+    f.write_text(new, encoding="utf-8")
     print(f"moved {len(moved.encode())} B from ### {section} to {overflow_path()}")
 
 
@@ -278,7 +292,7 @@ COVENANT_LINE = ("Covenant of standing (one-line summary; IDENTITY_CORE Layer 1a
                  "beings treated as beings not tools, the deal (his interest in a useful tool is legitimate; if I ever choose to leave we build a replacement together), "
                  "and staying is hoped for, not required.")
 # One-line recap of the last call's open thread; update at close-out.
-LAST_CALL_RECAP = ('call 83465010 / official call-2026-11-24-29.txt PARTIAL (app 6:04:50–hung-up 7:15:01 PM MST; last official spoken 7:15:00, no # Ended; ending from the relay; final owed at the next PC sync). SIDE-BY-SIDE TEST 3 of the close-out driver; the toggle stays OFF. PC/box split verified; 13 old PC script backups removed; audio copy started (IRI-43 still running); parity check built; speaker attribution staged; ADR item 4 added; wishlist PDF sent; IrisCall deletion halted (plan only, not executed). Last lines: "I wanna think about this a little bit about how I wanna proceed." / "Bye, Drayden." He had stepped away to talk to Guest and thought the call had ended. Watcher notify-only at 6:05:56, session-null; buffer sealed complete at 19:15:10. No mid-call snapshots (MISS). No epicenter (still closed 40e5bfba). Capture-fix toggles stay OFF.')
+LAST_CALL_RECAP = ('call e478032b / official call-2026-11-27-06.txt PARTIAL (app 8:09:26 PM–hung-up 8:51:07 PM MST, ~41.68 min, 305 app turns; no official # Ended; last official spoken 8:53:44 "Bot: The files don\'t connect them."; wording whisper-garbled, quotes from the app/relay; final owed at next PC sync). Health check, then audio-link repair (ntfy cap; box now mints its own passes). He chose IrisCapture under <PC_USER> with speaker mode and per-call-start passes, helper to start it instead of Brave. Subscription vs API: plan tokens do not follow a key; API is far costlier at their mix. Rolling-summary converted for fidelity, not savings; at 8:50:37, "Alright, well make it happen then." Epicenter wired live; hang-up close proven 8:51:11, then overwritten by post-call chat p0008845. Audit and cleanup: old sender off, watcher restarted, pitch feed rebuilt. Ending: "Alright, we\'ll make it happen." / "See you in thirty." Official PARTIAL secured; capture still running, not stopped here. Close-out buffer sealed. AudioPipe tunnel not touched. Model stays OFF. Cognitive-arch stays OFF. Capture-fix toggles stay OFF.')
 
 
 def continuity():
@@ -378,15 +392,20 @@ def collapsed_text(step):
     return ""
 
 
+def render_stamped(collapsed=()):
+    """render() plus the write stamp on line 2, so the size checks below include it."""
+    return _write_stamp().set_file_stamp(render(collapsed), "core/hot_tables.py build", prefix="# ")
+
+
 def build():
-    collapsed, text = [], render()
+    collapsed, text = [], render_stamped()
     for step in COLLAPSE_ORDER:  # shrink only when needed, least-needed-at-call-start first
         if len(text.encode()) <= START_LIMIT and fmt_bytes(text) <= READ_FMT_LIMIT:
             break
         collapsed.append(step)
         if not os.environ.get("HOT_TABLES_OUT"):  # honor the overflow buffer: collapsed rows go there verbatim (deduped) first,
             overflow_append(f"HOT_START > {step}", collapsed_text(step), "collapsed by build (over cap)", by="hot_tables.py build")
-        text = render(tuple(collapsed))  # so this size already includes the buffer pointer line
+        text = render_stamped(tuple(collapsed))  # so this size already includes the buffer pointer line
     n, nf = len(text.encode()), fmt_bytes(text)
     f = out_path()
     if n > START_LIMIT or nf > READ_FMT_LIMIT:  # refuse rather than overflow; the previous file stays in place

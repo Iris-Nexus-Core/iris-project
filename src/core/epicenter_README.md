@@ -8,7 +8,7 @@ Design: `ai-memory/design/Epicenter_Buffer_Design_2026-11-19.md`. Script: `/work
 
 A small resident file, `ai-memory/hot/epicenter.md`, that holds the last 3 exchanges (6 entries, 2,048-byte cap, 280 characters per entry) and a focus header with four fields (topic, open, waiting, owed). The script copies, redacts, trims and anchors turn text. It never writes prose. Only Iris writes the focus header, and only when the focus changes. Depth is pointed to by id (`->cm29`) and never copied. An evicted entry leaves one pointer line, with no text, in `ai-memory/warm/epicenter_ledger.jsonl` (append-only, never loaded at call start).
 
-## The command each turn (box, during a call)
+## The command each turn (box, during a call; now automatic, see the daemon section; manual fallback)
 
 During every call, at the start of handling each relayed turn, run this once. It commits my last reply, adds the new turn, evicts, writes the file atomically and prints the buffer. Writing and re-reading happen in one command:
 
@@ -34,6 +34,19 @@ Other commands:
 - Echo: a Drayden line matching an Iris line within 10 seconds is dropped. PC-format logs also go through `perception_flag.echo_lines`, imported unchanged.
 - Overlap: turns are ordered by start time, with log order breaking ties, and marked `overlap`. Merging never crosses a change of speaker.
 - Text only. No audio or voiceprints. Raw transcripts and relays are read-only. Nothing is mirrored per turn.
+
+## Automatic per-turn refresh (daemon, wired 2026-11-27, call e478032b)
+
+`jobs/epicenter-daemon/epicenter_daemon.py` (stdlib only, no model, no API, no network) keeps the buffer current without Iris running anything. It tails the voice monitor's live capture (`/workspace/voice-monitor/live-capture/day-YYYY-MM-DD.jsonl`, read-only: each relayed request and each spoken reply lands there within seconds) and applies every new item with the same functions, lock and rules as `turn` and `reply` (copy, redact, trim, evict, 2,048 B cap). Replies in one relay thread merge into one Iris entry. The focus line is derived by simple word counts (topic = most frequent content words in the last three Drayden entries; open = first clause of the latest ask; waiting/owed from who spoke last). A focus Iris sets by hand differs from the daemon's last write and is then never overwritten for that call.
+
+- Hang-up close: the `The call ended` live-capture item closes the buffer (renaming to the real id from the voice-calls JSON when that file appears). Fallbacks: the call file alone (it is written at hang-up, often within a second of the notice), or 15 minutes with no new live-capture item. After hang-up, `python3 jobs/epicenter-daemon/epicenter_daemon.py last-close` (or `status`, field `last_closed`) shows the id, reason and time. This is in addition to `epicenter.py close` in the close-out order, immediately before `build_digest.py`.
+- Mid-call id: `set-call <8hex>` also writes a drop for the call-start watcher (it cannot see a call id mid-call).
+- Call id: the capture carries none. `epicenter_daemon.py set-call <8hex>` labels the buffer for this call. Without it the buffer uses a provisional `p<seq>` id; at the `The call ended` item the daemon finds the voice-calls call file whose end time matches, renames the buffer to the real id and then closes it (state closed), so `closeout.py` / `epicenter.py close --call <call8>` finds a matching buffer.
+- Close order: the daemon closes at the call-ended notice, before any close-out runs `build_digest.py` (which stays LAST). `epicenter.py close` afterwards is a harmless restamp.
+- A new call (first item after an end notice, or a gap over 45 minutes) ledger-points the old entries and starts a fresh buffer.
+- While a call is live and the capture is advancing, a quiet spell re-saves the buffer unchanged every 5 minutes so it does not read as stale after 10 minutes.
+- Run: `python3 /workspace/iris/jobs/epicenter-daemon/epicenter_daemon.py start|stop|status|once|set-call`. Auto-start: a line in `~/.bashrc` (same pattern as the voice monitor; starts when a box shell starts, never a second copy). Heartbeat: `jobs/epicenter-daemon/state/heartbeat.json`. Log (ids and counts only, never text): `jobs/epicenter-daemon/logs/daemon.log`. Tests: `jobs/epicenter-daemon/tests/test_epicenter_daemon.py`.
+- The manual `turn` command above stays as the fallback when the daemon is down. The Q4 note below (IrisCall / live voice loop) is unchanged: the daemon reads what the voice monitor captured; it does not touch the voice loop, the PC or the audio cortex.
 
 ## Still not wired (not approved)
 

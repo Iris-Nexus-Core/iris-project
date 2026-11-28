@@ -772,14 +772,18 @@ class Run:
         self.step_backup("where_we_are", ["where_we_are"])
         p = self.p("where_we_are")
         t = p.read_text(encoding="utf-8")
-        i = t.find(WWA_MARKER)
-        if i < 0:
+        # Match the section heading at the start of a line only. A mid-line find() hits the
+        # Last-written stamp from a prior driver run ("up to '### Design decisions'"), keeps
+        # the old Next call / Open threads in the tail, and blows the HOT_START cap.
+        m = re.search(r"^" + re.escape(WWA_MARKER) + r"(?:\s|$)", t, re.M)
+        if not m:
             raise Refused(f"where_we_are.md has no '{WWA_MARKER}' marker")
+        i = m.start()
         tail = t[i:]
         head = fill(self.secs["WHERE_WE_ARE"], self.ctx).rstrip("\n") + "\n\n"
         ws = _write_stamp()  # head sections get their own stamp; the tail keeps its bytes (and has none added)
         head = ws.set_file_stamp(ws.stamp_sections(head), "core/closeout.py step 09",
-                                 scope="partial: head rewritten up to '### Design decisions'; unstamped sections may be older")
+                                 scope="partial: head rewritten up to the Design decisions section; unstamped sections may be older")
         p.write_text(head + tail, encoding="utf-8")
         if not p.read_text(encoding="utf-8").endswith(tail):
             raise Refused("where_we_are tail changed")
