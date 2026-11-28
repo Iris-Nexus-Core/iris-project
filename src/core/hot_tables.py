@@ -116,6 +116,10 @@ def overflow_stats():
     return len(t.encode()), len(re.findall(r"(?m)^## .*\| sha [0-9a-f]{12}$", t))
 
 
+HOT_CACHE_LINE = ("- hot_cache: FULL call transcripts, verbatim, append-only. Search it FIRST for what was said: "
+                  "/workspace/iris/hot_cache/hc recall <words> (exact: hc find <words>; how: hot_cache/RECALL_FIRST.md).")
+
+
 def overflow_line():
     n, k = overflow_stats()
     if not n:
@@ -327,6 +331,7 @@ def render(collapsed=()):
     # START HERE: what the first lines must carry even if a reader only sees the head (self-heal SHL-001)
     out.append("\n## START HERE")
     out += ["- " + line("server_calls", e) for e in sc if e["n"] == "start_view"]
+    out.append(HOT_CACHE_LINE)
     out.append(f"- read_plan: {READ_PLAN}")
     out.append(f"- last_call_recap: {LAST_CALL_RECAP}")
     ol = overflow_line()
