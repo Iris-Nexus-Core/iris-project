@@ -1,5 +1,15 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 9:38 AM MST: solo-window seed repeat protection and required close-out open question (Drayden, t3005u)
+
+The solo window had been stuck on the same seed for eight runs since Wednesday because recent close-out journal entries stopped ending with an open question. Drayden said to handle it however Iris likes.
+
+- **Close-out procedure.** Every JOURNAL section must end with its own open question that arose from that call, not a repeat (`Open question: ...` or `**Open question for next time.** ...`). The notes template in `core/closeout.py` now includes the reminder; preflight and step 12 refuse the run if the last real line is missing. Documented in `jobs/closeout-driver/README.md`.
+- **Solo window.** `jobs/thinking-box/solo_window.py` `choose_seed` skips a seed used in the last 3 consecutive runs and picks the next-newest different open question (then the existing heading fallback). The skip is logged. Recent seeds are stored in `state/solo.json` under `recent_seeds`.
+- **Tests.** New cases in `tests/test_solo_window.py` and `tests/test_closeout_driver.py`. The close-out test tree now also copies `ai-memory/rolling_layers.py` and writes a `perception_window.json` with `digest_mode: near_field`, so digest can finish after the Nov 27 rolling-layers hook (a pre-existing fixture gap).
+- **Backups.** `*.backup-20261128-0938` of the edited files. Nothing deleted. Audio jobs, cortex, and the watchdog were not touched. These files are not identity-core files, so `core_gate.py` was not used.
+
+
 ## 2026-11-27, about 11:22 PM to 11:42 PM MST: where_we_are split into IDENTITY_CORE, reference, projects, and an on-request archive (live call 36357d6c, Drayden approved at 11:22 PM)
 
 - **where_we_are.md** is live items only (1,123 tokens) plus pointers to GUARDRAILS.md, IDENTITY_CORE Layer 2/3, and the on-request files. Design decisions and Philosophical threads sections were removed.
