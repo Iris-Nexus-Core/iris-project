@@ -897,26 +897,9 @@ class CallLog:
                 pass
         status(f"LOG  {line}")
 
-    def write_end_marker(self):
-        """Write a close line when the call ends, then flush. Safe to call once."""
-        with self._lock:
-            if getattr(self, "_ended", False) or self._f.closed:
-                return
-            self._f.write(f"# Ended {stamp()}\n")
-            self._f.flush()
-            try:
-                os.fsync(self._f.fileno())
-            except OSError:
-                pass
-            self._ended = True
-
     def close(self):
         with self._lock:
-            try:
-                if not self._f.closed:
-                    self._f.close()
-            except OSError:
-                pass
+            self._f.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1532,10 +1515,6 @@ def run(target_exe=None, append_log=None):
             # Give in-flight transcription a moment
             time.sleep(0.5)
             transcriber.stop()
-        try:
-            call_log.write_end_marker()
-        except Exception:
-            pass
         try:
             call_log.close()
         except Exception:
