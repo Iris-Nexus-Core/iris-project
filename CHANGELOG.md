@@ -11,6 +11,7 @@ Shadow/after-processor only. No replay, no rescore, no live-flag change, no dete
 - **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.4. Section 10 records the decision and reasoning; section 5, the short-answer, the Phase 1 store table, and section 9 step 3 are brought in line. The 20-turn baseline remains the clean 25-ID comparison.
 - **Untouched.** Deterministic packet builder (`context_packager`), supervisor, live flags, replay scripts, IDENTITY_CORE, GUARDRAILS.md, where_we_are.md. No OneDrive mirror in this revision.
 - **Backups (15:08 MST, pre-change):** `context_cortex/cortex.py.backup-20261128-1508-pre-12id`, `cortex_config.json.backup-20261128-1508-pre-12id`, `tests/test_cortex.py.backup-20261128-1508-pre-12id`, `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1508-pre-12id`, `CHANGELOG.md.backup-20261128-1508-pre-12id`.
+- **Backups (15:14 MST, post-apply):** same paths with suffix `backup-20261128-1514-post-12id`, plus `CHANGELOG.md.backup-20261128-1514-post-12id`. Around 3:13 PM MST the live `cortex_config.json` and the design doc were overwritten with the 15:08 pre-change copies (cause not identified; the box is shared). Both were restored immediately from the applied 12-ID versions; these 15:14 copies are the restored state.
 
 ## 2026-11-28, about 3:02 PM MST: cortex two-lane design (Drayden agreed 2:46 PM MST, chat t3097u/t3098u)
 
