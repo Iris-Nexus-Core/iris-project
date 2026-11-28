@@ -822,7 +822,6 @@ def build_live_documents() -> list[dict]:
 
     # warm labels (always present as structural targets)
     for title, rel, entry in (
-        ("rolling summary", "hot/rolling_summary.md", "rolling_summary"),
         ("last turns", "warm/last_turns.md", "last_turns"),
         ("warm memory", "warm/README.md", "warm_folder"),
     ):
@@ -834,6 +833,15 @@ def build_live_documents() -> list[dict]:
             title=title,
             body=title,
         ))
+    # 2026-11-28: rolling summary label retagged hot (path, area, id consistent)
+    add(_doc(
+        loc_id="hot|hot/rolling_summary.md|rolling_summary",
+        area="hot",
+        file="hot/rolling_summary.md",
+        entry="rolling_summary",
+        title="rolling summary",
+        body="rolling summary",
+    ))
 
     return docs
 
