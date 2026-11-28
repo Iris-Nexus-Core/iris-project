@@ -39,11 +39,15 @@ Checks (each failure names the file, what is stale, and why)
        14,022 cut to about the first 33 and last 12 lines. --call-start-files overrides the list
        (comma-separated; 'none' turns the extra files off).
 """
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 import argparse, hashlib, json, re, sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-BASE = Path("/workspace/iris/ai-memory")
+BASE = Path(f"{PROJECT_ROOT}/ai-memory")
 DEFAULTS = {
     "digest": BASE / "hot/near_field_digest.txt",  # canonical box digest (was the PC staging copy near_field_digest.pc.txt)
     "hot_start": BASE / "hot/HOT_START.txt",
