@@ -1,5 +1,17 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 4:06 PM MST: split-vocabulary fallback in two-pass search (Drayden, call f509a432, 3:56 PM MST)
+
+Guarded ranking change in the hot-cache conversation helper only. Public function signatures and the `hc find` / `hc find2` CLI are unchanged. `jobs/voice-ownership/shadow_pipeline/fast_lane.py` was not edited (a concurrent job is wiring it to this helper).
+
+- **Behavior.** When a multi-word query's topic terms never co-occur on one line, pass 2's AND is empty and the pass-1 fallback now ranks those hits by how many topic terms appear in the hit plus nearby lines in the same record (±3 lines or within 2 minutes), then on-line count, then newest. When terms already share a line, pass-2 AND ranking is unchanged. Single-word searches are unchanged (the neighbor rank is not applied). Revert: `hot_cache/two_pass.json` `"split_vocab_fallback": false`, or `HOT_CACHE_SPLIT_VOCAB=0`. Window size and the hit/record-read cap (200) live in the same file (`split_vocab_neighbor_lines`, `split_vocab_neighbor_minutes`, `split_vocab_hit_cap`).
+- **Files.** `hot_cache/hot_cache.py` (fallback path only; new `rank_split_vocab_fallback`); `hot_cache/two_pass.json` (new keys); `hot_cache/RECALL_FIRST.md` (one sentence on the guarded fallback). `two_pass_search(...)` signature unchanged; result dict gains `split_vocab_ranked`.
+- **Tests.** `tests/test_hot_cache.py`: three new cases — fallback ranking applies only when there is no same-line co-occurrence; single-word top hits identical with the toggle on or off; co-occurring multi-word (pass-2 AND) top hits identical with the toggle on or off. `python3 -m unittest tests.test_hot_cache`: 13 tests, all passed (10 existing + 3 new). `hc verify`: OK (495 records, 0 bad).
+- **Latency (15-query set).** Before: median 0.63 s, p90 1.27 s, max 2.98 s. After: median 0.70 s, p90 1.29 s, max 2.93 s. The fallback query `qwen intuition` went from 2.40 s median to 2.58 s. The neighbor-rank step alone, on those 50 pass-1 hits (31 records), was 63 ms median / 64 ms max. The 10 s prototype worst case does not appear; reads are capped at 200 hits and 200 records.
+- **Backups.** `hot_cache/hot_cache.py.backup-20261128-1559-pre-split-fallback`, `hot_cache/two_pass.json.backup-20261128-1559-pre-split-fallback`, `hot_cache/RECALL_FIRST.md.backup-20261128-1559-pre-split-fallback`, `tests/test_hot_cache.py.backup-20261128-1559-pre-split-fallback`, `CHANGELOG.md.backup-20261128-1559-pre-split-fallback`.
+- **Untouched.** Identity-core files, `core_gate.py`, packager, cortex, audio supervisor, `ensure_daemons.py`, `hc recall`, fact lookup, `fast_lane.py`, send_task jobs. No keepalive registration (CLI only).
+
+
 ## 2026-11-28, about 3:34 PM MST: two-pass conversation search (Drayden, call f509a432, 3:25 PM MST)
 
 Small reversible change to the conversation search helper only. Fact lookups, outside-world lookups, and send_task jobs were not changed. No daemon was added (CLI only).
