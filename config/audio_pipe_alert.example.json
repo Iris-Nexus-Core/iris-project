@@ -1,0 +1,36 @@
+{
+  "enabled": true,
+  "poll_seconds": 2.0,
+  "grace_seconds": 60.0,
+  "restart_after_seconds": 30.0,
+  "packet_stale_seconds": 8.0,
+  "status_stale_seconds": 15.0,
+  "words_stale_seconds": 20.0,
+  "call_fresh_seconds": 900.0,
+  "notice_hold_seconds": 900.0,
+  "control_enabled": true,
+  "control_min_interval_seconds": 20.0,
+  "note": "Audio-pipe red-flag watchdog (2026-11-27, call 7af6abd8). Set enabled to false to silence alerts without stopping the process. A drop during a live call is RED after grace_seconds; a drop with no active call is an expected disconnect. At restart_after_seconds the box sends a sealed start command to the PC helper. A powered-off PC cannot be started remotely.",
+  "status_path": "/dev/shm/iris-audio/status.json",
+  "words_path": "/dev/shm/iris-audio/words.jsonl",
+  "beats_path": "/dev/shm/iris-audio/beats.json",
+  "alerts_dir": "/workspace/iris/alerts",
+  "state_path": "/workspace/iris/jobs/audio-enrich/state/pipe_watchdog.json",
+  "log_path": "/workspace/iris/jobs/audio-enrich/logs/watchdog.log",
+  "receiver_log": "/workspace/iris/jobs/audio-enrich/logs/receiver.log",
+  "stream_box_needle": "stream_box.py",
+  "live_capture_dir": "/workspace/voice-monitor/live-capture",
+  "search_index": "/home/box/sand-data/search-index.db",
+  "voice_calls_dirs": [
+    "/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls",
+    "/home/box/sand-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls"
+  ],
+  "closeout_run_dir": "/workspace/iris/jobs/closeout-buffer/run",
+  "token_path": "/workspace/iris/jobs/audio-enrich/secrets/features_token.txt",
+  "routine_check": {
+    "path": "/workspace/iris/alerts/status.json",
+    "condition": "active_red == true",
+    "also": "any file /workspace/iris/alerts/active/audio_pipe_*.json with active=true and severity=RED",
+    "poll_note": "Routines run at most every 5 minutes. Check status.json; if active_red is true, message Drayden in chat with the summary and the alert_path."
+  }
+}
