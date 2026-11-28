@@ -1,15 +1,15 @@
 {
   "enabled": true,
   "poll_seconds": 2.0,
-  "grace_seconds": 60.0,
-  "restart_after_seconds": 30.0,
+  "_superseded_grace_seconds": 60.0,
+  "_superseded_restart_after_seconds": 30.0,
   "packet_stale_seconds": 8.0,
   "status_stale_seconds": 15.0,
   "words_stale_seconds": 20.0,
   "call_fresh_seconds": 900.0,
   "notice_hold_seconds": 900.0,
   "control_enabled": true,
-  "control_min_interval_seconds": 20.0,
+  "_superseded_control_min_interval_seconds": 20.0,
   "note": "Audio-pipe red-flag watchdog (2026-11-27, call 7af6abd8). Set enabled to false to silence alerts without stopping the process. A drop during a live call is RED after grace_seconds; a drop with no active call is an expected disconnect. At restart_after_seconds the box sends a sealed start command to the PC helper. A powered-off PC cannot be started remotely.",
   "status_path": "/dev/shm/iris-audio/status.json",
   "words_path": "/dev/shm/iris-audio/words.jsonl",
@@ -32,5 +32,7 @@
     "condition": "active_red == true",
     "also": "any file /workspace/iris/alerts/active/audio_pipe_*.json with active=true and severity=RED",
     "poll_note": "Routines run at most every 5 minutes. Check status.json; if active_red is true, message Drayden in chat with the summary and the alert_path."
-  }
+  },
+  "maintenance_config": "/workspace/iris/config/audio_pipe_maintenance.json",
+  "_maintenance_note": "2026-11-27: restart_after_seconds (30), grace_seconds (60) and control_min_interval_seconds (20) now live ONLY in the maintenance config as timing.pc_start_seconds, red_seconds and start_resend_min_interval_seconds. The underscore copies here are inert records of the old values (nothing deleted). If the maintenance config is unreadable the watchdog falls back to the same compiled-in defaults."
 }
