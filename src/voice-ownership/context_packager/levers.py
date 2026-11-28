@@ -9,8 +9,9 @@ turns kept) and fills the rest with tone moments.
 Load-time block (added 2026-11-27, Drayden, call 36357d6c): identity_core and GUARDRAILS.md are rendered first,
 ahead of every per-turn section. GUARDRAILS.md is verbatim (no lever touches it) and is never trimmed or dropped.
 identity_core is never dropped (its richness lever still applies as before). total_cap_tokens counts the whole
-packet but only per-turn sections are ever dropped to meet it; if the load-time block alone exceeds the cap it is
-still kept whole.
+packet but only per-turn sections are ever dropped or trimmed to meet it; if the load-time block alone exceeds the cap it is
+still kept whole. where_we_are, when included, is always kept in source order (head, up to WHERE_WE_ARE_RESERVED_TOKENS);
+other per-turn sections are trimmed first if needed (TRIM_FOR_WWA, never locked slices).
 """
 from __future__ import annotations
 
@@ -40,6 +41,19 @@ ORDER = LOAD_TIME + PER_TURN
 ROLE = {"identity_core": "system", "guardrails": "system", "pinned": "system"}
 IDENTITY_MODES = ("full", "condensed", "minimal")
 CUT = "[...trimmed...]"
+
+# Always include this many tokens of where_we_are (source-order head) under the
+# 8,000 total cap. 1,400 held every still-valid labeled line on the 2026-11-28
+# baseline. The section lever cap may be higher; this is the reserved amount.
+WHERE_WE_ARE_RESERVED_TOKENS = 1400
+
+# When reserved where_we_are would overflow the total cap, shrink these per-turn
+# sections first (never locked load-time slices). pinned is the largest flexible
+# slice (newest lines kept). epicenter and recent_turns stay whole if possible.
+TRIM_FOR_WWA = ("rolling_summary", "present_shape", "pinned")
+
+MONITOR_PATH = ROOT / "jobs/voice-ownership/logs/where_we_are_monitor.jsonl"
+ALERTS_LOG = ROOT / "alerts/alerts.log"
 
 
 def baseline() -> dict:
@@ -199,30 +213,227 @@ def per_turn_sections(levers: dict, sources: dict[str, str]) -> list[Piece]:
                                 truncated=CUT in t or len(t) < len(sources[name]) - 5))
     return pieces
 
+def _retrim_piece(piece: Piece, cap_tok: int, sources: dict) -> Piece:
+    """Re-apply the section's trim rule (head for where_we_are, tail for pinned/epicenter,
+    newest-turns-first for recent) down to cap_tok. cap_tok <= 0 yields an empty piece."""
+    raw = sources.get(piece.name, piece.text)
+    if cap_tok is None or cap_tok <= 0:
+        text = ""
+    elif piece.name == "recent_turns":
+        text = recent_text(raw, cap_tok)
+    elif piece.name in ("pinned", "epicenter"):
+        text = _tail_lines(raw, cap_tok)
+    else:
+        text = _head_lines(raw, cap_tok)
+    tok = est_tokens(text) if text.strip() else 0
+    return Piece(piece.name, text, piece.priority, piece.role, tok,
+                 truncated=bool(text.strip()) and (CUT in text or len(text) < len(raw) - 5),
+                 load_time=piece.load_time)
 
-def apply_levers(levers: dict, sources: dict[str, str]) -> list[Piece]:
-    """Load-time block first, then per-turn sections. total_cap_tokens drops lowest-priority per-turn sections
-    whole until the packet fits; the load-time block is never dropped or trimmed to meet it."""
+
+def _fit_total_cap(lt: list[Piece], per: list[Piece], cap: int, sources: dict) -> tuple[list[Piece], dict]:
+    """Always include where_we_are in source order (head, up to WHERE_WE_ARE_RESERVED_TOKENS)
+    when that section was built. Locked load-time slices are never trimmed or dropped.
+    If the packet would exceed cap, trim TRIM_FOR_WWA items first (then any remaining
+    lowest-priority per-turn sections). Head-trim where_we_are only if it still does
+    not fit; drop it only when remaining room is 0."""
+    report = {"trimmed_to_fit": [], "dropped_for_cap": []}
+    room = max(0, cap - sum(p.tokens for p in lt))
+    wwa = next((p for p in per if p.name == "where_we_are"), None)
+    others = [p for p in per if p.name != "where_we_are"]
+
+    reserved = 0
+    if wwa:
+        want = min(wwa.tokens, WHERE_WE_ARE_RESERVED_TOKENS, room)
+        if want <= 0:
+            report["dropped_for_cap"].append("where_we_are")
+            wwa = None
+        elif want < wwa.tokens:
+            before = wwa.tokens
+            wwa = _retrim_piece(wwa, want, sources)
+            reserved = wwa.tokens
+            report["trimmed_to_fit"].append(
+                {"name": "where_we_are", "tokens_before": before, "tokens_after": reserved, "reason": "reserved_head"})
+        else:
+            reserved = wwa.tokens
+
+    other_room = max(0, room - reserved)
+
+    def others_sum() -> int:
+        return sum(p.tokens for p in others)
+
+    def shrink_named(name: str) -> bool:
+        idx = next((i for i, p in enumerate(others) if p.name == name), None)
+        if idx is None or others_sum() <= other_room:
+            return False
+        piece = others[idx]
+        new_cap = piece.tokens - (others_sum() - other_room)
+        if new_cap < 20:
+            report["dropped_for_cap"].append(name)
+            others.pop(idx)
+            return True
+        others[idx] = _retrim_piece(piece, new_cap, sources)
+        report["trimmed_to_fit"].append(
+            {"name": name, "tokens_before": piece.tokens, "tokens_after": others[idx].tokens})
+        return True
+
+    for name in TRIM_FOR_WWA:
+        while others_sum() > other_room and any(p.name == name for p in others):
+            if not shrink_named(name):
+                break
+
+    while others and others_sum() > other_room:
+        last = others[-1]
+        new_cap = last.tokens - (others_sum() - other_room)
+        if new_cap < 20:
+            report["dropped_for_cap"].append(last.name)
+            others.pop()
+            continue
+        others[-1] = _retrim_piece(last, new_cap, sources)
+        report["trimmed_to_fit"].append(
+            {"name": last.name, "tokens_before": last.tokens, "tokens_after": others[-1].tokens})
+        break
+
+    if wwa and reserved + others_sum() > room:
+        want = room - others_sum()
+        if want < 20:
+            report["dropped_for_cap"].append("where_we_are")
+            wwa = None
+        elif want < wwa.tokens:
+            before = wwa.tokens
+            wwa = _retrim_piece(wwa, want, sources)
+            report["trimmed_to_fit"].append(
+                {"name": "where_we_are", "tokens_before": before, "tokens_after": wwa.tokens})
+
+    by_name = {p.name: p for p in others}
+    if wwa and wwa.text.strip():
+        by_name["where_we_are"] = wwa
+    fitted = [by_name[n] for n in PER_TURN if n in by_name and by_name[n].text.strip()]
+    return fitted, report
+
+
+def apply_levers(levers: dict, sources: dict[str, str], report: dict | None = None) -> list[Piece]:
+    """Load-time block first, then per-turn sections. total_cap_tokens is enforced
+    without dropping or trimming locked load-time slices. When where_we_are is
+    included, it is always kept (source-order head, up to WHERE_WE_ARE_RESERVED_TOKENS)
+    and lower-flex per-turn items are trimmed first if the cap requires it. If
+    where_we_are is not in the packet, lowest-priority per-turn sections are still
+    dropped whole until the packet fits (previous behaviour)."""
     validate(levers)
     lt = load_time_artifacts(levers, sources)
     per = per_turn_sections(levers, sources)
     cap = levers.get("total_cap_tokens")
+    cap_report = {"trimmed_to_fit": [], "dropped_for_cap": []}
     if cap:
-        room = max(0, cap - sum(p.tokens for p in lt))
-        while per and sum(p.tokens for p in per) > room:
-            per.pop()
+        if any(p.name == "where_we_are" for p in per):
+            per, cap_report = _fit_total_cap(lt, per, cap, sources)
+        else:
+            room = max(0, cap - sum(p.tokens for p in lt))
+            while per and sum(p.tokens for p in per) > room:
+                cap_report["dropped_for_cap"].append(per[-1].name)
+                per.pop()
+    if report is not None:
+        report.clear()
+        report.update(cap_report)
     return lt + per
 
 
+def _in_unittest() -> bool:
+    import sys
+    return "unittest" in sys.modules
+
+
+def _call_status() -> dict:
+    try:
+        return json.loads((ROOT / "alerts" / "status.json").read_text())
+    except Exception:
+        return {}
+
+
+def record_wwa_monitor(pkg: PackagedContext, cap_report: dict, cap: int | None,
+                       monitor_path: Path | None = None, alerts_path: Path | None = None) -> dict:
+    """Size-only log for the real (non-shadow) build_packet path. The shadow pipeline
+    writes its own monitor flags to logs/shadow_pipeline/shadow_turns.jsonl and
+    should call build_packet(..., monitor=False). If where_we_are is missing, the
+    packet is over cap, or other items were trimmed to fit, also append a FLAG
+    line to alerts.log. Never writes packet text."""
+    import os
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    wwa = next((p for p in pkg.pieces if p.name == "where_we_are"), None)
+    trimmed_other = [t for t in (cap_report or {}).get("trimmed_to_fit", []) if t.get("name") != "where_we_are"]
+    dropped_other = [n for n in (cap_report or {}).get("dropped_for_cap", []) if n != "where_we_are"]
+    included = wwa is not None and bool(wwa.text.strip())
+    over = bool(cap) and pkg.est_tokens > cap
+    flags = []
+    if not included:
+        flags.append("missing")
+    if over:
+        flags.append("over_cap")
+    if trimmed_other or dropped_other:
+        flags.append("trimmed_other")
+    rec = {
+        "at": datetime.now(ZoneInfo("America/Phoenix")).strftime("%Y-%m-%d %H:%M:%S MST"),
+        "where_we_are_included": included,
+        "where_we_are_tokens": wwa.tokens if wwa else 0,
+        "where_we_are_truncated": bool(wwa and wwa.truncated),
+        "packet_tokens": pkg.est_tokens,
+        "cap": cap,
+        "under_cap": (pkg.est_tokens <= cap) if cap else True,
+        "trimmed_to_fit": list((cap_report or {}).get("trimmed_to_fit", [])),
+        "dropped_for_cap": list((cap_report or {}).get("dropped_for_cap", [])),
+        "dropped": list(pkg.dropped),
+        "flags": flags,
+        "user_tokens": est_tokens(pkg.user_text),
+    }
+    path = Path(monitor_path or os.environ.get("IRIS_WWA_MONITOR_PATH") or MONITOR_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+    if flags:
+        alert = Path(alerts_path or os.environ.get("IRIS_WWA_ALERTS_PATH") or ALERTS_LOG)
+        line = {"at": rec["at"], "event": "FLAG", "id": "where_we_are_monitor",
+                "reason": "where_we_are packet: " + ", ".join(flags),
+                "where_we_are_included": included, "packet_tokens": rec["packet_tokens"],
+                "cap": cap, "flags": flags,
+                "trimmed_to_fit": rec["trimmed_to_fit"], "dropped_for_cap": rec["dropped_for_cap"]}
+        with alert.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n")
+    return rec
+
+
 def build_packet(user_text: str, levers: dict | None = None, sources: dict | None = None,
-                 fmt: str = "chat_window") -> PackagedContext:
+                 fmt: str = "chat_window", monitor: bool | None = None) -> PackagedContext:
+    """Assemble the deterministic packet. monitor=False skips the standalone jsonl
+    (used by the shadow pipeline, which logs to shadow_turns.jsonl instead).
+    monitor=True always records. monitor=None records only on a live call and
+    not under unittest."""
+    import os
     levers = levers or baseline()
     sources = sources if sources is not None else load_sources()
-    pieces = apply_levers(levers, sources)
+    cap_report: dict = {}
+    pieces = apply_levers(levers, sources, report=cap_report)
     total = est_tokens(user_text) + sum(p.tokens for p in pieces)
     dropped = [n for n in ORDER if n not in [p.name for p in pieces]]
     gp = next(p for p in pieces if p.name == "guardrails")
+    cap = levers.get("total_cap_tokens")
     meta = {"levers": levers, "guardrails_sha256": sha256_text(gp.text),
             "load_time_tokens": sum(p.tokens for p in pieces if p.load_time),
-            "per_turn_tokens": sum(p.tokens for p in pieces if not p.load_time)}
-    return PackagedContext(fmt, FORMATTERS[fmt](pieces, user_text), pieces, dropped, total, user_text, meta)
+            "per_turn_tokens": sum(p.tokens for p in pieces if not p.load_time),
+            "cap_report": cap_report}
+    pkg = PackagedContext(fmt, FORMATTERS[fmt](pieces, user_text), pieces, dropped, total, user_text, meta)
+    if monitor is None:
+        force = os.environ.get("IRIS_WWA_MONITOR")
+        if force == "0":
+            monitor = False
+        elif force == "1":
+            monitor = True
+        else:
+            monitor = bool(_call_status().get("call_live")) and not _in_unittest()
+    if monitor:
+        try:
+            meta["wwa_monitor"] = record_wwa_monitor(pkg, cap_report, cap)
+        except Exception:
+            pass   # monitoring must never fail a packet build
+    return pkg
