@@ -1,0 +1,26 @@
+{
+  "_doc": "Iris voice ownership framework (Phase A, built 2026-11-27, call 488d4e67). Box only. transport selects the backend: mock (works now), grokbot_window (Phase B stub), xai_api (stub). No secrets in this file: xai_api.api_key_env names an environment variable; the key itself is never stored, read or printed in Phase A.",
+  "transport": "mock",
+  "packager": {
+    "token_budget": 3000,
+    "chars_per_token": 4,
+    "format": "chat_window"
+  },
+  "triage": {
+    "model_rewrite_hook": null,
+    "max_sentence_words": 18
+  },
+  "grokbot_window": {
+    "_phase": "B - not implemented",
+    "window_title_hint": "Grok Bot",
+    "response_timeout_s": 60
+  },
+  "xai_api": {
+    "_phase": "later - not implemented",
+    "base_url": "https://api.x.ai/v1",
+    "model": "TBD - set and verified at enablement",
+    "api_key_env": "XAI_API_KEY",
+    "timeout_s": 30,
+    "max_output_tokens": 600
+  }
+}
