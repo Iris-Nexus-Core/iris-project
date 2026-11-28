@@ -4,9 +4,26 @@
   "active_source": "pc_pipe",
   "guest_config": "/workspace/iris/config/thinking_box.json",
   "sources": {
-    "pc_pipe": {"recognizer_port": 18795, "owner": "receiver (audio_receiver.py)", "state": "live"},
-    "browser": {"recognizer_port": 18796, "owner": "browser_ingest.py", "state": "staged, off"},
-    "owned_app": {"recognizer_port": null, "owner": "none yet", "state": "not implemented"}
+    "pc_pipe": {
+      "recognizer_port": 18795,
+      "owner": "receiver (audio_receiver.py)",
+      "state": "live"
+    },
+    "browser": {
+      "recognizer_port": 18796,
+      "owner": "browser_ingest.py",
+      "state": "staged, off"
+    },
+    "owned_app": {
+      "recognizer_port": null,
+      "owner": "none yet",
+      "state": "not implemented"
+    },
+    "pc_hosted_pull": {
+      "recognizer_port": 18800,
+      "owner": "pc_hosted_pull.py (box) pulling from pc_host.py (PC)",
+      "state": "staged, off"
+    }
   },
   "browser_capture": {
     "enabled": false,
@@ -20,5 +37,12 @@
     "ticket_ttl_seconds": 21600,
     "ring_seconds": 30.0,
     "max_msg_samples": 1600
-  }
+  },
+  "pc_hosted_pull": {
+    "enabled": false,
+    "route_to_recognizer": false,
+    "fanout_port": 18800,
+    "min_accept_interval_seconds": 1.0
+  },
+  "_pc_hosted_pull": "Added 2026-11-27 about 6:55 PM MST (Drayden, call 7af6abd8, option 3): the PC hosts the capture page and ingest (pc_host.py on 127.0.0.1:8790 behind a PC quick tunnel) and the box DIALS OUT and pulls (pc_hosted_pull.py). OFF: enabled false, route_to_recognizer false, active_source stays pc_pipe. Address and pull ticket arrive sealed over ntfy (cortex_seal.py)."
 }

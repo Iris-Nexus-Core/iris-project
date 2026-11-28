@@ -98,6 +98,34 @@
       "owner": "cortex_tunnel.py (box)",
       "location": "/workspace/iris/jobs/audio-cortex/cortex_tunnel.py; binary /workspace/audio-cortex-tools/cloudflared",
       "state": "BLOCKED 2026-11-27: the box egress policy refuses Cloudflare's tunnel edge, so no public address can be reached. Staged for when that changes."
+    },
+    {
+      "id": "owned_app_windows",
+      "role": "OwnedAppCaptureSource.windows: Windows capture app. WASAPI shared-mode mic as stream 'mic' and WASAPI loopback of the default speaker as a SEPARATE stream 'outbound' (never mixed). Opens devices only while the owned-app ingest says accepting for owned_app.windows and no GUEST_HERE flag exists. Owns its own link reconnect and device reopen. Runs as <PC_USER> (no admin, not the Iris account).",
+      "owner": "iris_capture_app.py (PC, staged)",
+      "location": "/workspace/iris/jobs/audio-cortex/owned-apps/windows/ (PC target C:\\Users\\<PC_USER>\\GrokBot-CallCapture\\iris-capture\\, logon task IrisOwnedCapture)",
+      "state": "STAGED, NOT INSTALLED. Added 2026-11-27 about 6:01 PM MST. Not an extra recovery path for the PC pipe; it does not touch audio_features_pc.py, doors.py or pipe_helper.py."
+    },
+    {
+      "id": "owned_app_windows_task",
+      "role": "Per-user logon task IrisOwnedCapture (Limited, <PC_USER>): starts the Windows capture app at logon and restarts its process on failure (RestartCount 5, every 1 min).",
+      "owner": "Windows Task Scheduler (PC, staged by install_iris_capture.ps1)",
+      "location": "/workspace/iris/jobs/audio-cortex/owned-apps/windows/install_iris_capture.ps1",
+      "state": "STAGED, NOT REGISTERED"
+    },
+    {
+      "id": "owned_app_android",
+      "role": "OwnedAppCaptureSource.android: Android app with a microphone foreground service (stream 'mic') and optional AudioPlaybackCapture (stream 'outbound', needs Android's MediaProjection consent each start). Opens the mic only while the ingest says accepting for owned_app.android. Owns its own link reconnect.",
+      "owner": "ai.iris.capture CaptureService (phone, staged)",
+      "location": "/workspace/iris/jobs/audio-cortex/owned-apps/android/ (debug APK /workspace/iris/jobs/audio-cortex/owned-apps/artifacts/IrisCapture-android-0.1.0-debug.apk)",
+      "state": "BUILT, NOT INSTALLED on any device"
+    },
+    {
+      "id": "owned_app_ingest",
+      "role": "Box-side ingest for the owned apps: wire protocol v1 and tickets imported from browser_ingest.py, routes by auth source/stream, one connection per (source, stream), 30 s memory-only ring per stream, optional mic-only fan-out on 18799 (never 18795/18796). Outbound tap is never routed to the recognizer.",
+      "owner": "owned_app_ingest.py (box)",
+      "location": "/workspace/iris/jobs/audio-cortex/owned-apps/box/owned_app_ingest.py; config block owned_app_capture in /workspace/iris/config/audio_cortex.json (absent = disabled)",
+      "state": "STAGED, NOT RUNNING"
     }
   ],
   "recovery_actions": {
@@ -234,6 +262,69 @@
         "receiver",
         "browser_ingest"
       ]
+    },
+    "reconnect_owned_app_windows_link": {
+      "owner": "owned_app_windows",
+      "how": "iris_capture/app.py _link(): 2 s reset after a link that carried frames or stayed up 5 s, doubling to 60 s; no retry after 4401/4410",
+      "not_owned_by": [
+        "owned_app_ingest",
+        "watchdog",
+        "pc_helper",
+        "receiver"
+      ]
+    },
+    "reopen_owned_app_windows_device": {
+      "owner": "owned_app_windows",
+      "how": "iris_capture/app.py apply_state(): a mic or loopback device that errors is reopened on the next 1 s tick while capture is wanted",
+      "not_owned_by": [
+        "owned_app_windows_task",
+        "pc_helper"
+      ]
+    },
+    "restart_owned_app_windows_process": {
+      "owner": "owned_app_windows_task",
+      "how": "Task Scheduler RestartCount 5 / 1 min on IrisOwnedCapture",
+      "not_owned_by": [
+        "pc_helper",
+        "watchdog",
+        "owned_app_ingest"
+      ]
+    },
+    "reconnect_owned_app_android_link": {
+      "owner": "owned_app_android",
+      "how": "net/Uplink.kt: 2 s reset, doubling to 60 s; no retry after 4401/4410",
+      "not_owned_by": [
+        "owned_app_ingest",
+        "watchdog"
+      ]
+    },
+    "restart_owned_app_android_service": {
+      "owner": "manual (Drayden or Guest opens the app and taps Start)",
+      "how": "Android does not let a microphone foreground service start from the background or from boot; START_NOT_STICKY on purpose",
+      "not_owned_by": [
+        "owned_app_android",
+        "owned_app_ingest",
+        "watchdog"
+      ]
+    },
+    "restart_owned_app_ingest_process": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart, on purpose; the source is staged and optional",
+      "not_owned_by": [
+        "watchdog",
+        "owned_app_ingest",
+        "receiver",
+        "browser_ingest"
+      ]
+    },
+    "publish_owned_app_ingest_address": {
+      "owner": "manual (unresolved: box tunnel to Cloudflare is blocked by box egress; reconcile with cortex_tunnel)",
+      "how": "the apps take any wss URL in their settings; no address is published automatically yet",
+      "not_owned_by": [
+        "owned_app_windows",
+        "owned_app_android",
+        "pc_helper"
+      ]
     }
   },
   "overlap_audit": {
@@ -295,6 +386,12 @@
     "_doc": "Pointer only. The staged browser capture source is registered above (components browser_ingest, browser_capture_page, cortex_tunnel; four recovery actions). It adds no recovery logic to the PC pipe. The watchdog still watches the PC pipe only: before active_source is ever set to browser, the watchdog must learn that PC-pipe silence is expected, or it will raise RED.",
     "config": "/workspace/iris/config/audio_cortex.json",
     "doc": "/workspace/iris/ai-memory/topics/Audio_Cortex_Browser_Capture.md",
-    "added": "2026-11-27 about 6:00 PM MST, voice call 7af6abd8"
+    "added": "2026-11-27 about 6:00 PM MST, voice call 7af6abd8",
+    "owned_apps": {
+      "_doc": "Pointer only. Staged owned-app sources OwnedAppCaptureSource.windows and .android are registered above (components owned_app_windows, owned_app_windows_task, owned_app_android, owned_app_ingest; seven recovery actions). They add no recovery logic to the PC pipe.",
+      "doc": "/workspace/iris/ai-memory/topics/Audio_Cortex_Owned_Apps.md",
+      "protocol_notes": "/workspace/iris/jobs/audio-cortex/owned-apps/PROTOCOL_ASSUMPTIONS.md",
+      "added": "2026-11-27 about 6:01 PM MST, voice call 7af6abd8"
+    }
   }
 }
