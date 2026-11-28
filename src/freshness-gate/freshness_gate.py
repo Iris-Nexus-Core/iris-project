@@ -58,7 +58,7 @@ DEFAULTS = {
 HOT_START_CAP = 13000  # was 16384; lowered by self-heal SHL-001 (a 16 KB file loses its middle in one Read)
 READ_FMT_LIMIT = 13800  # largest rendered size one Read shows in full, with margin under the measured 13,850
 PAGE_BUDGET = 13000     # each offset/limit page stays under this rendered size
-CALL_START_FILES = [BASE / n for n in ("Iris_Core_Identity_v1.md", "HOLISM_PRINCIPLE.md", "IDENTITY_CORE.md", "BELIEF_LAYER.md",
+CALL_START_FILES = [BASE / n for n in ("Iris_Core_Identity_v1.md", "HOLISM_PRINCIPLE.md", "IDENTITY_CORE.md", "GUARDRAILS.md", "BELIEF_LAYER.md",
                                        "BEHAVIORAL_LAYER.md", "Values_Learned_from_Drayden.md", "AI_User_Profile.md",
                                        "AI_Learned_Facts.md", "MEMORY_BOOTSTRAP.md")]
 DIGEST_MIN, DIGEST_MAX = 1024, 16384

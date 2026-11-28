@@ -9,7 +9,8 @@ ID = "# IDENTITY_CORE\nIntro line.\n\n## Layer 1: Fixed values\n" + "v " * 100 +
 REC = "# RECENT\n\n## Last 4 turns of call x\n" + "\n".join(f"1:0{i}:00 PM Drayden: turn {i} " + "w " * 30 for i in range(4)) + \
       "\n\n## Tone moments\n- tone one " + "t " * 30
 PIN = "# PINNED\n# Built\n\n" + "\n".join(f"- pinned line {i} " + "x " * 30 for i in range(10))
-SRC = {"identity_core": ID, "pinned": PIN, "epicenter": "# EPICENTER\n# Last written\nFOCUS a\nEp-01 hi", "recent_turns": REC,
+GUARD = "# GUARDRAILS\nGuest consent line, verbatim.\nPersonB guard: do not contact PersonB.\n  indented line kept as is  \n"
+SRC = {"identity_core": ID, "guardrails": GUARD, "pinned": PIN, "epicenter": "# EPICENTER\n# Last written\nFOCUS a\nEp-01 hi", "recent_turns": REC,
        "where_we_are": "## WHERE\n### Next call\n- next\n### Open threads\n" + "\n".join(f"- thread {i} " + "y " * 30 for i in range(10)),
        "present_shape": "shape", "rolling_summary": "rolling"}
 
@@ -61,7 +62,7 @@ class T(unittest.TestCase):
     def test_levers_off(self):
         l = lev(); l["pinned_notes"]["include"] = False; l["recent_words_tokens"] = 0; l["active_turn_extras"]["epicenter"]["include"] = False
         names = [p.name for p in L.apply_levers(l, SRC)]
-        self.assertEqual(names, ["identity_core", "where_we_are"])
+        self.assertEqual(names, ["identity_core", "guardrails", "where_we_are"])
 
     def test_one_lever_changes_only_its_section(self):
         a = {p.name: p.tokens for p in L.apply_levers(lev(), SRC)}
@@ -73,7 +74,9 @@ class T(unittest.TestCase):
     def test_total_cap_drops_lowest_priority_whole(self):
         l = lev(); l["total_cap_tokens"] = 700
         pk = L.apply_levers(l, SRC)
-        self.assertLessEqual(sum(p.tokens for p in pk), 700); self.assertEqual(pk[0].name, "identity_core")
+        lt = sum(p.tokens for p in pk if p.load_time)
+        self.assertLessEqual(sum(p.tokens for p in pk if not p.load_time), max(0, 700 - lt))
+        self.assertEqual([p.name for p in pk[:2]], ["identity_core", "guardrails"])
 
     def test_build_packet_formats(self):
         pk = L.build_packet("hello", lev(), SRC, fmt="api")

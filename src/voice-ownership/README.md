@@ -41,6 +41,9 @@ Result on 2026-11-27: 26 tests, 26 passed, 0 failed (0.005 s). Fixtures only; no
 ## Rules kept in Phase A
 Nothing on the PC was touched. Live audio jobs, the audio supervisor and call capture were not touched. No secrets are in any file: the config names the environment variable `XAI_API_KEY` but never reads it. No audio was written.
 
+## Load-time block (2026-11-27, call 36357d6c)
+The packet is two blocks. LOAD-TIME (never trimmed, never dropped, rendered first): `identity_core`, then `ai-memory/GUARDRAILS.md` verbatim (hash in `meta['guardrails_sha256']`; refuses to build if it is missing). PER-TURN (levers and `total_cap_tokens` apply; lowest priority dropped first): pinned, epicenter, recent_turns, where_we_are, present_shape, rolling_summary. The cap counts the whole packet, but only per-turn sections are dropped to meet it.
+
 ## Known limits
 - Triage is heuristic. It will miss borrowed phrasing it has no pattern for, and it can strip a sentence that only looks like a stock phrase. A model-assisted pass (the hook) is the planned fix and costs per-turn tokens.
 - Token counts are estimates (4 characters per token), not a real tokenizer.

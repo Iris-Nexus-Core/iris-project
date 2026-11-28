@@ -1,5 +1,12 @@
 # Iris Project Version Notes
 
+## 2026-11-27, about 11:20 PM to 11:40 PM MST: GUARDRAILS.md split out as a locked, load-time file (live call 36357d6c, Drayden approved)
+
+- **New:** `ai-memory/GUARDRAILS.md` (mode 444; sha256 ebcf45cd…; Guest consent, ethics boundary, contact guards, behavior rules, standing do-nots, framing). Registered in `core/core_gate.py` (`GATED_LOAD_TIME`) and `core_files_manifest.json` (no reinit); logged in `core_change_log.md`.
+- **Packager** (`jobs/voice-ownership/context_packager`): GUARDRAILS is a load-time artifact, rendered first (after identity_core) in `to_chat_window` and `to_api_messages`, never trimmed, never dropped by `total_cap_tokens`; identity_core is never dropped. `GuardrailsMissing` is raised if the file is empty. New tests `tests/test_guardrails_loadtime.py`.
+- **where_we_are.md** cut to the live section with a pointer line; moved items are in `hot/HOT_OVERFLOW.md` (verbatim). `core/closeout.py` gained `scrub_wwa_head` (adds the pointer, moves guardrail sentences out of a head to overflow with a warning) and a verify invariant; template notes updated. Tests: `tests/test_wwa_guardrails.py`.
+- **Load path:** `MEMORY_BOOTSTRAP.md` (GUARDRAILS right after IDENTITY_CORE; 18 Reads), `freshness_gate.py` CALL_START_FILES, `hot_tables.py` GUARDRAILS_LINE pointer in HOT_START. Backups: `*.backup-2026-11-27-2320`.
+
 ## 2026-11-24, 10:22 AM to 10:41 AM MST: Project tree cleanup, part one (voice call 946137bc)
 
 

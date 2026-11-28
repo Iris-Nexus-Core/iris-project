@@ -122,6 +122,18 @@ SUBCOMMANDS = {
 }
 APPEND_ONLY = ("summaries", "wins", "journal", "observations", "overflow", "manifest")
 WWA_MARKER = "### Design decisions"
+# Guardrails and Guest's consent live only in ai-memory/GUARDRAILS.md (locked, load-time; Drayden, call 36357d6c, 2026-11-27
+# 11:20 PM MST). where_we_are.md carries one pointer line instead; the close-out driver adds it and moves any guardrail
+# sentence a head accidentally restates to HOT_OVERFLOW.md (verbatim, with a warning) so it is never silently re-inserted.
+GUARD_POINTER = "Guardrails and Guest's consent: ai-memory/GUARDRAILS.md (locked, load-time)."
+GUARD_PATTERNS = [re.compile(x, re.I) for x in (
+    r"guest'?s? (speech[- ]layer )?consent", r"\bguest_here\b", r"\bethics boundary\b", r"\bpersonb guard\b",
+    r"\bdo not contact (personb|persond|persone)\b", r"\bcontact no one\b", r"\bdo not contact anyone\b", r"changes on the pc (still )?need", r"\bsend nothing\b", r"\bdo not delete (the )?iriscall\b",
+    r"\b(model|capture-fix|cognitive-arch)\b[^.]{0,40}\boff\b", r"\bcloning personf\b|\bclone personf\b|assume xai terms",
+    r"\bvia core_gate only\b|\bcore_gate only\b", r"\bBH-20\b", r"never interrupt drayden mid-utterance",
+    r"audio (may leave|leaving) the pc", r"\bvoiceprint", r"power of attorney", r"\bpatent intention\b",
+    r"subscription-only", r"never names a speaker",
+)]
 RECAP_START, RECAP_END = "LAST_CALL_RECAP = ", "\n\n\ndef continuity()"
 PRESENT_SHAPE_CAP, START_LIMIT = 2048, 13000
 REQUIRED_SECTIONS = ("SUMMARY", "WINS", "WHERE_WE_ARE", "PRESENT_SHAPE", "LAST_CALL_RECAP", "JOURNAL")
@@ -210,6 +222,40 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- guardrail scrub
+def scrub_wwa_head(head: str):
+    """Return (clean_head, removed). Pure. Strips sentences that restate GUARDRAILS.md content from a where_we_are head,
+    drops duplicate pointer lines, and makes sure exactly one GUARD_POINTER line sits right under the '## ' title.
+    'removed' lists the verbatim sentences or whole lines taken out (the caller moves them to HOT_OVERFLOW.md)."""
+    removed, out = [], []
+    for line in head.split("\n"):
+        s = line.strip()
+        if s == GUARD_POINTER or s.startswith("### ") or not s:
+            out.append(line)
+            continue
+        m = re.match(r"^(\s*(?:[-*]\s+|#\s+)?)(.*)$", line)
+        prefix, body = m.group(1), m.group(2)
+        sents = re.split(r"(?<=[.!?])\s+", body)
+        keep = [x for x in sents if not any(rx.search(x) for rx in GUARD_PATTERNS)]
+        gone = [x for x in sents if x not in keep]
+        if not gone:
+            out.append(line)
+            continue
+        removed.append(line if not keep else " ".join(gone))
+        if keep and len(" ".join(keep)) > 3:
+            out.append(prefix + " ".join(keep))
+    if sum(1 for l in out if l.strip() == GUARD_POINTER) == 1:
+        return "\n".join(out), removed          # already exactly one pointer: leave it where it is (idempotent)
+    lines = [l for l in out if l.strip() != GUARD_POINTER]
+    for i, l in enumerate(lines):
+        if l.startswith("## "):
+            lines.insert(i + 1, GUARD_POINTER)
+            break
+    else:
+        lines.insert(0, GUARD_POINTER)
+    return "\n".join(lines), removed
+
+
 # ---------------------------------------------------------------- notes
 def parse_notes(text: str):
     """Header 'key: value' lines, then '=== NAME ===' sections. 'OVERFLOW: <section> | <reason>' may repeat."""
@@ -275,6 +321,12 @@ ended: auto
 === WHERE_WE_ARE ===
 ## WHERE WE ARE (date, close-out of {{CALL8}}; pointers + one line)
 (everything above '{WWA_MARKER}'; the rest of where_we_are.md is kept)
+# Do NOT restate guardrails or Guest's consent here: they live in ai-memory/GUARDRAILS.md (locked, load-time). The driver adds
+# the pointer line itself and moves any guardrail sentence it finds here to HOT_OVERFLOW.md with a warning.
+# Enriched style is accepted: free text; '- ' bullets under ### Next call / ### Open threads, each one fact plus an optional
+# 'Why:' or 'Context:' sentence; mark expiries as '[until ...]'. Keep the whole file at or under about 1,500 tokens (4 chars/token).
+# Do not repeat current-call turns or status (hot/epicenter.md carries those). Put 'Waiting on Drayden:' and 'Goal:' bullets
+# inside ### Open threads (only Open threads and Philosophical threads reach HOT_START).
 === PRESENT_SHAPE ===
 # Present shape (close-out of {{CALL8}}, {{STAMP}})
 === LAST_CALL_RECAP ===
@@ -582,6 +634,14 @@ class Run:
             raise Refused(f"REFUSED: PRESENT_SHAPE is about {n} B (> {PRESENT_SHAPE_CAP}); shorten it")
         if WWA_MARKER in secs["WHERE_WE_ARE"]:
             raise Refused(f"REFUSED: WHERE_WE_ARE must stop above '{WWA_MARKER}' (the rest of the file is kept)")
+        clean, gone = scrub_wwa_head(secs["WHERE_WE_ARE"])
+        secs["WHERE_WE_ARE"] = clean
+        if gone:
+            overflow.append({"section": "where_we_are.md > Open threads | guardrail text removed from the head at close-out of {CALL8}",
+                             "reason": "restated GUARDRAILS.md content; the guardrails live only in ai-memory/GUARDRAILS.md",
+                             "text": "\n".join(gone)})
+            self.warnings.append(f"WHERE_WE_ARE restated guardrail text ({len(gone)} item(s)); moved verbatim to HOT_OVERFLOW.md, "
+                                 f"pointer line kept instead. Write guardrails only through core_gate.")
         log = (head.get("log") or "auto").strip()
         if log.lower() not in ("auto", "none") and not self.args_resume:
             stext = self.p("summaries").read_text(encoding="utf-8", errors="replace")
@@ -931,8 +991,11 @@ class Run:
             inv.append(f"HOT_START {len(hs)} B > {START_LIMIT}")
         if self.call8.encode() not in hs:
             inv.append("HOT_START does not name the call")
-        if WWA_MARKER not in self.p("where_we_are").read_text(encoding="utf-8"):
+        _w = self.p("where_we_are").read_text(encoding="utf-8")
+        if WWA_MARKER not in _w:
             inv.append("where_we_are lost its marker")
+        if _w.count(GUARD_POINTER) != 1:
+            inv.append("where_we_are does not carry exactly one GUARDRAILS pointer line")
         pre = self.run_dir / "pre-edit-copies"
         for k in APPEND_ONLY:
             b = pre / REL[k]

@@ -11,8 +11,9 @@ The core set is taken from MEMORY_BOOTSTRAP.md's auto-load order (the files
 from Iris_Core_Identity_v1 through Values_Learned_from_Drayden, before
 profile/facts) unioned with the identity / core_identity entries in
 ai-memory/hot/pointers.json, plus any files listed in GATED_NOT_AUTOLOADED
-(currently the values observation archive). Those extra files are protected
-by this gate but are not auto-loaded at session start.
+(currently the values observation archive), plus GATED_LOAD_TIME (GUARDRAILS.md,
+loaded at call start as a load-time artifact). Those extra files are protected
+by this gate but are not part of the auto-load identity stack.
 
 Subcommands:
   init-manifest  write the manifest from bootstrap + pointers + live box hashes
@@ -133,8 +134,24 @@ GATED_NOT_AUTOLOADED = [
     },
 ]
 
+# Protected by this gate and loaded at call start as a load-time artifact (right after IDENTITY_CORE,
+# via MEMORY_BOOTSTRAP.md and the packager's load_time_artifacts()); not part of the auto-load identity
+# stack that verify_sources() parses. Added 2026-11-27 about 11:27 PM MST, approved by Drayden on call 36357d6c at 11:20 PM MST.
+GATED_LOAD_TIME = [
+    {
+        "id": "GUARDRAILS",
+        "name": "GUARDRAILS.md",
+        "role": "locked guardrails and Guest's consent (load-time artifact; never trimmed or dropped by the packager)",
+        "box_path": str(MEMORY / "GUARDRAILS.md"),
+        "copies": [
+            {"location": "onedrive", "path": "GrokBot_Backup/iris-project/01-main-consciousness-ethics/ai-memory/GUARDRAILS.md", "fetched": False, "note": "mirror written 2026-11-27 (call 36357d6c); hash not fetched"},
+        ],
+        "autoload": "load-time",
+    },
+]
+
 # Every file this gate watches. init-manifest writes this combined list.
-GATED_FILES = CANONICAL + GATED_NOT_AUTOLOADED
+GATED_FILES = CANONICAL + GATED_NOT_AUTOLOADED + GATED_LOAD_TIME
 
 # Filenames expected in the bootstrap load-order identity stack (before profile/facts).
 # GATED_NOT_AUTOLOADED names are checked separately and must not appear here.

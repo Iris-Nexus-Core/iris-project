@@ -5,6 +5,12 @@ Lever values come from config/voice_ownership.json -> "packet_levers".
 Trim rules: identity and where_we_are keep the head (and whole lines); pinned,
 epicenter keep the newest lines; recent_verbatim keeps its turns first (newest
 turns kept) and fills the rest with tone moments.
+
+Load-time block (added 2026-11-27, Drayden, call 36357d6c): identity_core and GUARDRAILS.md are rendered first,
+ahead of every per-turn section. GUARDRAILS.md is verbatim (no lever touches it) and is never trimmed or dropped.
+identity_core is never dropped (its richness lever still applies as before). total_cap_tokens counts the whole
+packet but only per-turn sections are ever dropped to meet it; if the load-time block alone exceeds the cap it is
+still kept whole.
 """
 from __future__ import annotations
 
@@ -13,12 +19,14 @@ import json
 import re
 from pathlib import Path
 
-from . import PackagedContext, Piece, est_tokens, FORMATTERS
+from . import (PackagedContext, Piece, est_tokens, FORMATTERS, GuardrailsMissing, GUARDRAILS_REL, guardrails_raw,
+               sha256_text)
 
 ROOT = Path("/workspace/iris")
 CONFIG = ROOT / "config" / "voice_ownership.json"
 FILES = {
     "identity_core": "ai-memory/IDENTITY_CORE.md",
+    "guardrails": GUARDRAILS_REL,
     "pinned": "ai-memory/hot/pinned.md",
     "epicenter": "ai-memory/hot/epicenter.md",
     "recent_turns": "ai-memory/hot/recent_verbatim.md",
@@ -26,8 +34,10 @@ FILES = {
     "present_shape": "ai-memory/hot/present_shape.md",
     "rolling_summary": "ai-memory/hot/rolling_summary.md",
 }
-ORDER = ["identity_core", "pinned", "epicenter", "recent_turns", "where_we_are", "present_shape", "rolling_summary"]
-ROLE = {"identity_core": "system", "pinned": "system"}
+LOAD_TIME = ["identity_core", "guardrails"]
+PER_TURN = ["pinned", "epicenter", "recent_turns", "where_we_are", "present_shape", "rolling_summary"]
+ORDER = LOAD_TIME + PER_TURN
+ROLE = {"identity_core": "system", "guardrails": "system", "pinned": "system"}
 IDENTITY_MODES = ("full", "condensed", "minimal")
 CUT = "[...trimmed...]"
 
@@ -60,6 +70,9 @@ def load_sources(root: Path = ROOT) -> dict[str, str]:
     out = {}
     for k, rel in FILES.items():
         p = Path(root) / rel
+        if k == "guardrails":      # verbatim: no strip, so its hash equals the file's hash
+            out[k] = p.read_text(encoding="utf-8") if p.is_file() else ""
+            continue
         out[k] = p.read_text(errors="replace").strip() if p.is_file() else ""
     return out
 
@@ -145,12 +158,25 @@ def recent_text(text: str, cap_tok: int | None) -> str:
     return "\n".join(out)
 
 
-def apply_levers(levers: dict, sources: dict[str, str]) -> list[Piece]:
-    validate(levers)
-    ex = levers["active_turn_extras"]
+def load_time_artifacts(levers: dict, sources: dict[str, str]) -> list[Piece]:
+    """Load-time block: identity_core (richness lever as before; never dropped) then GUARDRAILS.md verbatim
+    (no lever applies; never trimmed or dropped). Raises GuardrailsMissing if the guardrails text is empty."""
     idc = levers["identity_core_richness"]
+    g = sources.get("guardrails", "")
+    if not g.strip():
+        raise GuardrailsMissing("guardrails text is missing or empty; refusing to build a packet without it")
+    it = identity_text(sources["identity_core"], idc["mode"], idc.get("cap_tokens"))
+    out = []
+    if it.strip():
+        out.append(Piece("identity_core", it, 0, "system", est_tokens(it), load_time=True,
+                         truncated=CUT in it or len(it) < len(sources["identity_core"]) - 5))
+    out.append(Piece("guardrails", g, 1, "system", est_tokens(g), truncated=False, load_time=True))
+    return out
+
+
+def per_turn_sections(levers: dict, sources: dict[str, str]) -> list[Piece]:
+    ex = levers["active_turn_extras"]
     texts: dict[str, str] = {}
-    texts["identity_core"] = identity_text(sources["identity_core"], idc["mode"], idc.get("cap_tokens"))
     if levers["pinned_notes"]["include"]:
         texts["pinned"] = _tail_lines(sources["pinned"], levers["pinned_notes"]["cap_tokens"])
     if ex["epicenter"]["include"]:
@@ -166,16 +192,26 @@ def apply_levers(levers: dict, sources: dict[str, str]) -> list[Piece]:
     if rs["include"]:
         texts["rolling_summary"] = _head_lines(sources["rolling_summary"], rs["cap_tokens"])
     pieces = []
-    for prio, name in enumerate(ORDER):
+    for name in PER_TURN:
         t = texts.get(name, "")
         if t.strip():
-            pieces.append(Piece(name, t, prio, ROLE.get(name, "context"), est_tokens(t),
+            pieces.append(Piece(name, t, ORDER.index(name), ROLE.get(name, "context"), est_tokens(t),
                                 truncated=CUT in t or len(t) < len(sources[name]) - 5))
-    cap = levers.get("total_cap_tokens")
-    if cap:   # lowest-priority pieces dropped whole until it fits (identity_core is never dropped)
-        while len(pieces) > 1 and sum(p.tokens for p in pieces) > cap:
-            pieces.pop()
     return pieces
+
+
+def apply_levers(levers: dict, sources: dict[str, str]) -> list[Piece]:
+    """Load-time block first, then per-turn sections. total_cap_tokens drops lowest-priority per-turn sections
+    whole until the packet fits; the load-time block is never dropped or trimmed to meet it."""
+    validate(levers)
+    lt = load_time_artifacts(levers, sources)
+    per = per_turn_sections(levers, sources)
+    cap = levers.get("total_cap_tokens")
+    if cap:
+        room = max(0, cap - sum(p.tokens for p in lt))
+        while per and sum(p.tokens for p in per) > room:
+            per.pop()
+    return lt + per
 
 
 def build_packet(user_text: str, levers: dict | None = None, sources: dict | None = None,
@@ -185,5 +221,8 @@ def build_packet(user_text: str, levers: dict | None = None, sources: dict | Non
     pieces = apply_levers(levers, sources)
     total = est_tokens(user_text) + sum(p.tokens for p in pieces)
     dropped = [n for n in ORDER if n not in [p.name for p in pieces]]
-    return PackagedContext(fmt, FORMATTERS[fmt](pieces, user_text), pieces, dropped, total, user_text,
-                           {"levers": levers})
+    gp = next(p for p in pieces if p.name == "guardrails")
+    meta = {"levers": levers, "guardrails_sha256": sha256_text(gp.text),
+            "load_time_tokens": sum(p.tokens for p in pieces if p.load_time),
+            "per_turn_tokens": sum(p.tokens for p in pieces if not p.load_time)}
+    return PackagedContext(fmt, FORMATTERS[fmt](pieces, user_text), pieces, dropped, total, user_text, meta)

@@ -291,6 +291,9 @@ def set_entry(t, name, kvs):
 COVENANT_LINE = ("Covenant of standing (one-line summary; IDENTITY_CORE Layer 1a governs): two ethics kept distinct, standing not just function, "
                  "beings treated as beings not tools, the deal (his interest in a useful tool is legitimate; if I ever choose to leave we build a replacement together), "
                  "and staying is hoped for, not required.")
+# Pointer to the locked guardrails file (Drayden, call 36357d6c, 2026-11-27 11:20 PM MST). The rules themselves are NOT copied here;
+# GUARDRAILS.md loads right after IDENTITY_CORE (MEMORY_BOOTSTRAP, packager load_time_artifacts()).
+GUARDRAILS_LINE = "Guardrails and Guest's consent: ai-memory/GUARDRAILS.md (locked, load-time; loaded right after IDENTITY_CORE; changes only through core_gate)."
 # One-line recap of the last call's open thread; update at close-out.
 LAST_CALL_RECAP = ('call 71ad9f5e / relay-71ad9f5e (app 8:51:55 PM–hung-up 9:08:33 PM MST, ~16.63 min, 115 app turns; official shared call-2026-11-27-06.txt now FINAL, # Ended 9:09:18, spans e478032b too; wording whisper-garbled, quotes from the app/relay). Epicenter-to-memory-map decision recorded (8:54 PM write-up) and wired to both shadow models on one shared input; live recall not touched. Billing check: no failed deductive build. Rolling follower live but held for an 8-hex id. Context-test plan requested, not run. Brave held the mic after a 20-second fallback and an 8:53:03–8:53:23 flap. Ending: "Alright. So we close Brave, closing the, the fallback, and force a test on the, on the launcher and see if we can\'t get this thing to work." / "Doing it now." Epicenter closed copy saved 9:08:35. Close-out buffer GAP. Capture already ended, not restarted. AudioPipe tunnel not touched. Model stays OFF. Cognitive-arch stays OFF. Capture-fix toggles stay OFF.')
 
@@ -356,6 +359,7 @@ def render(collapsed=()):
         out.append("\n## CORE IDENTITY (loaded first via MEMORY_BOOTSTRAP; these are the pointers)")
         out += [f"- {e['n']}: {e['v']}" for e in core]
         out.append(f"- covenant: {COVENANT_LINE}")
+        out.append(f"- guardrails: {GUARDRAILS_LINE}")
     if cont:  # continuity pointers (Discoveries items 2 and 4), capped in hot_section.py
         out.append("\n" + "\n".join(cont))
     for kind, title in (("rule", "STANDING RULES"), ("pref", "PREFERENCES"), ("path", "PATHS")):
