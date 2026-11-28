@@ -190,14 +190,17 @@ def packets_of(st) -> int:
     if not isinstance(st, dict):
         return 0
     try:
-        return int(st.get("packets") or 0)
+        return int(st.get("packets") or st.get("frames") or 0)
     except (TypeError, ValueError):
         return 0
 
 
 def assess_pipe(cfg, st, now, last_packets, last_packet_ts, procs=None) -> dict:
     """Classify the pipe. Does not decide RED vs expected; that needs call-liveness."""
-    paused = bool(isinstance(st, dict) and (st.get("paused") or (st.get("fanout") or {}).get("paused")))
+    # 2026-11-27 ~7:05 PM MST: also reads the pc_hosted_pull status file (browser capture page is now the source):
+    # it has frames/t/reason instead of the old receiver's packets/written/paused.
+    paused = bool(isinstance(st, dict) and (st.get("paused") or (st.get("fanout") or {}).get("paused")
+                                            or str(st.get("reason") or "").startswith("paused")))
     clients = None
     if isinstance(st, dict) and isinstance(st.get("fanout"), dict):
         try:
@@ -208,7 +211,7 @@ def assess_pipe(cfg, st, now, last_packets, last_packet_ts, procs=None) -> dict:
     written = None
     if isinstance(st, dict):
         try:
-            written = float(st.get("written") or 0) or None
+            written = float(st.get("written") or st.get("t") or 0) or None
         except (TypeError, ValueError):
             written = None
     connected = bool(isinstance(st, dict) and st.get("connected"))
@@ -856,6 +859,17 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
         else:
             result["action"] = "call_open_audio_ok"
         append_watch_log(cfg, now, f"call looks live ({call['summary']}); pipe={pipe['kind']}")
+    if state.get("was_live") and not call["live"]:
+        # Falling edge: tell the PC helper the call is over so it stops watching the capture page (2026-11-27).
+        # control_enabled false = no network; same min-interval guard is not needed (once per call end).
+        if cfg.get("control_enabled"):
+            try:
+                tk = _token(cfg)
+                if tk:
+                    pipe_control.publish(tk, pipe_control.cmd_payload("call_end", src="box-watchdog"), timeout=8)
+                    append_watch_log(cfg, now, "sent sealed call_end (call no longer live)")
+            except Exception as e:
+                append_watch_log(cfg, now, f"call_end publish failed: {type(e).__name__}")
     state["was_live"] = call["live"]
 
     # Soft warning: words stale
@@ -933,6 +947,12 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
         result["start"] = sent
         if sent.get("sent"):
             result["action"] = "start_sent"
+
+    elif state.get("active_alert") and now - float(state.get("start_sent_at") or 0) >= 600.0:
+        # 2026-11-27 8:2x PM: after RED the old code stopped nudging the PC for good. If the PC helper was down at call
+        # start it never learned about the call. Keep nudging (one sealed start every 10 min) while the call is live.
+        sent = send_start(cfg, state, now, f"still no audio after RED ({silence:.0f}s)", publisher=publisher)
+        result["start"] = sent
 
     if silence >= float(cfg["grace_seconds"]):
         if not state.get("active_alert"):

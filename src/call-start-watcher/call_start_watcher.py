@@ -330,6 +330,7 @@ class Watcher:
         self.auto.mkdir(parents=True, exist_ok=True)
         self._scan_box_log()
         self._scan_pipe_out()
+        self._scan_live_status()
         self._scan_drops()
         self._scan_voice_json()
         self._refresh_current()
@@ -392,6 +393,33 @@ class Watcher:
             if "sender said bye" in tail or "exiting (watcher mode)" in tail:
                 return True
         return False
+
+    def _scan_live_status(self) -> None:
+        """Added 2026-11-27 (call e478032b, Drayden's cleanup request). The old audio-pipe session dir and
+        box_watcher.log signals no longer exist (old pipe retired 2026-11-27 ~7:05 PM MST). The pipe watchdog
+        now publishes call_live in alerts/status.json (voice-monitor turns plus the live link). A false->true
+        flip records a pending session exactly like the old pipe signal did; a long quiet spell ends it.
+        The buffer still starts only once the call id is known (notify <call8> or a drop file)."""
+        path = self.cfg.get("live_status_path")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        live = bool(data.get("call_live"))
+        ls = self.state.setdefault("live_status", {})
+        now = time.time()
+        sid = ls.get("sid")
+        if live:
+            ls["last_live"] = now
+            if not sid:
+                sid = now_dt().strftime("pc-%Y%m%d-%H%M%S")
+                ls["sid"] = sid
+                self._on_session_start(sid, source="alerts-status", detail=str(data.get("call_evidence") or ""))
+        elif sid and now - float(ls.get("last_live") or now) > float(self.cfg.get("live_status_grace_seconds") or 300):
+            self._on_session_end(sid, source="alerts-status-quiet-end", detail="call_live false for grace period")
+            ls["sid"] = None
 
     def _scan_drops(self) -> None:
         if not self.drop_dir.is_dir():

@@ -61,6 +61,7 @@ import triage as triage_mod  # noqa: E402  relevance triage (10:49 PM MST)
 import model_client  # noqa: E402  THOUGHT calls (10:58 PM MST); fires only when model_enabled
 import contemplation_walk as cwalk  # noqa: E402  post-call contemplation through the beat loop (2026-11-25 1:22 AM MST)
 import awareness_loop as aw  # noqa: E402  live awareness loop: anchor, one-hop drift, depth dives, decaying threads (2026-11-25 9:20 AM MST)
+import solo_window as solo  # noqa: E402  solo contemplation window, model-free (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST)
 import queue  # noqa: E402
 
 
@@ -139,6 +140,8 @@ DEFAULTS = {
     "contemplation_trace_dir": str(AIM / "contemplation" / "beats"),
     # live awareness loop (Drayden, call 9634dedb, 2026-11-25 9:18-9:20 AM MST); see awareness_loop.py. Off = unchanged box.
     **aw.DEFAULTS,
+    # solo contemplation window (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST); see solo_window.py. Off = unchanged box.
+    **solo.DEFAULTS,
 }
 BPM_MIN, BPM_MAX = 1.0, 36000.0  # raised from 3600 by Drayden 2026-11-25 1:12 AM MST (600 Hz test); was 600 before 2026-11-24 10:44 PM
 DEFAULT_BPM = 66.0
@@ -274,6 +277,7 @@ def load_config(path=None):
     except (TypeError, ValueError):
         cfg["contemplation_beats_per_unit"] = DEFAULTS["contemplation_beats_per_unit"]
     cfg.update(aw.normalize(cfg))
+    cfg.update(solo.normalize(cfg))
     cfg["contemplation_trace_dir"] = str(_resolve(str(cfg["contemplation_trace_dir"] or DEFAULTS["contemplation_trace_dir"])))
     qms = _num(cfg["quiet_beat_budget_ms"])
     cfg["quiet_beat_budget_ms"] = min(1000.0, max(1.0, qms if qms is not None else DEFAULTS["quiet_beat_budget_ms"]))
@@ -1161,6 +1165,10 @@ class Box:
         self._walk_tr, self._walk_tr_t = None, None
         self.aware = aw.Awareness(triage_mod.tokens, Path(self.cfg["paths"]["state_dir"]) / "awareness.json", self.log)
         self.aware.load()
+        solo.install_guard()  # process-wide no-network guard; a no-op unless a solo session is open
+        self.solo = solo.SoloWindow(triage_mod.tokens, Path(self.cfg["paths"]["state_dir"]) / "solo.json", self.log)
+        self._solo_next_check = 0.0
+        self._solo_p, self._solo_p_t = None, 0.0
         self.state, src = load_state(self.cfg["paths"]["state_dir"])
         self.log.info("state loaded from %s (beats_committed=%s)", src or "fresh", self.state.get("beats_committed"))
 
@@ -1241,7 +1249,7 @@ class Box:
     def write_capabilities(self):
         try:
             atomic_write_json(Path(self.cfg["paths"]["run_dir"]) / "capabilities.json",
-                              {"pid": os.getpid(), "features": [cwalk.CAPABILITY, "awareness_loop"], "started": _fmt(time.time()),
+                              {"pid": os.getpid(), "features": [cwalk.CAPABILITY, "awareness_loop", "solo_window"], "started": _fmt(time.time()),
                                "note": "written at box start; the close-out driver hands the post-call contemplation to the "
                                        "beat loop only when this pid matches run/thinking_box.pid"})
         except Exception as e:
@@ -1271,6 +1279,10 @@ class Box:
     def maybe_think(self, force=False):
         """Start one THOUGHT call in a background thread when triage marked NEW items (or when forced by
         run/THINK_NOW on the current marked items). Never blocks the heartbeat; one call in flight."""
+        if self.solo.active:  # solo window: zero model calls while a session is open
+            if self.cfg["model_enabled"]:
+                solo.GUARD.model_denied += 1
+            return False
         if not self.cfg["model_enabled"] or (self._model_thread and self._model_thread.is_alive()):
             return False
         if self.focus and self.focus.get("status") == "active":
@@ -1363,6 +1375,8 @@ class Box:
     def maybe_contemplate(self):
         """Idle full beats only: reload run/FOCUS.json when it changes, then make one contemplation THOUGHT
         call per interval through the same budget and breaker. Clears itself at the end time or max thoughts."""
+        if self.solo.active:
+            return False  # solo window: no contemplation THOUGHT calls while a session is open
         now = time.monotonic()
         if now >= self._focus_check:
             self._focus_check = now + 0.5
@@ -1444,6 +1458,66 @@ class Box:
                       r["items_scored"], r["items_matched"], top["ref"] if top else None,
                       top["score"] if top else None, ",".join(r["thread_terms"][:6]))
 
+    # ------------------------------------------------------------- solo contemplation window (model-free)
+    def _solo_perceive(self):
+        """Mode + audio presence numbers (no samples, no words) + guest_here. Cached about once a second."""
+        now = time.monotonic()
+        if self._solo_p is not None and now - self._solo_p_t < 1.0:
+            return dict(self._solo_p, mode=self.pre.mode)
+        out = {"mode": self.pre.mode, "guest_here": False, "audio": {"state": "no hook"}}
+        if _audio_hook is not None:
+            try:
+                blk = _audio_hook._cfg(self.cfg_path) or {}
+                out["guest_here"] = blk.get("guest_here") is True
+                aud = _audio_hook.audio_section(blk, time.time()) if blk.get("audio_enrich_enabled") is True else None
+                out["audio"] = solo.audio_presence(aud)
+            except Exception as e:
+                out["audio"] = {"state": f"error {type(e).__name__}"}
+        self._solo_p, self._solo_p_t = out, now
+        return out
+
+    def _solo_idle_seconds(self):
+        """Seconds since the last call/turn activity: Drayden triggers and any live-capture write (both sides)."""
+        idle = []
+        if self.pre.last_activity is not None:
+            idle.append(time.monotonic() - self.pre.last_activity)
+        try:
+            files = _live_files(self.cfg["paths"]["live_capture_dir"])
+            if files:
+                idle.append(time.time() - os.stat(files[-1]).st_mtime)
+        except Exception:
+            pass
+        return min(idle) if idle else 10 ** 9
+
+    def solo_beat(self):
+        """Full beats only. Opens a scheduled or requested session, or advances the open one."""
+        c = self.cfg
+        self.solo.arm(c)
+        if not c["solo_window_enabled"]:
+            if self.solo.active:
+                self.solo.end("solo_window_enabled false")
+            return
+        if self.solo.active:
+            self.solo.tick(self._solo_perceive)
+            return
+        now = time.monotonic()
+        if now < self._solo_next_check:
+            return
+        self._solo_next_check = now + 1.0
+        aw_p = {k: c[k] for k in aw.DEFAULTS}
+        secs = solo.SoloWindow.take_now_request(c["paths"]["run_dir"], c)
+        if secs is not None:
+            self.solo.start(c, aw_p, self.state["window"]["turns"], self.aware.threads, "now (tbox.py solo now)", secs,
+                            self._solo_perceive)
+            return
+        slot, why = self.solo.due(c, time.time(), self._solo_idle_seconds())
+        if slot is not None:
+            self.solo.start(c, aw_p, self.state["window"]["turns"], self.aware.threads, "schedule",
+                            c["solo_duration_minutes"] * 60, self._solo_perceive, slot=slot)
+        elif why and why != getattr(self, "_solo_wait_logged", None):
+            self._solo_wait_logged = why
+            self.log.info("SOLO slot waiting: %s", why)
+
     def run(self):
         self.pre.poll()  # baseline signatures: starting up is not a turn
         t = threading.Thread(target=self._watch, name="freeze-watcher", daemon=True)
@@ -1464,6 +1538,11 @@ class Box:
                 break
             mode = self.pre.mode
             now = time.monotonic()
+            if mode != FULL and self.solo.active:  # a Drayden turn or run/FREEZE ends a solo session at once
+                try:
+                    self.solo.end("hard stop (run/FREEZE)" if self.pre.sentinel.exists() else "turn activity (Drayden)")
+                except Exception as e:
+                    self.log.exception("solo end error: %r", e)
             if mode == FROZEN:
                 if not deferred and now >= last_full + self.cfg["heartbeat_seconds"]:
                     self.log.debug("beat deferred: hard stop" if self.pre.sentinel.exists() else "beat deferred: frozen")
@@ -1528,6 +1607,17 @@ class Box:
                             except Exception as e:
                                 self.log.exception("awareness loop error: %r", e)
                                 self.cfg["awareness_loop_enabled"] = False  # off until the next config reload
+                        if self.cfg["solo_window_enabled"] or self.solo.active:  # solo window: cheap unless due
+                            try:
+                                self.solo_beat()
+                            except Exception as e:
+                                self.log.exception("solo window error: %r", e)
+                                try:
+                                    if self.solo.active:
+                                        self.solo.end(f"error {type(e).__name__}")
+                                except Exception:
+                                    pass
+                                self._solo_next_check = time.monotonic() + 60.0
                     due = last_full + self._hb()
                 # triage: full state only, after the file check, only when dirty (none while quiet)
                 if self.pre.mode == FULL:
@@ -1547,6 +1637,11 @@ class Box:
             self.stop.wait(max(0.0005, min(1.0, due - time.monotonic(), self.cfg["freeze_poll_seconds"] * 2)))  # floor 5 ms -> 0.5 ms, 600 Hz test 2026-11-25 1:12 AM MST
         self.stop.set()
         t.join(timeout=5)
+        try:
+            if self.solo.active:
+                self.solo.end("box stopping")
+        except Exception as e:
+            self.log.error("solo end at stop failed: %r", e)
         if dirty:
             try:
                 self.commit(self.state)
@@ -1813,6 +1908,53 @@ def cmd_model(arg=None, path=None):
     return 0
 
 
+def cmd_solo(args, path=None):
+    """tbox.py solo | solo status | solo on | solo off | solo now [SECONDS]."""
+    path = Path(path) if path else config_path()
+    cfg = load_config(path)
+    sub = args[0] if args else "status"
+    if sub in ("on", "off"):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw.setdefault("thinking_box", {})["solo_window_enabled"] = sub == "on"
+        atomic_write_json(path, raw)
+        print(f"solo_window_enabled: {cfg['solo_window_enabled']} -> {sub == 'on'} (hot-reloaded by the running box)")
+        return 0
+    if sub == "now":
+        if not cfg["solo_window_enabled"]:
+            print("solo window is OFF (solo_window_enabled false); run 'tbox.py solo on' first", file=sys.stderr)
+            return 3
+        secs = _num(args[1]) if len(args) > 1 else None
+        secs = secs if secs is not None else cfg["solo_duration_minutes"] * 60
+        p = Path(cfg["paths"]["run_dir"]) / "SOLO_NOW"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(p, {"seconds": secs, "requested": _fmt(time.time())})
+        pid = _read_pid(cfg)
+        print(f"solo session requested for {min(cfg['solo_now_max_seconds'], max(10, secs)):.0f} s; the running box opens it on "
+              f"its next full beat (box running: {bool(pid and _alive(pid))}; ignores the schedule and quiet hours, still ends on a turn)")
+        return 0
+    if sub != "status":
+        print("usage: solo [status | on | off | now [SECONDS]]", file=sys.stderr)
+        return 2
+    try:
+        st = json.loads((Path(cfg["paths"]["state_dir"]) / "solo.json").read_text())
+    except (OSError, ValueError):
+        st = {}
+    now = time.time()
+    ns = solo.next_slot(cfg, now)
+    last = (solo.latest_summaries(cfg["solo_dir"], 1) or [None])[0]
+    print(json.dumps({"solo_window_enabled": cfg["solo_window_enabled"],
+                      "schedule": {"interval_minutes": cfg["solo_interval_minutes"], "duration_minutes": cfg["solo_duration_minutes"],
+                                   "quiet_hours": f"{cfg['solo_quiet_start']}-{cfg['solo_quiet_end']} MST",
+                                   "idle_minutes_required": cfg["solo_idle_minutes"],
+                                   "next_slot": _fmt(ns) if ns and cfg["solo_window_enabled"] else None},
+                      "active": st.get("active"), "armed": st.get("armed"), "output_dir": cfg["solo_dir"],
+                      "last_session": {k: last.get(k) for k in ("session", "start", "end", "ended_reason", "hops", "dives",
+                                                                "returns_to_anchor", "quiet_stretches", "model_calls",
+                                                                "network_attempts_blocked")} if last else None,
+                      "model_enabled": cfg["model_enabled"]}, indent=1))
+    return 0
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     cfg = None
@@ -1834,6 +1976,8 @@ def main(argv):
         return cmd_halflife(argv[2:])
     if cmd == "focus":
         return cmd_focus(argv[2:])
+    if cmd == "solo":
+        return cmd_solo(argv[2:])
     if cmd == "think-now":
         cfg = load_config()
         p = Path(cfg["paths"]["run_dir"]) / "THINK_NOW"
@@ -1853,7 +1997,7 @@ def main(argv):
             ping_turn(cfg)
         print(cmd, "ok")
         return 0
-    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|halflife [summary H|turn H]|focus "<q>" [--minutes M]|focus clear|think-now|freeze|thaw|ping", file=sys.stderr)
+    print("usage: thinking_box.py start|stop|status|run|bpm [N|+N|-N]|budget [calls N|tokens N|dollars N|breaker MIN|breaker reset]|model [on|off]|halflife [summary H|turn H]|focus "<q>" [--minutes M]|focus clear|solo [status|on|off|now [S]]|think-now|freeze|thaw|ping", file=sys.stderr)
     return 2
 
 
