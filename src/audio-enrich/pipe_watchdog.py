@@ -38,7 +38,6 @@ Commands:
 from __future__ import annotations
 
 import argparse
-import subprocess
 import json
 import os
 import re
@@ -571,20 +570,6 @@ def active_status_doc(cfg, now, pipe, call, state, extra=None):
             "also": "any /workspace/iris/alerts/active/audio_pipe_*.json with active=true and severity=RED",
         },
     }
-    # 2026-11-27 ~10:30 PM MST (audio supervisor, call 488d4e67): the supervisor writes its own RED alerts as
-    # alerts/active/audio_pipe_sup_*.json. Surface them here too so the routine's active_red check sees them.
-    try:
-        sup = []
-        for f in sorted((alerts_paths(cfg)["active"]).glob("audio_pipe_sup_*.json")):
-            a = read_json(f) or {}
-            if a.get("active") and a.get("severity") == "RED":
-                sup.append({"path": str(f), "opened_at": a.get("opened_at"), "summary": a.get("reason")})
-        doc["supervisor_red"] = sup
-        if sup and not doc["active_red"]:
-            doc.update(active_red=True, alert_path=sup[0]["path"], severity="RED", kind="audio_supervisor",
-                       opened_at=sup[0]["opened_at"], summary=sup[0]["summary"] or "")
-    except Exception:
-        pass
     if extra:
         doc.update(extra)
     return doc
@@ -963,12 +948,6 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
         if sent.get("sent"):
             result["action"] = "start_sent"
 
-    elif state.get("active_alert") and now - float(state.get("start_sent_at") or 0) >= 600.0:
-        # 2026-11-27 8:2x PM: after RED the old code stopped nudging the PC for good. If the PC helper was down at call
-        # start it never learned about the call. Keep nudging (one sealed start every 10 min) while the call is live.
-        sent = send_start(cfg, state, now, f"still no audio after RED ({silence:.0f}s)", publisher=publisher)
-        result["start"] = sent
-
     if silence >= float(cfg["grace_seconds"]):
         if not state.get("active_alert"):
             dest, alert = raise_red(cfg, now, pipe, call, state, silence, lookup_outage=lookup_outage)
@@ -985,21 +964,6 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
     return result
 
 
-
-def _box_keepalive_tick():
-    """Start missing Iris daemons; respects stop files. Does not touch pull/recognizer."""
-    try:
-        path = Path("/workspace/iris/jobs/box-keepalive/ensure_daemons.py")
-        if not path.is_file():
-            return
-        env = dict(os.environ)
-        env["BOX_KEEPALIVE_SOURCE"] = "pipe-watchdog"
-        subprocess.Popen([sys.executable, "-B", str(path), "once"], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-    except Exception:
-        pass
-
-
 def run_loop(cfg, stop=None):
     state = load_state(cfg)
     append_watch_log(cfg, time.time(), f"watchdog start enabled={cfg.get('enabled')} poll={cfg.get('poll_seconds')}s")
@@ -1011,7 +975,6 @@ def run_loop(cfg, stop=None):
             tick(cfg, state, lookup_outage=True)
         except Exception as e:
             append_watch_log(cfg, time.time(), f"tick error: {type(e).__name__}: {e}")
-        _box_keepalive_tick()
         time.sleep(float(cfg.get("poll_seconds") or 2))
 
 
