@@ -706,7 +706,7 @@ def build_live_documents() -> list[dict]:
         ("hot", "hot/portable_self.md", cc.HOT / "portable_self.md"),
         ("hot", "hot/memory_focus.md", cc.HOT / "memory_focus.md"),
         ("warm", "warm/README.md", cc.MEM / "warm" / "README.md"),
-        ("warm", "warm/rolling_summary.md", cc.MEM / "warm" / "rolling_summary.md"),
+        ("hot", "hot/rolling_summary.md", cc.HOT / "rolling_summary.md"),  # 2026-11-28: was warm/ (stale); same file the packager reads
     ]
     for area, rel, path in md_files:
         if not path.exists() or _is_audio(path):
