@@ -68,7 +68,7 @@ def collect(root: Path = ROOT, sources=None) -> list[tuple]:
     return out
 
 
-def build(user_text: str, *, root: Path = ROOT, token_budget: int = 3000,
+def build(user_text: str, *, root: Path = ROOT, token_budget: int = 8000,
           chars_per_token: int = 4, fmt: str = "chat_window", sources=None,
           extra: list[tuple] | None = None) -> PackagedContext:
     """Assemble a package. extra: (name, text, priority, role, share) pieces Iris adds herself."""

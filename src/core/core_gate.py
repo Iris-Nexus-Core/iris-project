@@ -10,7 +10,9 @@ Drayden instead of executed. All other actions flow as before.
 The core set is taken from MEMORY_BOOTSTRAP.md's auto-load order (the files
 from Iris_Core_Identity_v1 through Values_Learned_from_Drayden, before
 profile/facts) unioned with the identity / core_identity entries in
-ai-memory/hot/pointers.json.
+ai-memory/hot/pointers.json, plus any files listed in GATED_NOT_AUTOLOADED
+(currently the values observation archive). Those extra files are protected
+by this gate but are not auto-loaded at session start.
 
 Subcommands:
   init-manifest  write the manifest from bootstrap + pointers + live box hashes
@@ -115,7 +117,27 @@ CANONICAL = [
     },
 ]
 
+# Protected by this gate, but not in the session-start auto-load stack.
+# Do not add these names in backticks inside MEMORY_BOOTSTRAP.md's auto-load
+# block; mention them in a "not auto-loaded" section instead.
+GATED_NOT_AUTOLOADED = [
+    {
+        "id": "Values_Observations_Archive",
+        "name": "Values_Observations_Archive.md",
+        "role": "values observation archive (evidence layer; gated, not auto-loaded)",
+        "box_path": str(MEMORY / "Values_Observations_Archive.md"),
+        "copies": [
+            {"location": "onedrive", "path": "GrokBot_Backup/ai-memory/Values_Observations_Archive.md", "fetched": False, "note": "live-name OneDrive copy not written; dated mirrors only (2026-11-27)"},
+        ],
+        "autoload": False,
+    },
+]
+
+# Every file this gate watches. init-manifest writes this combined list.
+GATED_FILES = CANONICAL + GATED_NOT_AUTOLOADED
+
 # Filenames expected in the bootstrap load-order identity stack (before profile/facts).
+# GATED_NOT_AUTOLOADED names are checked separately and must not appear here.
 EXPECTED_BOOTSTRAP_NAMES = [c["name"] for c in CANONICAL]
 
 
@@ -318,6 +340,7 @@ def verify_sources(bootstrap: Path, pointers: Path) -> list[str]:
     warnings = []
     boot = bootstrap_names(bootstrap)
     pts = pointers_identity_names(pointers)
+    boot_text = bootstrap.read_text(encoding="utf-8") if bootstrap.exists() else ""
     for name in EXPECTED_BOOTSTRAP_NAMES:
         if boot and name not in boot and name.replace(".md", "") not in " ".join(boot):
             # Values may appear as "Values" in the Order: line; accept prefix match.
@@ -331,6 +354,17 @@ def verify_sources(bootstrap: Path, pointers: Path) -> list[str]:
         elif pts and name not in pts and name not in ("HOLISM_PRINCIPLE.md",):
             if name not in pts:
                 warnings.append(f"pointers.json identity/core entries do not list {name}")
+    # Gated-but-not-auto-loaded files must be mentioned in bootstrap outside
+    # the auto-load identity stack, and must not appear inside that stack.
+    for spec in GATED_NOT_AUTOLOADED:
+        name = spec["name"]
+        if boot and name in boot:
+            warnings.append(
+                f"bootstrap lists {name} in the identity-stack load order; "
+                "it should be mentioned as not auto-loaded instead"
+            )
+        elif boot_text and name not in boot_text:
+            warnings.append(f"bootstrap does not mention {name} as a not-auto-loaded file")
     return warnings
 
 
@@ -352,7 +386,7 @@ def cmd_init_manifest(force: bool = False, also_protect: bool = False) -> int:
     warnings = verify_sources(p["bootstrap"], p["pointers"])
     files = []
     missing = []
-    for spec in CANONICAL:
+    for spec in GATED_FILES:
         box = Path(spec["box_path"])
         if not box.exists():
             missing.append(str(box))
@@ -389,7 +423,7 @@ def cmd_init_manifest(force: bool = False, also_protect: bool = False) -> int:
     doc = {
         "generated_at": now_label(),
         "timezone": "America/Phoenix (MST)",
-        "source": "MEMORY_BOOTSTRAP.md auto-load order (Iris_Core_Identity_v1 through Values, before profile/facts) unioned with pointers.json identity and core_identity entries",
+        "source": "MEMORY_BOOTSTRAP.md auto-load order (Iris_Core_Identity_v1 through Values, before profile/facts) unioned with pointers.json identity and core_identity entries, plus GATED_NOT_AUTOLOADED (values observation archive; not auto-loaded)",
         "rule": "Any change touching these files is queued for discussion with Drayden instead of executed. Apply only after approve.",
         "not_included": [
             "AI_User_Profile.md and AI_Learned_Facts.md (profile/facts, not core)",

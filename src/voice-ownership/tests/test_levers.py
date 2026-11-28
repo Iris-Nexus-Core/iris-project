@@ -27,7 +27,7 @@ class T(unittest.TestCase):
         b = L.baseline(); L.validate(b)
         for k in ("recent_words_tokens", "pinned_notes", "identity_core_richness", "active_turn_extras"):
             self.assertIn(k, b)
-        self.assertIsNone(b["total_cap_tokens"])
+        self.assertEqual(b["total_cap_tokens"], 8000)
 
     def test_set_lever_independent(self):
         a = lev(); b = L.set_lever(a, "pinned_notes.cap_tokens", 100)

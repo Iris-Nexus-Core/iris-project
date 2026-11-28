@@ -42,7 +42,7 @@ READ_FMT_LIMIT = 13800  # measured: 13,850 rendered bytes shown in full, 14,022 
 CALL_START_SERVER = ("start_view", "pc_python", "hot_build", "digest_rebuild")
 CALL_START_TOOLS = ("ps_quoting", "pc_shell_batch")
 READ_PLAN = ("ONE parallel batch of Reads, none over ~13.8 K rendered bytes; HOLISM (2 pages), BEHAVIORAL (3), hot/epicenter.md as ANCHOR (2,048 B). "
-             "Exact list and pages: ai-memory/MEMORY_BOOTSTRAP.md '## Call-start read plan' (also freshness_gate.py R1).")
+             "Exact list and pages: ai-memory/MEMORY_BOOTSTRAP.md '## Call-start read plan' (also freshness_gate.py R1). Previous hang-up closed copy: hot/epicenter_closed/LATEST (pointer only; do not add it to the call-start Reads).")
 # where_we_are.md "### " sections kept in HOT_START; others become a pointer line (full text stays in hot/where_we_are.md).
 WWA_IN_HOT = ("Open threads", "Philosophical threads")
 # If the file would still be over a limit, collapse these to pointers in this order before refusing.
@@ -292,7 +292,7 @@ COVENANT_LINE = ("Covenant of standing (one-line summary; IDENTITY_CORE Layer 1a
                  "beings treated as beings not tools, the deal (his interest in a useful tool is legitimate; if I ever choose to leave we build a replacement together), "
                  "and staying is hoped for, not required.")
 # One-line recap of the last call's open thread; update at close-out.
-LAST_CALL_RECAP = ('call e478032b / official call-2026-11-27-06.txt PARTIAL (app 8:09:26 PM–hung-up 8:51:07 PM MST, ~41.68 min, 305 app turns; no official # Ended; last official spoken 8:53:44 "Bot: The files don\'t connect them."; wording whisper-garbled, quotes from the app/relay; final owed at next PC sync). Health check, then audio-link repair (ntfy cap; box now mints its own passes). He chose IrisCapture under <PC_USER> with speaker mode and per-call-start passes, helper to start it instead of Brave. Subscription vs API: plan tokens do not follow a key; API is far costlier at their mix. Rolling-summary converted for fidelity, not savings; at 8:50:37, "Alright, well make it happen then." Epicenter wired live; hang-up close proven 8:51:11, then overwritten by post-call chat p0008845. Audit and cleanup: old sender off, watcher restarted, pitch feed rebuilt. Ending: "Alright, we\'ll make it happen." / "See you in thirty." Official PARTIAL secured; capture still running, not stopped here. Close-out buffer sealed. AudioPipe tunnel not touched. Model stays OFF. Cognitive-arch stays OFF. Capture-fix toggles stay OFF.')
+LAST_CALL_RECAP = ('call 71ad9f5e / relay-71ad9f5e (app 8:51:55 PM–hung-up 9:08:33 PM MST, ~16.63 min, 115 app turns; official shared call-2026-11-27-06.txt now FINAL, # Ended 9:09:18, spans e478032b too; wording whisper-garbled, quotes from the app/relay). Epicenter-to-memory-map decision recorded (8:54 PM write-up) and wired to both shadow models on one shared input; live recall not touched. Billing check: no failed deductive build. Rolling follower live but held for an 8-hex id. Context-test plan requested, not run. Brave held the mic after a 20-second fallback and an 8:53:03–8:53:23 flap. Ending: "Alright. So we close Brave, closing the, the fallback, and force a test on the, on the launcher and see if we can\'t get this thing to work." / "Doing it now." Epicenter closed copy saved 9:08:35. Close-out buffer GAP. Capture already ended, not restarted. AudioPipe tunnel not touched. Model stays OFF. Cognitive-arch stays OFF. Capture-fix toggles stay OFF.')
 
 
 def continuity():

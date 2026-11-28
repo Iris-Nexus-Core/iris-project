@@ -374,5 +374,94 @@ class OverflowFindTests(unittest.TestCase):
         self.assertNotEqual(self.find().returncode, 0)
 
 
+class ContemplationBeatLoopTests(unittest.TestCase):
+    """Step 12 through the thinking box's beat loop (Drayden, call cab8967e, 2026-11-25 1:22 AM MST): the journal
+    gets exactly the same text whether the box walks it or not; any problem falls back to the direct write."""
+    setUp, tearDown, toggle = DriverTests.setUp, DriverTests.tearDown, DriverTests.toggle
+    run_driver, live = DriverTests.run_driver, DriverTests.live
+    JOURNAL = "## after call {CALL8}\nQuiet call."
+
+    def _expected_journal(self):
+        return "# Journal\n\n" + self.JOURNAL.replace("{CALL8}", CALL) + "\n"
+
+    def setup_box(self, toggle=True, capable=True):
+        job = self.tree / "jobs/thinking-box"
+        job.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "jobs/thinking-box/contemplation_walk.py", job / "contemplation_walk.py")
+        (self.tree / "config/thinking_box.json").write_text(json.dumps({"thinking_box": {
+            "enabled": True, "contemplation_via_beat_loop": toggle, "contemplation_beats_per_minute": 3600,
+            "contemplation_walk_timeout_seconds": 3}}))
+        if capable:
+            (job / "run").mkdir(exist_ok=True)
+            (job / "run/thinking_box.pid").write_text(f"{os.getpid()}\n")
+            (job / "run/capabilities.json").write_text(json.dumps({"pid": os.getpid(), "features": ["contemplation_walk"]}))
+        return job
+
+    def fake_box(self, job):
+        """A stand-in box loop in this process: the real Walker, stepped at about 60 Hz."""
+        import threading, time, importlib.util as u
+        spec = u.spec_from_file_location("cw_test", job / "contemplation_walk.py")
+        cw = u.module_from_spec(spec); spec.loader.exec_module(cw)
+        w = cw.Walker(job / "handoff", self.base / "beats")
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                if w.active or w.poll():
+                    w.step({"mode": "full"})
+                time.sleep(1 / 60)
+        t = threading.Thread(target=loop, daemon=True); t.start()
+        return stop
+
+    def state(self, r):
+        st = json.loads(r.stdout.strip().splitlines()[-1])
+        return json.loads((Path(st["run_dir"]) / "state.json").read_text())
+
+    def test_journal_walked_through_beat_loop_is_identical(self):
+        self.toggle(True)
+        stop = self.fake_box(self.setup_box())
+        try:
+            r = self.live()
+        finally:
+            stop.set()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
+        state = self.state(r)
+        self.assertIn("through the beat loop", state["results"]["journal"])
+        self.assertTrue(state["contemplation_walk"]["ok"])
+        self.assertEqual(state["contemplation_walk"]["units"], 2)
+        traces = list((self.base / "beats").glob(f"{CALL}-*.beats.jsonl"))
+        self.assertEqual(len(traces), 1)
+
+    def test_no_capability_falls_back_with_warning(self):
+        self.toggle(True)
+        self.setup_box(capable=False)
+        r = self.live()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
+        state = self.state(r)
+        self.assertIn("restart", state["results"]["journal"])
+        self.assertTrue(any("beat loop not used" in w for w in state["warnings"]), state["warnings"])
+
+    def test_toggle_off_is_the_old_direct_write(self):
+        self.toggle(True)
+        self.setup_box(toggle=False)
+        r = self.live()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
+        state = self.state(r)
+        self.assertIn("toggle", state["results"]["journal"])
+        self.assertFalse(any("beat loop" in w for w in state["warnings"]))
+        self.assertFalse((self.tree / "jobs/thinking-box/handoff").exists())
+
+    def test_box_that_never_answers_times_out_to_direct_write(self):
+        self.toggle(True)
+        self.setup_box()  # capability announced, but no loop is running
+        r = self.live()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
+        self.assertTrue(any("timed out" in w for w in self.state(r)["warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main()

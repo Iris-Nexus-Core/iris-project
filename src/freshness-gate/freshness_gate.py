@@ -182,7 +182,7 @@ def check_hot_start(path, r):
     if OLD_VIEW in action:
         r.fail("H2", f"HOT_START start_view points at the old view ({OLD_VIEW}) instead of {NEW_VIEW}: "
                      f"'{action}'. This is the exact pointer fault found on 2026-11-17.")
-    elif NEW_VIEW not in action:
+    elif NEW_VIEW not in action and "rolling_summary.md" not in action:  # rolling layers since 2026-11-27 (call e478032b)
         r.fail("H2", f"HOT_START start_view does not name {NEW_VIEW} as the call-start read: '{action}'.")
     stale = [x for x in PC_START_PATHS if x in action]
     if stale:

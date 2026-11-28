@@ -96,6 +96,7 @@ REL = {
     "close_flag": R_HOT / "last_call_closed.json",
     "digest": R_HOT / "near_field_digest.txt",
     "epicenter": R_HOT / "epicenter.md",
+    "epicenter_closed": R_HOT / "epicenter_closed",
     "hot_tables": R_CORE / "hot_tables.py",
 }
 SCRIPTS = {
@@ -839,15 +840,50 @@ class Run:
             raise Refused(f"HOT_START is {n} B (> {START_LIMIT})")
         self.results["hot_start"] = out.splitlines()[-1] if out else f"{n} B"
 
+    def _epicenter_closed_copy(self, call8):
+        """Dated closed copy written at hang-up, if present. Never reads or writes the live buffer."""
+        d = self.root / REL["epicenter_closed"] if "epicenter_closed" in REL else self.p("epicenter").parent / "epicenter_closed"
+        # REL paths are relative to the tree root; self.p uses them. Prefer that.
+        try:
+            d = self.p("epicenter_closed")
+        except Exception:
+            d = self.p("epicenter").parent / "epicenter_closed"
+        if not d.is_dir():
+            return None
+        hits = sorted(d.glob(f"{call8}_*.md"))
+        if hits:
+            return hits[-1]
+        latest = d / "LATEST"
+        if latest.is_file():
+            text = latest.read_text(encoding="utf-8", errors="replace")
+            if f"call: {call8}" in text:
+                for line in text.splitlines():
+                    if line.startswith("path: "):
+                        q = Path(line.split(":", 1)[1].strip())
+                        if q.is_file():
+                            return q
+                q = d / "latest.md"
+                if q.is_file():
+                    return q
+        return None
+
     def do_epicenter(self):
         p = self.p("epicenter")
         if not p.is_file():
+            copy = self._epicenter_closed_copy(self.call8)
+            if copy:
+                self.results["epicenter"] = f"closed copy {copy.name} (live file missing)"
+                return
             self.gaps.append("no hot/epicenter.md; epicenter close skipped")
             self.results["epicenter"] = "GAP (missing)"
             return
         m = EPI_RE.search(p.read_text(encoding="utf-8", errors="replace"))
         held, st = (m.group(1)[:8], m.group(2)) if m else (None, None)
         if held != self.call8:
+            copy = self._epicenter_closed_copy(self.call8)
+            if copy:
+                self.results["epicenter"] = f"closed copy {copy.name} (live holds {held}, state {st})"
+                return
             self.gaps.append(f"live epicenter still holds call {held or '?'} (state {st or '?'}), not {self.call8}; "
                              "epicenter.py close not run (it would refuse a mismatch); no turns invented")
             self.results["epicenter"] = f"GAP (holds {held}, state {st})"

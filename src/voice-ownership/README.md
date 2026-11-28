@@ -44,5 +44,5 @@ Nothing on the PC was touched. Live audio jobs, the audio supervisor and call ca
 ## Known limits
 - Triage is heuristic. It will miss borrowed phrasing it has no pattern for, and it can strip a sentence that only looks like a stock phrase. A model-assisted pass (the hook) is the planned fix and costs per-turn tokens.
 - Token counts are estimates (4 characters per token), not a real tokenizer.
-- The 3,000-token default trims IDENTITY_CORE; the budget and shares need tuning against the real transport.
+- The packager `build()` default token_budget was raised from 3,000 to 8,000 on 2026-11-27 11:09 PM MST (call 36357d6c). The levers packager (`packet_levers.total_cap_tokens`) is also 8,000. config `packager.token_budget` remains 11,000 (set when levers were added so the old packager path would not cut at the ~10,000-token baseline). The original 3,000-token default trimmed IDENTITY_CORE; that behaviour is historical.
 - The hosted Grok Bot app adds its own instructions; packaging cannot remove them on the window route. Only the API route gives Iris the whole context.
