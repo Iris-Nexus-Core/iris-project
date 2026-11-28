@@ -822,7 +822,7 @@ def build_live_documents() -> list[dict]:
 
     # warm labels (always present as structural targets)
     for title, rel, entry in (
-        ("rolling summary", "warm/rolling_summary.md", "rolling_summary"),
+        ("rolling summary", "hot/rolling_summary.md", "rolling_summary"),
         ("last turns", "warm/last_turns.md", "last_turns"),
         ("warm memory", "warm/README.md", "warm_folder"),
     ):
