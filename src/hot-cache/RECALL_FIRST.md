@@ -6,12 +6,15 @@ Summaries and HOT_START are clipped views; this cache holds the whole call, verb
 
 Never iCloud. Do not edit any file in it by hand: it is append-only.
 
-**One-line search (exact, every word must be on the line, case-insensitive; newest call first):**
-`/workspace/iris/hot_cache/hc find "go with my intuition"`   (multiple words: `hc find intuition qwen`; add `-C 2` for neighbouring lines, `--call 8f602fd3` to limit to a call)
+**Conversation search uses two passes** (default, 2026-11-28, call f509a432). Pass 1 is a neutral OR of the topic terms, with loaded/evaluative words (trust, autonomy, landed, decided, agreed, …) stripped. Pass 2 builds a tighter AND/phrase query from distinctive words that actually appeared in the pass-1 hits (frequency vs. the rest of the cache). Both queries are printed so the reasoning is visible. If pass 2 has no hit, pass 1 is the fallback.
+`/workspace/iris/hot_cache/hc find2 12-pick cap`   or   `hc find 12-pick cap`  (two-pass is the default for `find`)
+Loaded-word example: `hc find2 trust autonomy 12-pick cap decided` — pass 1 searches `12-pick | cap`.
+**Exact AND (old one-pass, every word on the line, case-insensitive):** `hc find --one-pass "go with my intuition"`  (or `HOT_CACHE_TWO_PASS=0`; toggle file: `hot_cache/two_pass.json`, `"enabled": false` reverts `find` and the memory_search transcript prelude).
+Add `-C 2` for neighbouring lines, `--call 8f602fd3` to limit to a call, `-n 20` to cap hits.
 **Natural-language / fuzzy (ranked by how many rare words match):** `/workspace/iris/hot_cache/hc recall intuition qwen after-processor`
 **Read the surrounding turns:** `/workspace/iris/hot_cache/hc show 8f602fd3 -g "go with my intuition" -C 4`   (or whole call: `hc show 8f602fd3`)
 **Fastest raw form (5 ms):** `rg -i -F "phrase" /workspace/iris/hot_cache/segments`
-`memory_search.py find ...` now prints the hot-cache hits first, then the old summary/index hits.
+`memory_search.py find ...` prints the hot-cache two-pass hits first, then the old summary/index (fact) hits. The fact path itself is unchanged.
 Output line: `<id> <kind> <date> <segment>:<line> | <text>`. Relay/app lines start with the exact MST timestamp.
 
 **What is in it.** relay dumps (kind `relay`), PC whisper logs (`raw-final`, `raw-variant`), app call records for calls with no relay dump

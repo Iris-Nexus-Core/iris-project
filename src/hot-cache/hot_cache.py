@@ -14,7 +14,10 @@ Layout (primary: /workspace/iris/hot_cache/, mirrored to OneDrive GrokBot_Backup
   RECALL_FIRST.md         the short how-to for Iris.
 
 Commands (use the wrapper:  /workspace/iris/hot_cache/hc <command>):
-  find WORD [WORD...] [-n 20] [-C 0] [-F] [--call ID] [--kind K]   exact search, all words must be on the line (case-insensitive)
+  find WORD [WORD...] [-n 20] [-C 0] [-F] [--call ID] [--kind K] [--two-pass|--one-pass]
+                          conversation search; two-pass is the default when two_pass.json enabled=true
+                          --one-pass is the old exact AND (every word on the line, case-insensitive)
+  find2 WORD [WORD...]    always two-pass (same flags as find except the pass switches)
   recall WORD...  [-n 8]     ranked natural-language search: lines matching the most distinct words, newest first on ties
   show ID [-g REGEX] [-C 2] [--kind K]   read one record straight from its pointer (whole record, or grep inside it)
   ensure --call ID8 [--log call-YYYY-MM-DD-NN.txt]   append this call's transcript if missing; print its pointer (idempotent)
@@ -23,6 +26,11 @@ Commands (use the wrapper:  /workspace/iris/hot_cache/hc <command>):
   append --id ID --kind K --file F [--start S --end E]   add any key-context file
   status | verify | mirror-plan
 Env: HOT_CACHE_DISABLE=1 turns every write into a no-op (used by tests/shadow runs).
+     HOT_CACHE_TWO_PASS=0/1 overrides two_pass.json enabled (reversible toggle; default on).
+Two-pass (2026-11-28, Drayden, call f509a432): pass 1 is a neutral OR of topic terms with loaded/evaluative
+words stripped; pass 2 is a tighter AND/phrase query built from distinctive terms in the pass-1 hits
+(frequency vs. the corpus). Both queries are printed. Pass-1 hits are the fallback when pass 2 is empty.
+Toggle and stoplist: two_pass.json (or HOT_CACHE_TWO_PASS). Exact AND: hc find --one-pass.
 """
 from __future__ import annotations
 
@@ -328,7 +336,367 @@ def fmt(p, seg, ln, text, dup=0):
     return f"{p['id'] if p else '?':<19} {p['kind'] if p else '?':<15} {ts} {seg}:{ln} | {text.strip()[:600]}{d}"
 
 
+
+# ---------------------------------------------------------------- two-pass conversation search
+# Drayden, call f509a432, 2026-11-28 3:25 PM MST. Reversible: two_pass.json enabled, or HOT_CACHE_TWO_PASS=0.
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'\-]*")
+TWO_PASS_CFG = ROOT / "two_pass.json"
+LOADED_DEFAULT = (
+    "trust trusts trusted trusting autonomy autonomous landed landing lands "
+    "decided decides deciding decision decisions agreed agree agrees agreeing agreement agreements "
+    "approved approve approves approving approval approvals said saying says say "
+    "told telling tells tell confirmed confirm confirms confirming confirmation "
+    "authorized authorize authorization granted grant grants allowed allow allows "
+    "promised promise promises chose choose chosen chooses choosing "
+    "believe believes believed believing judgment judgement defer deferred deferring "
+    "explicitly explicit officially official definitely certainly obviously clearly"
+).split()
+
+
+def two_pass_config() -> dict:
+    cfg = {
+        "enabled": True,
+        "find_default": "two-pass",
+        "pass1_hit_cap": 200,
+        "pass2_term_cap": 6,
+        "loaded_words": list(LOADED_DEFAULT),
+    }
+    if TWO_PASS_CFG.is_file():
+        try:
+            raw = json.loads(TWO_PASS_CFG.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except (OSError, json.JSONDecodeError):
+            pass
+    env = os.environ.get("HOT_CACHE_TWO_PASS")
+    if env == "0":
+        cfg["enabled"] = False
+    elif env == "1":
+        cfg["enabled"] = True
+    cfg["loaded_words"] = [str(w).lower() for w in (cfg.get("loaded_words") or LOADED_DEFAULT)]
+    cfg["pass1_hit_cap"] = int(cfg.get("pass1_hit_cap") or 200)
+    cfg["pass2_term_cap"] = int(cfg.get("pass2_term_cap") or 6)
+    return cfg
+
+
+def use_two_pass(a) -> bool:
+    """find2 always two-passes (toggle off only falls back if enabled is false). find uses the toggle + flags."""
+    cfg = two_pass_config()
+    if getattr(a, "one_pass", False):
+        return False
+    if getattr(a, "two_pass", False):
+        return True
+    if getattr(a, "cmd", None) == "find2":
+        return bool(cfg.get("enabled", True))
+    return bool(cfg.get("enabled", True)) and str(cfg.get("find_default", "two-pass")).lower() == "two-pass"
+
+
+def tokenize(text: str) -> list[str]:
+    return [w.lower() for w in TOKEN_RE.findall(text or "")]
+
+
+def loaded_set(cfg=None) -> set[str]:
+    cfg = cfg or two_pass_config()
+    return {w.lower() for w in cfg.get("loaded_words") or LOADED_DEFAULT}
+
+
+def topic_terms(words: list[str], loaded: set[str] | None = None) -> list[str]:
+    """Pass-1 terms: strip loaded/evaluative words and ordinary stopwords; keep short tokens that have digits."""
+    loaded = loaded if loaded is not None else loaded_set()
+    out = []
+    for raw in words:
+        for tok in tokenize(raw):
+            if tok in loaded or tok in out:
+                continue
+            if tok in STOP and not any(c.isdigit() for c in tok):
+                continue
+            if len(tok) < 3 and not any(c.isdigit() for c in tok):
+                continue
+            out.append(tok)
+    return out
+
+
+_TERM_RX: dict[str, re.Pattern] = {}
+
+
+def term_in(text_lower: str, term: str) -> bool:
+    """Substring for longer terms; word-boundary for short ones so 'cap' does not match 'capacity'."""
+    if len(term) <= 3:
+        rx = _TERM_RX.get(term)
+        if rx is None:
+            rx = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])")
+            _TERM_RX[term] = rx
+        return rx.search(text_lower) is not None
+    return term in text_lower
+
+
+def rg_term(term: str) -> str:
+    # Word-boundary pattern; rust-regex (rg default) has \b but not lookaround.
+    # Fine-grained filtering still happens in Python via term_in().
+    return r"\b" + re.escape(term) + r"\b"
+
+
+def _collect_or(terms: list[str], call=None, kind=None, cap=200) -> list[dict]:
+    """Unique lines matching ANY topic term, newest record first, capped."""
+    if not terms or not any(SEGDIR.glob("seg-*.log")):
+        return []
+    rows = rg([rg_term(t) for t in terms])
+    loc = Locator(load_ptrs())
+    uniq, seen = [], set()
+    for seg, ln, b, text, is_match in rows:
+        if not is_match:
+            continue
+        t = text.strip()
+        if t in seen:
+            continue
+        tl = t.lower()
+        n = sum(1 for term in terms if term_in(tl, term))
+        if not n:
+            continue
+        p, _ = loc.find(seg, b)
+        if call and (not p or not p["id"].startswith(call)):
+            continue
+        if kind and (not p or p["kind"] != kind):
+            continue
+        seen.add(t)
+        uniq.append({"p": p, "seg": seg, "ln": ln, "text": t, "tkey": tkey(p) if p else "", "n": n})
+    uniq.sort(key=lambda h: h["ln"])
+    uniq.sort(key=lambda h: h["tkey"], reverse=True)
+    return uniq[:cap]
+
+
+def _collect_and(terms: list[str], call=None, kind=None, cap=200) -> list[dict]:
+    """Unique lines matching ALL terms, newest record first, capped."""
+    if not terms:
+        return []
+    hits = _collect_or(terms, call=call, kind=kind, cap=10_000)
+    keep = []
+    for h in hits:
+        tl = h["text"].lower()
+        if all(term_in(tl, term) for term in terms):
+            h = dict(h)
+            h["n"] = len(terms)
+            keep.append(h)
+            if len(keep) >= cap:
+                break
+    return keep
+
+
+def corpus_df(terms: list[str]) -> tuple[dict[str, int], int]:
+    """Line-level document frequency of each term across all segments, plus total line count.
+
+    Tokenizes each line once and does set lookups, so a live cache (~10 MB) stays well under a second.
+    """
+    counts = {t: 0 for t in terms}
+    n_lines = 0
+    if not terms:
+        return counts, 0
+    want = set(terms)
+    for path in sorted(SEGDIR.glob("seg-*.log")):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    n_lines += 1
+                    seen = set()
+                    for tok in tokenize(line):
+                        if tok in want and tok not in seen:
+                            counts[tok] += 1
+                            seen.add(tok)
+        except OSError:
+            continue
+    return counts, n_lines
+
+
+def distinctive_terms(hit_texts: list[str], topic: list[str], term_cap: int, loaded: set[str]) -> tuple[list[str], list[str]]:
+    """Terms that co-occur in pass-1 hits and are distinctive vs. the corpus. Also returns frequent bigram phrases."""
+    if not hit_texts:
+        return [], []
+    hit_df: dict[str, int] = {}
+    bigrams: dict[tuple[str, str], int] = {}
+    for text in hit_texts:
+        toks, seen = [], set()
+        for tok in tokenize(text):
+            if tok in loaded or tok in STOP:
+                if not any(c.isdigit() for c in tok):
+                    continue
+            if len(tok) < 3 and not any(c.isdigit() for c in tok):
+                continue
+            toks.append(tok)
+            if tok not in seen:
+                hit_df[tok] = hit_df.get(tok, 0) + 1
+                seen.add(tok)
+        for a, b in zip(toks, toks[1:]):
+            bigrams[(a, b)] = bigrams.get((a, b), 0) + 1
+    # Bound the IDF scan: topic terms plus the tokens that show up most often in the hits.
+    ranked_hit = sorted(hit_df, key=lambda w: (-hit_df[w], w))
+    candidates = []
+    for w in list(topic) + ranked_hit:
+        if w in hit_df and w not in candidates:
+            candidates.append(w)
+        if len(candidates) >= max(term_cap * 8, 24):
+            break
+    df, n_lines = corpus_df(candidates)
+    N = max(n_lines, 2)
+    topic_set = set(topic)
+    scored = []
+    for w in candidates:
+        d = max(df.get(w, 1), 1)
+        idf = math.log(N / d) + 0.1
+        frac = hit_df[w] / max(len(hit_texts), 1)
+        score = frac * idf
+        if w in topic_set:
+            score *= 1.25
+        scored.append((score, w))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    # Keep topic terms that actually appeared, then fill with the most distinctive co-occurring words.
+    chosen: list[str] = []
+    for w in topic:
+        if w in hit_df and w not in chosen:
+            chosen.append(w)
+    for _, w in scored:
+        if w not in chosen:
+            chosen.append(w)
+        if len(chosen) >= term_cap:
+            break
+    chosen = chosen[:term_cap]
+    phrases = []
+    chosen_set = set(chosen)
+    min_bigram = max(2, int(0.3 * len(hit_texts)))
+    for (a, b), c in sorted(bigrams.items(), key=lambda kv: -kv[1]):
+        if c >= min_bigram and a in chosen_set and b in chosen_set:
+            phrases.append(f"{a} {b}")
+            if len(phrases) >= 2:
+                break
+    return chosen, phrases
+
+
+def tighten_and(terms: list[str], topic: list[str] | None = None, call=None, kind=None, cap=200) -> tuple[list[str], list[dict]]:
+    """AND of terms, dropping extra (non-topic) terms from the end until there is a hit.
+
+    Topic terms are kept together. If even the topic-only AND has no same-line hit, return
+    those terms with an empty hit list so the caller can fall back to pass 1 (OR).
+    """
+    topic = list(topic or [])
+    topic_set = set(topic)
+    # keep topic terms together (in topic order); extras follow and may be dropped
+    seen: set[str] = set()
+    topic_keep: list[str] = []
+    for t in list(topic) + list(terms):
+        if t in topic_set and t in terms and t not in seen:
+            topic_keep.append(t)
+            seen.add(t)
+    extras = [t for t in terms if t not in seen]
+    work_extra = list(extras)
+    while True:
+        work = topic_keep + work_extra
+        if not work:
+            return [], []
+        hits = _collect_and(work, call=call, kind=kind, cap=cap)
+        if hits:
+            return work, hits
+        if not work_extra:
+            return work, []
+        work_extra = work_extra[:-1]
+
+
+def format_or_query(terms: list[str]) -> str:
+    return " | ".join(terms) if terms else "(empty)"
+
+
+def format_and_query(terms: list[str], phrases: list[str] | None = None) -> str:
+    parts = list(terms)
+    extra = [p for p in (phrases or []) if p]
+    if extra:
+        return " AND ".join(parts) + (("  phrases: " + "; ".join(extra)) if extra else "")
+    return " AND ".join(parts) if parts else "(empty)"
+
+
+def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: dict | None = None) -> dict:
+    """Run the two-pass conversation search. Pure function over the cache; no printing."""
+    cfg = cfg or two_pass_config()
+    loaded = loaded_set(cfg)
+    terms = topic_terms(words, loaded)
+    p1 = _collect_or(terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"])
+    result = {
+        "pass1_query": terms,
+        "pass2_query": [],
+        "pass2_phrases": [],
+        "fallback": True,
+        "hits": [],
+        "pass1_count": len(p1),
+        "pass2_count": 0,
+        "pass1_hits": p1,
+    }
+    if not terms:
+        return result
+    if not p1:
+        return result
+    chosen, phrases = distinctive_terms([h["text"] for h in p1], terms, cfg["pass2_term_cap"], loaded)
+    used, p2 = tighten_and(chosen, topic=terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"])
+    result["pass2_query"] = used
+    result["pass2_phrases"] = phrases
+    result["pass2_count"] = len(p2)
+    if p2:
+        result["hits"] = p2[:n]
+        result["fallback"] = False
+    else:
+        # fallback: pass-1, already ranked by recency, with more-term matches first
+        ranked = sorted(p1, key=lambda h: h["ln"])
+        ranked.sort(key=lambda h: (h["n"], h["tkey"]), reverse=True)
+        result["hits"] = ranked[:n]
+        result["fallback"] = True
+    return result
+
+
 def cmd_find(a):
+    if use_two_pass(a):
+        return cmd_find2(a)
+    return cmd_find_one_pass(a)
+
+
+def _print_hit(h, ctx=0):
+    print(fmt(h["p"], h["seg"], h["ln"], h["text"]))
+    if not ctx:
+        return
+    path = SEGDIR / h["seg"]
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    i = h["ln"] - 1
+    if i < 0 or i >= len(lines):
+        return
+    lo, hi = max(0, i - ctx), min(len(lines), i + ctx + 1)
+    for j in range(lo, hi):
+        if j != i:
+            print("      " + lines[j][:600])
+
+
+def cmd_find2(a):
+    """Always two-pass (even when find's default is off). Print both queries, then the ranked hits."""
+    words = [w for w in a.words if w]
+    res = two_pass_search(words, n=a.n, call=getattr(a, "call", None), kind=getattr(a, "kind", None))
+    q1 = format_or_query(res["pass1_query"])
+    q2 = format_and_query(res["pass2_query"], res["pass2_phrases"])
+    note = "  [no AND hits; falling back to pass 1]" if res["fallback"] else ""
+    if not res["pass1_query"]:
+        note = "  [query had only loaded/stop words]"
+    print(f"# pass 1 (OR, loaded words stripped): {q1}")
+    print(f"# pass 2 (AND): {q2}{note}")
+    ctx = getattr(a, "C", 0) or 0
+    for h in res["hits"]:
+        _print_hit(h, ctx)
+    src = "pass 2" if not res["fallback"] else "pass 1 fallback"
+    print(
+        f"-- {src}: {len(res['hits'])} shown of "
+        f"pass-2={res['pass2_count']} pass-1={res['pass1_count']}. "
+        f"Exact AND: hot_cache/hc find --one-pass <words>. Context: hot_cache/hc show <id> -g '<regex>' -C 3",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def cmd_find_one_pass(a):
     words = [w for w in a.words if w]
     key = max(words, key=len)
     rows = rg([re.escape(key)] if a.F else [key], fixed=bool(a.F), ctx=a.C)
@@ -458,7 +826,7 @@ def cmd_mirror_plan(a):
     led_p = ROOT / "onedrive_ledger.json"
     led = json.loads(led_p.read_text()) if led_p.exists() else {}
     todo = []
-    for f in sorted(ROOT.glob("segments/seg-*.log")) + [PTR, ROOT / "RECALL_FIRST.md", ROOT / "hot_cache.py", ROOT / "hc"]:
+    for f in sorted(ROOT.glob("segments/seg-*.log")) + [PTR, ROOT / "RECALL_FIRST.md", ROOT / "hot_cache.py", ROOT / "hc", ROOT / "two_pass.json"]:
         if f.is_file():
             h = sha(f.read_bytes())
             rel = str(f.relative_to(ROOT))
@@ -480,7 +848,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("find"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=20); s.add_argument("-C", type=int, default=0)
-    s.add_argument("-F", action="store_true"); s.add_argument("--call"); s.add_argument("--kind"); s.set_defaults(f=cmd_find)
+    s.add_argument("-F", action="store_true"); s.add_argument("--call"); s.add_argument("--kind")
+    g = s.add_mutually_exclusive_group(); g.add_argument("--two-pass", action="store_true"); g.add_argument("--one-pass", action="store_true")
+    s.set_defaults(f=cmd_find)
+    s = sub.add_parser("find2"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=20); s.add_argument("-C", type=int, default=0)
+    s.add_argument("-F", action="store_true"); s.add_argument("--call"); s.add_argument("--kind"); s.set_defaults(f=cmd_find2)
     s = sub.add_parser("recall"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=8); s.set_defaults(f=cmd_recall)
     s = sub.add_parser("show"); s.add_argument("id"); s.add_argument("-g"); s.add_argument("-C", type=int, default=2); s.add_argument("--kind"); s.set_defaults(f=cmd_show)
     s = sub.add_parser("ensure"); s.add_argument("--call", required=True); s.add_argument("--log")

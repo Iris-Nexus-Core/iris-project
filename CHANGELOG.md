@@ -1,5 +1,18 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 3:34 PM MST: two-pass conversation search (Drayden, call f509a432, 3:25 PM MST)
+
+Small reversible change to the conversation search helper only. Fact lookups, outside-world lookups, and send_task jobs were not changed. No daemon was added (CLI only).
+
+- **Behavior.** Conversation searches now run two passes. Pass 1 is a neutral OR of the topic terms after a small loaded/evaluative stoplist is stripped (trust, autonomy, landed, decided, agreed, approved, said, …). Pass 2 builds a tighter AND/phrase query from distinctive terms that actually appeared in the pass-1 hits (hit frequency vs. the rest of the cache). Both queries are printed. If the topic terms never co-occur on the same line, pass 2 reports no AND hits and falls back to pass 1. Exact AND (old `hc find`) is still available as `hc find --one-pass`.
+- **Commands / toggle.** `hc find2 <topic>` always two-passes. `hc find` defaults to two-pass when enabled. Revert: set `hot_cache/two_pass.json` `"enabled": false` (restores `find` to one-pass AND and routes the memory_search transcript prelude back to `hc recall`), or `HOT_CACHE_TWO_PASS=0` for one invocation, or `hc find --one-pass`. Stoplist, hit caps, and the default live in `hot_cache/two_pass.json`.
+- **Files.** `hot_cache/hot_cache.py` (new two-pass path; existing one-pass body kept as `cmd_find_one_pass`); new `hot_cache/two_pass.json`; `hot_cache/RECALL_FIRST.md` (conversation searches use two passes). `jobs/continuity/memory_search.py`: only `hot_cache_first` (the transcript prelude) now calls `hc find2`; `find()` / `rank()` fact lookup is unchanged.
+- **Tests.** `tests/test_hot_cache.py`: existing `find` case now uses `--one-pass`; new cases for loaded-word stripping, two-pass tightening, find default + `--one-pass`, toggle/fallback, and memory_search routing. `python3 -m unittest tests.test_hot_cache`: 10 tests, all passed. `hc verify`: OK (495 records, 0 bad).
+- **Live demo (3:34 PM MST).** `hc find2 12-pick cap` — pass 1 `12-pick | cap` (146 lines); pass 2 `12-pick AND cap` (3 lines, the 11:38–11:40 epicenter turns on call 8f602fd3); 0.61s. The same queries appear when loaded words are included (`trust autonomy 12-pick cap decided landed`). `hc find2 qwen intuition` — pass 1 `qwen | intuition` (50 lines); pass 2 `qwen AND intuition` had no same-line hit, so it fell back to pass 1; 2.55s.
+- **Backups.** `hot_cache/hot_cache.py.backup-20261128-1528-pre-two-pass`, `hot_cache/RECALL_FIRST.md.backup-20261128-1528-pre-two-pass`, `tests/test_hot_cache.py.backup-20261128-1528-pre-two-pass`, `jobs/continuity/memory_search.py.backup-20261128-1528-pre-two-pass`, `CHANGELOG.md.backup-20261128-1528-pre-two-pass`.
+- **Untouched.** Identity-core files, `core_gate.py`, packager, cortex, audio supervisor, `ensure_daemons.py`, `hc recall`, fact lookup, send_task jobs. No keepalive registration (CLI only).
+
+
 ## 2026-11-28, about 3:24 PM MST: where_we_are always included in the deterministic packager (re-applied after box replacement; Drayden, call bc8fb9dd)
 
 The 3:12 PM MST packager rule was lost when the box was replaced around 3:07–3:16 PM MST (`levers.py` had reverted to the 00:44 version). Re-applied on this box. The 20-turn rescore stays skipped. No cortex_config change, live flags stay off, audio supervisor and hot cache untouched. The after-processor design doc was not edited.

@@ -51,13 +51,159 @@ class T(unittest.TestCase):
         self.m.append_record("aaaa1111", "relay", b"2026-11-28 1:00:00 PM MST  Drayden: trust my intuition on the cortex\n", start="2026-11-28 1:00:00 PM MST")
         self.m.append_record("bbbb2222", "relay", b"2026-11-27 1:00:00 PM MST  Iris: unrelated cortex line\n", start="2026-11-27 1:00:00 PM MST")
         env = dict(os.environ)
-        out = subprocess.run([sys.executable, str(SRC), "find", "intuition", "cortex"], capture_output=True, text=True, env=env).stdout
+        out = subprocess.run([sys.executable, str(SRC), "find", "--one-pass", "intuition", "cortex"], capture_output=True, text=True, env=env).stdout
         self.assertIn("aaaa1111", out); self.assertNotIn("bbbb2222", out)
         out = subprocess.run([sys.executable, str(SRC), "recall", "intuition", "cortex"], capture_output=True, text=True, env=env).stdout
         self.assertTrue(out.index("aaaa1111") < out.index("bbbb2222"))
         out = subprocess.run([sys.executable, str(SRC), "show", "aaaa", "-g", "intuition"], capture_output=True, text=True, env=env).stdout
         self.assertIn("trust my intuition", out)
         self.assertEqual(subprocess.run([sys.executable, str(SRC), "verify"], capture_output=True, text=True, env=env).returncode, 0)
+
+
+    def _seed_two_pass(self):
+        """A small corpus: a tight 12-pick cap cluster, plus 'cap'/'pick' distractors and a loaded-word line."""
+        self.m.append_record(
+            "aaaa1111", "relay",
+            b"2026-11-28 3:00:00 PM MST  Drayden: the 12-pick cap needs a reason on the qwen side\n",
+            start="2026-11-28 3:00:00 PM MST",
+        )
+        self.m.append_record(
+            "aaaa1111", "raw-final",
+            b"2026-11-28 3:01:00 PM MST  Iris: every 12-pick cap pick needs a reason, and one recent turn\n",
+            start="2026-11-28 3:01:00 PM MST",
+        )
+        self.m.append_record(
+            "cccc3333", "relay",
+            b"2026-11-27 3:00:00 PM MST  Iris: the 12-pick cap is on the Qwen side now\n",
+            start="2026-11-27 3:00:00 PM MST",
+        )
+        self.m.append_record(
+            "dddd4444", "relay",
+            b"2026-11-20 1:00:00 PM MST  Iris: the bottle cap came off the water\n",
+            start="2026-11-20 1:00:00 PM MST",
+        )
+        self.m.append_record(
+            "eeee5555", "relay",
+            b"2026-11-19 1:00:00 PM MST  Drayden: pick a color for the card\n",
+            start="2026-11-19 1:00:00 PM MST",
+        )
+        self.m.append_record(
+            "ffff6666", "relay",
+            b"2026-11-18 1:00:00 PM MST  Iris: I trust your autonomy, it landed, we decided\n",
+            start="2026-11-18 1:00:00 PM MST",
+        )
+
+    def test_topic_terms_strip_loaded_words(self):
+        loaded = self.m.loaded_set({"loaded_words": self.m.LOADED_DEFAULT})
+        terms = self.m.topic_terms("trust autonomy 12-pick cap decided landed".split(), loaded)
+        self.assertEqual(terms, ["12-pick", "cap"])
+        self.assertNotIn("trust", terms)
+        self.assertNotIn("autonomy", terms)
+        self.assertNotIn("decided", terms)
+        self.assertNotIn("landed", terms)
+
+    def test_find2_two_pass_tightens_and_prints_queries(self):
+        self._seed_two_pass()
+        env = dict(os.environ)
+        cp = subprocess.run(
+            [sys.executable, str(SRC), "find2", "trust", "autonomy", "12-pick", "cap", "decided", "-n", "10"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        out = cp.stdout
+        self.assertIn("# pass 1 (OR, loaded words stripped):", out)
+        self.assertIn("12-pick", out.splitlines()[0])
+        self.assertIn("cap", out.splitlines()[0])
+        self.assertNotIn("trust", out.splitlines()[0].lower())
+        self.assertNotIn("autonomy", out.splitlines()[0].lower())
+        self.assertIn("# pass 2 (AND):", out)
+        # tight cluster is in; bottle-cap distractor is not (AND of distinctive terms)
+        self.assertIn("aaaa1111", out)
+        self.assertIn("reason", out)  # from the cluster, and likely a pass-2 term
+        self.assertNotIn("bottle cap", out)
+        self.assertNotIn("ffff6666", out)  # loaded-words-only line
+        self.assertNotIn("pick a color", out)
+
+    def test_find_defaults_to_two_pass_and_one_pass_flag(self):
+        self._seed_two_pass()
+        env = dict(os.environ)
+        # default find is two-pass (OR then AND): query headers appear
+        out = subprocess.run(
+            [sys.executable, str(SRC), "find", "12-pick", "cap", "-n", "10"],
+            capture_output=True, text=True, env=env,
+        ).stdout
+        self.assertTrue(out.startswith("# pass 1"), out[:200])
+        # --one-pass is the old exact AND: no query headers, only lines with both words
+        out = subprocess.run(
+            [sys.executable, str(SRC), "find", "--one-pass", "12-pick", "cap", "-n", "10"],
+            capture_output=True, text=True, env=env,
+        ).stdout
+        self.assertFalse(out.startswith("# pass 1"), out[:200])
+        self.assertIn("aaaa1111", out)
+        self.assertNotIn("bottle cap", out)
+        self.assertNotIn("pick a color", out)
+
+    def test_two_pass_fallback_and_toggle(self):
+        # one unique line: pass 2 AND of extra distinctive terms may collapse, still returns the line
+        self.m.append_record(
+            "abab1212", "relay",
+            b"2026-11-28 2:00:00 PM MST  Drayden: qwen intuition after-processor\n",
+            start="2026-11-28 2:00:00 PM MST",
+        )
+        res = self.m.two_pass_search(["qwen", "intuition"])
+        self.assertEqual(res["pass1_query"], ["qwen", "intuition"])
+        self.assertGreaterEqual(res["pass1_count"], 1)
+        self.assertTrue(res["hits"])
+        self.assertIn("qwen intuition", res["hits"][0]["text"].lower())
+        # toggle off: find defaults to one-pass
+        env = dict(os.environ)
+        env["HOT_CACHE_TWO_PASS"] = "0"
+        out = subprocess.run(
+            [sys.executable, str(SRC), "find", "qwen", "intuition"],
+            capture_output=True, text=True, env=env,
+        ).stdout
+        self.assertFalse(out.startswith("# pass 1"), out[:200])
+        self.assertIn("abab1212", out)
+        # find2 still two-passes when the toggle is off
+        out = subprocess.run(
+            [sys.executable, str(SRC), "find2", "qwen", "intuition"],
+            capture_output=True, text=True, env=env,
+        ).stdout
+        self.assertTrue(out.startswith("# pass 1"), out[:200])
+
+    def test_memory_search_conversation_path_uses_find2(self):
+        """memory_search.hot_cache_first is the conversation/transcript path; fact find() is untouched."""
+        src = Path(__file__).resolve().parents[1] / "jobs" / "continuity" / "memory_search.py"
+        body = src.read_text(encoding="utf-8")
+        # only the transcript prelude should call find2; the fact-lookup find() must stay as rank()
+        start = body.index("def _hot_cache_two_pass_enabled")
+        end = body.index("if __name__", start)
+        prelude = body[start:end]
+        self.assertIn('"find2"', prelude)
+        self.assertIn("HOT_CACHE_TWO_PASS", prelude)
+        # fact path unchanged
+        self.assertIn("def find(query: str, n=8, now_call=None, now_time=None, docs=None, index=None)", body)
+        self.assertIn("return rank(query, docs=docs, index=index, k=n, now_call=now_call, now_time=now_time)", body)
+        # live call through the prelude, pointed at this temp cache
+        self._seed_two_pass()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jobs" / "continuity"))
+        import importlib
+        if "memory_search" in sys.modules:
+            importlib.reload(sys.modules["memory_search"])
+        import memory_search as ms
+        block = ms.hot_cache_first("trust autonomy 12-pick cap")
+        self.assertIn("pass 1", block)
+        self.assertIn("aaaa1111", block)
+        self.assertIn("HOT CACHE", block)
+        # reversible: env off uses recall, not find2
+        os.environ["HOT_CACHE_TWO_PASS"] = "0"
+        try:
+            block = ms.hot_cache_first("12-pick cap")
+        finally:
+            os.environ.pop("HOT_CACHE_TWO_PASS", None)
+        # recall output has no pass-1 header
+        if block:
+            self.assertNotIn("# pass 1", block)
 
 
 if __name__ == "__main__":
