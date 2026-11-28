@@ -1163,6 +1163,3 @@ A 50-second real-time test on that finished recording was started at about 12:37
 
 ## 2026-11-27 (late evening MST): Voice ownership framework, Phase A (call 488d4e67)
 Built `/workspace/iris/jobs/voice-ownership/` on the box only: transport adapter (Mock working; GrokBotWindow and XaiApi stubs), context packager, rule-based triage, voice-layer spec and TTS interface (no synthesis), offline interrupt decision logic, README and PHASE_B_PLAN. New config `/workspace/iris/config/voice_ownership.json` (transport "mock", no secrets). Tests: 26 of 26 passed on fixtures. Nothing on the PC, the live audio jobs, the supervisor or call capture was touched.
-
-## 2026-11-27 (late evening MST): Briefing-packet levers and thinning experiments (call 36357d6c)
-Added `jobs/voice-ownership/context_packager/levers.py` (named levers, config block `packet_levers` in config/voice_ownership.json, baseline about 10,000 tokens with nothing cut), `experiments_run.py`, and 15 experiment runs under `jobs/voice-ownership/experiments/` (packets, logs, EXPERIMENT_REPORT.md). Read-only on memory files; no model calls; nothing on the PC. Tests: 37 of 37 passed (11 new lever tests).
