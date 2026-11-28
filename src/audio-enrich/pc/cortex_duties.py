@@ -140,22 +140,15 @@ def _spawn(args, cwd):
 
 
 def ensure_services(state, now):
-    """Host and tunnel stay up. Cheap path first: a fresh host_status.json means the host is alive (no process listing).
-    Process listings (powershell) run at most every 60 s, and each service is started only on a positive 'missing'
-    answer, with a 30 s cooldown. (8:2x PM: the old 5 s double listing was itself burning CPU on a loaded PC.)"""
+    """Tunnel first, then host. Only when a positive process listing shows it missing; 30 s cooldown per service."""
     out = {}
-    alive, _ = host_status()
-    if alive and now - state.get("tunnel_checked", 0) < 60:
-        return {"host": "alive", "tunnel": "recently checked"}
-    state["tunnel_checked"] = now
     for name, needle in (("tunnel", f"localhost:{PORT}"), ("host", "pc_host.py run")):
-        if name == "host" and alive:
-            out[name] = "alive"
-            continue
         pids, ok = pids_like(needle)
         if not ok:
             out[name] = "query_failed"
             continue
+        if name == "tunnel":
+            pids = [p for p in pids if p != os.getpid()]
         if pids:
             out[name] = "running"
             continue
@@ -195,12 +188,7 @@ class Duties:
             log("call start (sealed start from the box); watching the page link")
         elif cmd == "call_end":
             call_end(self.watch)
-            try:      # the host tells the open page to release the mic and close its tab
-                (CORTEX / "state").mkdir(parents=True, exist_ok=True)
-                (CORTEX / "state" / "CALL_END").write_text(str(int(now)))
-            except OSError:
-                pass
-            log("call end (sealed); page watch off; CALL_END flag set so the page closes itself")
+            log("call end (sealed); page watch off")
         self._save()
 
     def tick(self, now=None, opener=None, services=None):
