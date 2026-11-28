@@ -129,3 +129,21 @@ There is no continuous push from the PC to the box today, so the weather is only
 - **Files:** `audio_features_pc.py`, `iris_audio_dsp.py`, `audio_stream.py`, `doors.py`, `af_common.py`, `features_server.py`, `guest_on.bat`, `guest_off.bat`, `start_features.bat`, `stop_features.bat`, `requirements.txt`, `features_token.txt`, and `.venv`.
 - **`.venv`** was created with Python 3.13 and holds numpy 2.5.5, sounddevice 0.5.6, av 19.0.2 and websockets 17.4. The call-capture venv (`C:\Users\<PC_USER>\IrisCall-Windows\.venv`) was only used read-only for the import check and `--probe`/`--selftest`; it has numpy 2.5.4 and sounddevice 0.5.6.
 - **Not started:** no live mic capture, and no server or tunnel has been started.
+
+---
+## Update 2026-11-27, about 4:52–5:00 PM MST (call 7af6abd8): red-flag watchdog and auto-recovery
+
+A drop during a live voice call is a red-flag failure, not a quiet log line. A drop with no active call (typical hangup; Drayden often shuts the PC then) is an expected disconnect.
+
+- Watchdog: `pipe_watchdog.py` (box). Config toggle: `/workspace/iris/config/audio_pipe_alert.json` (`enabled`).
+- Recovery while a call is live: the receiver reconnects on its own (2 s reset after a session that had packets, from the 4:54 PM receiver fix). If there is still no audio at about 30 s, the box sends a sealed `start` to a PC helper (`pc/pipe_helper.py`, staged, not installed — the PC was offline). If there is still no audio at about 60 s, it raises RED.
+- Alerts: `/workspace/iris/alerts/status.json` (`active_red == true` is the chat-routine condition), `/workspace/iris/alerts/active/audio_pipe_<timestamp>.json`, `alerts/alerts.log`, `alerts/call_open.txt`.
+- A powered-off PC cannot be started remotely. PC install steps: `pc/INSTALL_PIPE_HELPER.md`.
+- This update does not change `audio_receiver.py` or `stream_box.py` behavior. The 4:54 PM receiver keepalive/backoff fix is separate (backups in `backups/*-1654-pre-keepalive-fix`).
+- Reference note: `ai-memory/topics/Audio_Input_Pipeline.md`.
+
+
+---
+## Update 2026-11-27, about 5:20 PM MST (call 7af6abd8): unified maintenance system
+
+The watchdog, auto-recovery, reconnect reset, keepalive tuning and the diagnostic taps are now one maintenance system. Single config: `/workspace/iris/config/audio_pipe_maintenance.json` (components, one owner per recovery action, timing values, TEMPORARY diagnostics). The watchdog reads PC start (30 s), RED (60 s) and the resend gap from it. New: `pipe_maintenance.py` (`audit`, `status`), `pipe_watchdog.py maint`, `tests/test_pipe_maintenance.py`. Doc: `ai-memory/topics/Audio_Pipe_Maintenance_System.md`. The receiver, recognizer and PC files were not changed.
