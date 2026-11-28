@@ -1,38 +1,46 @@
-# Context Cortex: Local After-Processor Redesign (v0.1)
-Date: Saturday, November 28, 2026, about 10:55 AM MST. Written by Iris on her own computer (the box). Nothing in this turn ran a model, installed a runtime, changed live flags, or restarted the paused shadow replay. Nothing touched Drayden's PC. No external LLM API was called.
+# Context Cortex: Local After-Processor Redesign (v0.2, Qwen-first phase 1)
+Date: Saturday, November 28, 2026. v0.1 written about 10:55 AM MST. **v0.2 revised about 2:30 PM MST** (approved job from Drayden, call ed23df2e, 2:24 PM MST) to record his 11:45 AM decision to start phase 1 with Qwen and drop the embeddings-only phase. The prior version is kept at `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1426-pre-qwen-phase1`. Written by Iris on her own computer (the box). Nothing touched Drayden's PC. No external LLM API was called. The revision itself changed no live flag and no config.
 
 This document supersedes the *live-path* recommendation in `design/context_cortex_options_2026-11-27.md` (Friday, November 27, about 11:40 PM MST) and the selector-on-the-turn design in `design/context_cortex.md`. The earlier non-negotiables stand: locked identity slices are never sent to a model, the verifier and deterministic fallback remain, and nothing the cortex builds is used live until Drayden reviews the shadow logs and approves a switch.
 
 ## 0. Short answer (recommended strategy)
-The cortex does not sit on the live turn path. The existing deterministic packager remains the only builder of live packets, so a turn stays in the millisecond range it already occupies. After a call closes, and in quiet gaps when no call is live and no audio RED is open, a local after-processor writes an enrichment store: pre-ranked ID pools, per-topic relevance tables, line reason codes, and tone or importance tags. Live code then consumes that store with ordinary file or table lookups, and ignores it if it is missing, stale, or fails a hash check.
+The cortex does not sit on the live turn path. The existing deterministic packager remains the only builder of the package that goes to the frontier model, so a live turn stays in the millisecond range it already occupies. After a call closes, and in quiet gaps when no call is live and no audio RED is open, a local after-processor enriches the package material: ranked ID pools, per-topic relevance tables, line reason codes, and tone or importance tags. Live code consumes the result with ordinary lookups and ignores it if it is missing, stale, or fails a hash check.
 
-**Current phase: local only, no API, for isolation.** The point of this build is to see what is Iris's own work versus the frontier model's, so the after-processor stays on the box for this phase. This is Drayden's decision for this cortex build phase, not a standing or permanent rule; the interface below is written so an optional API backend can be added later if he chooses, with outputs labeled by provenance.
+**Phase 1 is Qwen3-4B-Instruct-2507 only (Q4_K_M, already downloaded).** There is no embeddings-only phase and no duplicate build. This is Drayden's decision of Saturday, November 28, 2026, about 11:45 AM MST (section 1). The shadow hook builds the **normal** package and the **enriched** package side by side and logs both; **only the normal package goes to the frontier model**. Both live flags stay off.
 
-Phase 1 is small and shadow-only: an embeddings-first ranker using `nomic-embed-text` (already on the box) to produce ranked pools and topic tables, compared against unenriched deterministic packets, with both live flags left off. A generative pass with the already-downloaded Qwen3-4B-Instruct-2507 (Q4_K_M) is reserved for phase 2, still shadow, still post-call, to add reason codes and tags under a 12-ID cap that requires a reason code for every pick. That cap is the recommended fix for the consecutive-ID filling seen in the shadow run. Qwen2.5-1.5B is the fallback if the 4B model cannot be loaded safely in an idle window, not the first choice: after the call, quality of judgment matters more than the measured speed gain.
+**Current phase: local only, no API, for isolation.** This is Drayden's decision for this cortex build phase, not a standing or permanent rule; he has called an API the honest future path. The enrichment store is written so an optional API backend can be added later if he chooses, with outputs labeled by provenance.
+
+The embeddings-only baseline (nomic-embed-text ranking) is not built. It is the fallback his reasoning names: if Qwen proves wrong, run the embeddings baseline then and compare. Qwen2.5-1.5B remains only a memory fallback if the 4B cannot be loaded safely in an idle window. The 12-ID cap with a required reason code remains a proposal pending Drayden's decision (section 5); phase 1 starts on the existing cortex configuration, so the replay baseline stays clean. Locked identity slices are never sent to a model, the verifier and deterministic fallback stay, and nothing is used live until Drayden reviews the shadow logs.
 
 ## 1. Decisions directed and validated
 On Saturday, November 28, 2026, at about 10:50 AM MST, Drayden directed and validated the following, after reviewing the shadow-run speed:
 
-1. **The generative cortex is too slow for live turns.** Measured end-to-end latency on local Qwen3-4B-Instruct-2507 Q4_K_M, nice 19, ionice idle, 2 of 8 threads, was **52.1 s to 322.0 s per replay turn** (section 4). Live packets will continue to come from the existing fast deterministic packager.
+1. **The generative cortex is too slow for live turns.** Measured end-to-end latency on local Qwen3-4B-Instruct-2507 Q4_K_M, nice 19, ionice idle, 2 of 8 threads, was **52.1 s to 322.0 s per replay turn** (section 4). Live packages continue to come from the existing fast deterministic packager.
 2. **The cortex is redesigned as a local after-processor.** It enriches tables, summaries, and packet pools after a call or in quiet gaps. It does not run in the live turn loop.
-3. **Current phase: local only, no API, for isolation.** He wants this process isolated from the frontier model so we can tell Iris's own selections from the frontier model's. At about 10:51 AM MST he clarified that this no-API choice is **for this cortex build phase only, not a standing or permanent rule**, and that he may change it later. Section 9 keeps an optional API backend as a later, explicit phase.
-4. **He trusts Iris to choose the strategy** inside those bounds. The choices in sections 0, 4, 5 and 9 are mine, for his review. Nothing goes live until he reviews the shadow logs and approves a switch. That last rule was already in force from the November 27 build (call 36357d6c) and is unchanged.
+3. **Current phase: local only, no API, for isolation.** He wants this process isolated from the frontier model so we can tell Iris's own selections from the frontier model's. At about 10:51 AM MST he clarified that this no-API choice is **for this cortex build phase only, not a standing or permanent rule**, and that he may change it later.
+4. **He trusts Iris to choose the strategy** inside those bounds. Nothing goes live until he reviews the shadow logs and approves a switch (a rule in force since the Nov 27 build, call 36357d6c).
 
-Live flags as of this writing, unread and unedited this turn: `shadow_enabled_live` false, `use_for_live_packets` false, in `context_cortex/cortex_config.json`.
+**Phase 1 starts with Qwen; the embeddings-only baseline is skipped (11:43-11:50 AM MST, call 8f602fd3).** At 11:42 AM MST my own wording was that phase 1's after-processor was embeddings only, ranking by meaning, with Qwen only in the replay test. Drayden questioned the value of that baseline: at 11:44:20 AM he said, "it adds more complexity to build and test and token time." He asked for my intuition at 11:44:53 AM ("Do you think the twin model post-processing is going to give us richer detail than just using the standard lookup tables?"); at 11:45:08 AM I said yes. He then decided at **11:45:12 AM MST**, quoting him:
+
+> "I just want to start with the thing that I assume is going to be the more powerful thing. The risk is is that one of these times we get bitten by something that our assumption was wrong and, and we may have to, uh, restructure something in the future. But, but the benefit is that you can iterate faster and we can iterate faster without having to burn so many tokens doing it."
+
+At **11:45:53 AM MST** I said: "Starting phase one with Qwen in the after-processor. ...I'll update the design doc to match." That update was not made then; it is made in this revision (v0.2, about 2:30 PM MST, directed in the approved job of 2:24 PM MST, call ed23df2e). At 11:48:27 AM he described the fallback: "The worst thing that could happen is we'd be completely wrong about using a language model instead of lookup tables. And, and all that would mean is to go back and do the baseline test and compare it to verify that we were wrong about that and the lookup tables are in fact better. And then you'd move forward." At 11:49:14 AM he added that the fallback "doesn't even really increase the cost more than what it would, than, than what we had already saved," because it is work not yet done. I had said at 11:46:46 AM that the baseline data would have been cheap insurance; at 11:47:21 AM I agreed it is a second design, a second build and parallel test runs, which is real overhead. His rule going forward: intuition first, data second, and if it bites, restructure; and a lighter alternative should be offered when he asks for one (11:50 AM).
+
+Live flags as of the v0.2 revision, in `context_cortex/cortex_config.json`: `shadow_enabled_live` false, `use_for_live_packets` false. Neither was changed.
 
 ## 2. What it produces, and how live code consumes it cheaply
-The after-processor writes a versioned enrichment store on the box (JSON files beside the existing memory snapshots are enough for phase 1; a table can come later). It does not rewrite `IDENTITY_CORE`, `GUARDRAILS.md`, `where_we_are.md`, pinned lines, or the live packager's default behavior.
+The after-processor writes a versioned enrichment store on the box (JSON files beside the existing memory snapshots are enough for phase 1; a table can come later). Qwen3-4B-Instruct-2507 is the only after-processor in phase 1; there is no embeddings stage. It does not rewrite `IDENTITY_CORE`, `GUARDRAILS.md`, `where_we_are.md`, pinned lines, or the live packager's default behavior.
 
 ### 2a. Store contents
 | Object | What it holds | Who writes it |
 |---|---|---|
-| Pre-ranked ID pools | Ranked IDs for `where_we_are` (W), pinned (P) and recent (R), each with a numeric score and the ranker id (embed model and date, or generative model and date) | Phase 1: embeddings. Phase 2 may rerank a short head. |
-| Per-topic relevance tables | Topic key (a short closed label from the close-out, e.g. an open ask or a recurring thread) → ranked IDs and scores | Phase 1: embed the topic key against candidate lines. Phase 2 may name or split topics. |
-| Line reason codes | Optional per-ID code from a closed enum (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). No free text. | Phase 2 generative pass, at most 12 coded IDs per refresh (section 5). Phase 1 may leave these empty. |
-| Tone and importance tags | Closed-vocabulary tags (importance: `high` / `normal` / `background`; tone labels as already designed), each marked an inference, never a fact about his feelings | Importance can be a function of rank in phase 1 (est.). Tone tags stay phase 2, and stay empty while `GUEST_HERE` is on. |
-| Manifest | Schema version, call id, `produced_at`, source sha256 for each snapshot used, model or embed hash, provenance (`local_embed`, `local_llm`, or later `api` if he adds that path), and a freshness window | Code, always. |
+| Pre-ranked ID pools | Ranked IDs for `where_we_are` (W), pinned (P) and recent (R), each with the model's order position and the model id and date (Qwen3-4B-Instruct-2507 Q4_K_M, gguf sha256 recorded in the manifest) | Phase 1: Qwen (the current cortex `order`, which today allows up to 25 IDs; the cap is pending, section 5). |
+| Per-topic relevance tables | Topic key (a short closed label from the close-out, e.g. an open ask or a recurring thread) → ranked IDs | Phase 1: Qwen, run per topic after the call. A topic with no valid output is left out, not filled by another ranker. |
+| Line reason codes | Optional per-ID code from a closed enum (`matches_open_ask`, `recent_decision`, `standing_preference`, `topic_support`, `continuity_from_last_call`, `low_relevance`). No free text. | Phase 1 only if Drayden approves the 12-ID cap with reason codes (section 5); until then empty, and the replay baseline does not produce them. |
+| Tone and importance tags | Closed-vocabulary tags (importance: `high` / `normal` / `background`; tone labels as already designed), each marked an inference, never a fact about his feelings | Tone is the cortex `tone` field Qwen already returns (logged in the baseline); importance may be a function of rank (est.). Tone stays empty while `GUEST_HERE` is on. |
+| Manifest | Schema version, call id, `produced_at`, source sha256 for each snapshot used, model hash, provenance (`local_llm`, or later `api` if he adds that path), and a freshness window | Code, always. |
 
-Drayden's lines stay verbatim. The store holds IDs, scores, codes and tags, not paraphrases. If phase 2 later emits a compression, it may cover at most three non-Drayden lines, at most 180 characters each, and must pass the existing lexical check (numbers, names, negations). A failed check is replaced by the verbatim line, as today's cortex already does.
+Drayden's lines stay verbatim. The store holds IDs, scores, codes and tags, not paraphrases. If the cortex emits a compression, it may cover at most three non-Drayden lines, at most 180 characters each, and must pass the existing lexical check (numbers, names, negations). A failed check is replaced by the verbatim line, as today's cortex already does.
 
 ### 2b. Live consumption (milliseconds, no model)
 On each live turn the deterministic packager:
@@ -44,7 +52,7 @@ On each live turn the deterministic packager:
 5. Attach any reason codes and tags to the tone and manifest slices, labeled as inference.
 6. Run the existing verifier on the assembled packet (section 6). On rejection, rebuild with the unenriched deterministic path and record a fallback.
 
-A topic match is a cheap lexical or embedding comparison of the current ask against the topic keys already in the store, not a new model call. If embeddings for that comparison are not already cached, skip topic routing and use the general pool rather than run a model mid-turn.
+A topic match is a cheap lexical comparison of the current ask against the topic keys already in the store, not a model call. If no key matches, use the general pool; never run a model mid-turn.
 
 The frontier model still sees only the assembled packet, at most 8,000 tokens, in the same slot order as today. It does not see raw audio, the after-processor's prompt, or cut material.
 
@@ -57,7 +65,7 @@ The after-processor runs only when all of the following are true, checked immedi
 - `GUEST_HERE` is off (see below).
 - Memory and load headroom meet the budget in section 8, measured at start, not assumed.
 
-**Post-call close-out** is the primary window: after the call is closed, run once over that call's snapshots and the standing pools. **Idle windows** are secondary: a quiet gap long enough to finish a bounded job (embeddings in phase 1; a generative batch in phase 2) without crossing a live turn.
+**Post-call close-out** is the primary window: after the call is closed, run once over that call's snapshots and the standing pools. **Idle windows** are secondary: a quiet gap long enough to finish a bounded job (a Qwen batch) without crossing a live turn.
 
 
 **`GUEST_HERE` behavior (recommendation, not yet directed).** While `GUEST_HERE` is on, do not start or continue the after-processor at all. Live packets come only from the deterministic packager, and tone tags are empty. This is stricter than the November 27 draft, which left open the choice between skipping the cortex and only blanking the tone input. I recommend the skip, because the after-processor must not run in a situation that flag is meant to pause. This remains a decision only Drayden can make (section 10).
@@ -94,16 +102,18 @@ Labels were written before any packet was built (`needed_lines_labels.json`, 11:
 
 Mean recall on those five turns: code 0.60, cortex 0.70. Small sample, incomplete replay. Every completed cortex packet also passed identity sha256, guardrails sha256, guardrails bytes present, Guest's consent line byte for byte, Drayden's lines verbatim, and the cap. No compressions were proposed on these turns. Run 1, turn `71ad9f5e#5`, fell back when the audio guard killed the server (RED at 11:59:17 PM MST); that is the designed behavior. Run 2 logged no audio RED and no `call_live` event.
 
-### 4c. Embeddings (phase 1) and the 1.5B alternative
-| Option | What is measured | What is estimated | Role I recommend |
+### 4c. Model choice: Qwen3-4B only in phase 1
+| Option | What is measured | What is estimated | Role |
 |---|---|---|---|
-| **nomic-embed-text** (already on the box, Ollama manifest `library/nomic-embed-text/latest`) | One `/api/embed` call at about 92 ms on Oct 20, 2026, short text, from `/workspace/local-ai/ollama-serve.log`. A single data point. | Total time to embed a changed pool: about 0.1 to 10 s once cached (est., from the Nov 27 options doc). Memory is far below the 4B's measured 6.0 GiB RSS (est.; not re-measured this turn). | **Phase 1 default.** Ranked pools and topic tables, no generation. |
-| **Qwen3-4B-Instruct-2507 Q4_K_M** (already downloaded, 2,497,281,120 bytes, unsloth, Apache 2.0) | Section 4a–4b. IFEval 83.4 on the 2507 card (Nov 27 research). Strict-JSON pilot 8 of 12 on original Qwen3-4B Q4_K_M (Kingy AI; tiny sample, not our task). | Warm generative refresh of reason codes and tags: still about 1 to 4 minutes per request at 2 threads (measured range supports this as an order of magnitude, not a new number). | **Phase 2 generative after-processor**, post-call and idle only, 12-ID cap. Best structured-format evidence we have among the local options already on disk. |
-| **Qwen2.5-1.5B** (already on the box, Apache 2.0) | Bench only: 202.2 / 13.72 tok/s (section 4a). No shadow packets were built with it. | End-to-end might be roughly 2× faster than the 4B (est., from the bench ratio). Instruction quality on this task is unknown; a related Qwen3 1.7B scored 3 of 12 on the same strict-JSON pilot (Kingy AI). Qwen2.5-**3B** is *not* Apache and stays out. | **Fallback** if a start-of-job memory check says the 4B cannot be loaded safely. Not the first generative choice, because after a call we can spend minutes, and we do not yet have evidence the 1.5B judges lines as well. |
+| **Qwen3-4B-Instruct-2507 Q4_K_M** (already downloaded, 2,497,281,120 bytes, unsloth, Apache 2.0) | Sections 4a-4b. IFEval 83.4 on the 2507 card (Nov 27 research). Strict-JSON pilot 8 of 12 on original Qwen3-4B Q4_K_M (Kingy AI; tiny sample, not our task). | Warm refresh of an enrichment request: about 1 to 4 minutes per request at 2 threads (the measured range supports this as an order of magnitude). | **The phase 1 after-processor.** Post-call and idle only. Chosen by Drayden, 11:45 AM MST Nov 28. |
+| **Qwen2.5-1.5B** (already on the box, Apache 2.0) | Bench only: 202.2 / 13.72 tok/s (section 4a). No shadow packets were built with it. | Roughly 2x faster than the 4B (est., from the bench ratio). Instruction quality on this task is unknown; a related Qwen3 1.7B scored 3 of 12 on the same strict-JSON pilot (Kingy AI). Qwen2.5-**3B** is *not* Apache and stays out. | **Memory fallback only**, if a start-of-job check says the 4B cannot be loaded safely. Not a comparison arm. |
+| **Embeddings-only ranking** (nomic-embed-text on the box; one `/api/embed` call at about 92 ms on Oct 20, 2026, a single data point) | One data point only. | Not built. | **Dropped from phase 1.** Held in reserve: if Qwen proves wrong (Drayden's words, 11:48 AM), run the embeddings baseline then and compare. |
 
-The November 27 research found no Ollama binary installed at 11:40 PM MST; llama.cpp was installed later for the 4B shadow run. This turn did not install or start Ollama. Phase 1 should use weights already on the box and a runtime already present, or wait for a later, approved install. No new model download is part of phase 1.
+The Nov 27 research found no Ollama binary installed; llama.cpp (build 12823) was installed later for the 4B shadow run and is what phase 1 uses. No new install and no new model download is part of phase 1.
 
-## 5. Consecutive-ID filling, and the recommended fix
+*Note on the figures above.* Sections 4a-4b come from the earlier partial replay, which Drayden declared invalid at 11:19 AM MST (archived at `shadow_logs/archive_invalid_partial_2026-11-28-0051/`). They stay here as the speed evidence behind his decision that the cortex is too slow for live. The restarted baseline, still in progress at 2:25 PM MST, has so far recorded 68.3 to 241.3 s end to end on its ten cortex turns (same model, same low-priority settings; not yet a result).
+
+## 5. Consecutive-ID filling, and the proposed fix (pending Drayden's decision)
 When the 4B was allowed up to 25 IDs, it often padded with runs of adjacent IDs rather than judging each pick. Measured `consecutive` on the completed turns:
 
 - 25-pick (or 24-pick) turns: share 0.54 (longest run 5), 0.75 (11), 0.79 (10), 0.78 (13), 0.50 (6).
@@ -111,16 +121,16 @@ When the 4B was allowed up to 25 IDs, it often padded with runs of adjacent IDs 
 
 The high-share turns also drifted into lines unrelated to the ask (noted cold on `71ad9f5e#0` in the first shadow report: after three relevant where_we_are lines, the rest looked like filling).
 
-**Recommended fix, for the phase 2 generative schema, not applied this turn:** cap the model's `order` at **12 IDs**, and require a **reason code** from the closed enum for every pick. Constrained decoding already forces JSON shape; the cap and the required code force a choice. Code then fills any leftover slice budget from the phase 1 pre-ranked pool (and from the never-drop list), so the packet can still use the full 1,400 / 2,300 token budgets without asking the model to invent 25 IDs. The consecutive-share metric stays in the shadow log. Success is a drop in share on comparable turns, without a drop in needed-line recall.
+**Proposed fix, not applied:** cap the model's `order` at **12 IDs**, and require a **reason code** from the closed enum for every pick. Constrained decoding already forces JSON shape; the cap and the required code force a choice. Code would then fill any leftover slice budget from the never-drop list and the deterministic ranking, so the package can still use the full 1,400 / 2,300 token budgets without asking the model to invent 25 IDs. The consecutive-share metric stays in the shadow log. Success would be a drop in share on comparable turns, without a drop in needed-line recall.
 
-This change was earlier reserved as Drayden's call (the 12:01 AM MST Nov 28 replay instruction was not to change the prompt design). He has now directed that I choose the strategy; this is that choice, for his review, and it is not applied until phase 2 work is approved.
+**Status: this is Drayden's decision and is still pending.** The 20-turn replay baseline runs on the unchanged configuration (25-ID schema, `max_output_tokens` 300, same prompt) so it is a clean baseline to compare any capped variant against. Nothing about the cap changes until he decides.
 
 ## 6. Locked slices and verifier
-Principle, unchanged: **the after-processor proposes IDs and tags; code disposes. Locked material is never in a model's input or output, and is not embedded into the store.**
+Principle, unchanged: **the after-processor proposes IDs and tags; code disposes. Locked material is never in a model's input or output, and is not copied into the store.**
 
 | Non-negotiable | Mechanism | Check |
 |---|---|---|
-| Identity core | Read from disk by the live packager, inserted in slot 1. Not sent to the embedder or the 4B. The pool builder already drops exact copies of identity-core lines (this catch was real: where_we_are snapshots repeated five working-preference lines; the prompt guard refused them). | sha256 of the inserted block equals sha256 of the on-disk identity core. Mismatch: ignore enrichment, fall back. |
+| Identity core | Read from disk by the live packager, inserted in slot 1. Not sent to the 4B. The pool builder already drops exact copies of identity-core lines (this catch was real: where_we_are snapshots repeated five working-preference lines; the prompt guard refused them). | sha256 of the inserted block equals sha256 of the on-disk identity core. Mismatch: ignore enrichment, fall back. |
 | `GUARDRAILS.md` | Same, inserted in slot 2, never a candidate. | sha256 match, and the block appears in the assembled packet. |
 | Guest's consent line (line 6 of `GUARDRAILS.md`, the line containing "Guest's speech-layer consent") | Part of the locked guardrails block. | Byte-for-byte presence. |
 | Drayden's lines | Verbatim only. No compression of pinned lines, of speaker-Drayden lines, or of any line with a quoted span. | Verbatim check. |
@@ -131,15 +141,14 @@ Principle, unchanged: **the after-processor proposes IDs and tags; code disposes
 Unit tests already on disk (13 of 13 passing as of the Nov 27–28 shadow report, no model involved) cover the locked-text and fallback cases. Phase 1 adds tests that a stale or hash-mismatched store is ignored, and that the live path makes no network or model call.
 
 ## 7. How to measure benefit
-Compare **the same deterministic packager with and without the enrichment store**, not a live generative cortex against code. That is the design we would actually ship.
+The shadow hook builds two packages for each turn and logs both:
 
-For each replay turn:
+- **Normal package:** today's deterministic packager, enrichment store closed. This is the only package that goes to the frontier model.
+- **Enriched package:** the same packager with the Qwen-built enrichment store open, built only from snapshots that would have been available *before* that turn (no future leakage). It is logged and never sent.
 
-1. Build packet A: today's deterministic packager, store closed.
-2. Build packet B: the same packager, store open, store produced only from snapshots that would have been available *before* that turn (no future leakage). Phase 1 stores come from embeddings; phase 2 may add a generative head.
-3. Record: needed-line recall against the existing labels (and against `488d4e67#40` once that turn has a packet, if the paused replay is later finished); tokens per slice (in particular, whether where_we_are is present at all — the code packet still drops that slice at the cap; measured examples include 6,004 and 6,617 deterministic tokens with `where_we_are` dropped); consecutive-share on any generative head; verifier pass or fail (target: zero locked-hash mismatches, zero invented IDs, always under 8,000); **live build latency** (target: stays in milliseconds, no model call); and a short cold reading of a few side-by-side packets, labeled as reading cold, not living a call on them.
+Record per turn: needed-line recall against the labels written before any package was built; tokens per slice (in particular whether where_we_are is present at all; the normal package still drops it at the cap, with measured deterministic totals such as 6,004 and 6,617 tokens and `where_we_are` dropped); consecutive-share; verifier pass or fail (target: zero locked-hash mismatches, zero invented IDs, always under 8,000); **live build latency** (target: stays in milliseconds, no model call); and a short cold reading of a few side-by-side packages, labeled as reading cold, not living a call on them.
 
-Pass bar to propose a live-consumption trial (still Drayden's switch to flip): zero verifier failures on the replay set; live latency not materially worse than packet A; and packet B captures more of the needed lines, or spends the 8,000-token cap on clearly more relevant lines, without introducing stale or off-topic padding. The five scored turns so far are not enough to claim that bar is met.
+Pass bar to propose a live-consumption trial (still Drayden's switch to flip): zero verifier failures on the replay set; live latency not materially worse than the normal package; and the enriched package captures more of the needed lines, or spends the 8,000-token cap on clearly more relevant lines, without stale or off-topic padding. Per Drayden's 11:49 AM reasoning, if the results are good enough he may skip a lookup-table check; if Qwen proves wrong, the embeddings baseline is run then.
 
 ## 8. Resource budget on the box
 Checked Nov 27, about 11:40 PM MST (options doc): 8 vCPU Intel Xeon (AVX-512, AMX), 15 GiB RAM, about 8.4 GiB available, no swap, load average about 3.3, other live jobs sharing the machine. At about 10:51 AM MST Nov 28, with no cortex model loaded, `free` showed about 11 GiB available (4.5 GiB used, 10 GiB buff/cache, 546 MiB free). Those two figures are both snapshots, not a guarantee of headroom at job start.
@@ -147,29 +156,32 @@ Checked Nov 27, about 11:40 PM MST (options doc): 8 vCPU Intel Xeon (AVX-512, AM
 Budget for after-processor jobs:
 
 - **Priority:** nice 19, ionice idle, 2 threads, as already used. Never raise priority to finish faster.
-- **Phase 1 embeddings:** stay well under the 4B's measured 6.0 GiB RSS (est.). Start only if the guards in section 3 are clear.
-- **Phase 2 4B:** allow start only when the guards are clear **and** a start-of-job measurement shows enough available memory to hold about 6.0 GiB RSS without starving audio or supervisor jobs. If not, skip the generative pass or use the 1.5B fallback; do not evict live work.
+- **Qwen 4B (phase 1):** allow start only when the guards are clear **and** a start-of-job measurement shows enough available memory to hold about 6.0 GiB RSS without starving audio or supervisor jobs. If not, skip the pass or use the 1.5B fallback; do not evict live work.
 - **Virtual memory cap:** keep the existing 12,000,000 KiB cap (the 7,000,000 KiB cap failed to allocate during the first setup).
 - **Competition with audio:** demonstrated risk. A RED opened at 11:59:17 PM MST Nov 27 while the 4B was inferencing during a live call; the guard killed the server within about 2 seconds. Cause was not proven. The after-processor simply must not be running then.
 
-Usage-limit note: the working limit is 72% until Tuesday, December 1, 2026, 8:48 AM MST. This turn does not run or install models. Implementation that would install a runtime or run inference should wait for his go-ahead, and should prefer the reset if the work would be heavy.
+Usage-limit note: the working limit was 72% until Tuesday, December 1, 2026, 8:48 AM MST (as of Nov 28 morning). The replay baseline spends local compute, not frontier tokens.
 
 ## 9. Phased rollout
-**Phase 0 (this document).** Design only. Live flags stay off. Paused replay stays paused. No install, no inference.
+**Phase 0 (v0.1, 10:55 AM MST).** Design only.
 
-**Phase 1 — small, shadow-only (recommended next implementation).** After-processor = embeddings only, on closed calls and idle windows, guarded as in section 3. Write the store. A shadow hook in the packager (default off, or on only for logged comparison) builds packet A and packet B and writes a log. Nothing in packet B is sent to the frontier model. No new model download. Confirm the live path still makes no model call.
+**Phase 1: Qwen3-4B only, small, shadow-only (approved 11:45 AM MST; this document revised 2:30 PM MST).** The after-processor is the already-downloaded Qwen3-4B-Instruct-2507 Q4_K_M, run only after calls or when no call is live, guarded as in section 3. There is no embeddings stage and no duplicate build. The shadow hook builds the normal and enriched packages side by side and logs both; only the normal package goes to the frontier model. Live flags stay false. Steps:
 
-**Phase 2 — still shadow.** Add the local 4B generative pass after close-out, with the 12-ID cap and required reason codes. Compare A (no store), B1 (embeddings only), and B2 (embeddings plus generative head). Keep the 4B unloadable-memory fallback to 1.5B, but do not switch by default. Same guards. Same flags off for live use.
+1. **20-turn replay baseline on the unchanged configuration** (the existing cortex run with the 25-ID schema). It is already running on Qwen3-4B and continues; it was restarted from turn 1 at Drayden's direction (11:19 AM MST) after the earlier partial run was archived as invalid. Log: `context_cortex/shadow_logs/shadow_run_baseline_2026-11-28.jsonl`. As of 2:25 PM MST it was waiting on a live call (`call_live`); 11 of 20 turns were recorded (10 cortex packets plus one logged fallback on malformed model output, `488d4e67#6`), and two logged fallbacks from interrupted server connections (`7d6e45f6#2` first attempt, `488d4e67#9`) are re-run. These counts are progress, not results.
+2. Review of that baseline with Drayden (recall, consecutive-share, latency, verifier results, cold reading).
+3. Only then, if he approves, a capped variant (section 5) compared against the baseline.
 
-**Phase 3 — live consumption of the store, only with Drayden's approval.** The live packager may read a validated store. There is still **no live inference**. Fallback remains the unenriched deterministic packet.
+**Phase 2: live consumption of the store, only with Drayden's approval.** The live packager may read a validated store. There is still no live inference. Fallback remains the unenriched deterministic package.
 
-**Later, optional API path (not this phase).** If Drayden later chooses to add one, it plugs in as another after-processor backend behind the same store schema, the same guards, and the same verifier. It still must not run on the live turn path. Locked slices still never leave the box. Outputs must be labeled `api` so they are not confused with Iris's local work — that isolation remains the reason this phase is local only. Any later API trial would also have to answer, at that time, whether his verbatim words may leave the box, and would use a paid tier only. No key is used now; none should be added in phase 1 or 2.
+**If Qwen proves wrong.** Run the embeddings-only baseline then, compare, and restructure (Drayden's fallback, 11:48 AM MST).
+
+**Later, optional API path (not this phase).** If Drayden later chooses to add one, it plugs in as another after-processor backend behind the same store schema, the same guards, and the same verifier. It still must not run on the live turn path. Locked slices still never leave the box. Outputs must be labeled `api` so they are not confused with Iris's local work. Any later API trial would also have to answer, at that time, whether his verbatim words may leave the box, and would use a paid tier only. No key is used now.
 
 ## 10. Decisions only Drayden can make
-1. Approve phase 1 implementation (and whether it should wait until after the Tuesday, December 1, 2026, 8:48 AM MST usage reset).
+1. The 12-ID cap with required reason codes (section 5): approve, change, or leave at 25. The baseline runs unchanged until he decides.
 2. `GUEST_HERE`: skip the after-processor entirely (my recommendation) or only blank tone tags.
-3. Whether to finish the paused 20-turn live-cortex replay (eleven turns still unrun) as a baseline, or treat the nine completed cortex turns as enough and move to the after-processor comparison. I will not restart that replay unless he directs it.
-4. The switch to phase 3 (live consumption of enrichment). Nothing is live until he reviews the shadow logs and says so.
+3. Review of the finished 20-turn baseline, then whether to move to a capped variant.
+4. Any later switch to live consumption of the store. Nothing is live until he reviews the shadow logs and says so.
 5. Whether, in a later phase, to add an optional API backend. Current phase is local only, for isolation.
 
 ## Sources for figures in this document
@@ -177,5 +189,6 @@ Usage-limit note: the working limit is 72% until Tuesday, December 1, 2026, 8:48
 - Labels: `shadow_logs/needed_lines_labels.json`.
 - First-run write-up: `design/context_cortex_shadow_run_2026-11-27.md` (covers run 1 only; warm-cache figures in that file were still estimates and are replaced by measurements above).
 - Options research (Nov 27): `design/context_cortex_options_2026-11-27.md` (IFEval and JSON-pilot citations, API price tables retained only as background for a later optional path, box inventory, 92 ms embed data point).
+- Decision record: `/workspace/opentrain/ai-memory/transcripts/relay/8f602fd3.relay.txt`, 11:41-11:50 AM MST Nov 28 (quotes in section 1).
 - Config and budgets: `context_cortex/cortex_config.json`.
 - This turn did not re-fetch those web sources and did not run a new bench.
