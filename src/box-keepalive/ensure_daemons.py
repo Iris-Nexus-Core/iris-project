@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Start Iris box daemons that should stay up, and leave alone anything deliberately stopped.
+
+Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
+path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
+
+Targets: voice_monitor, epicenter_daemon, call_start_watcher, beats_from_fan.
+Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
+
+Usage:
+  ensure_daemons.py ensure   # check and start anything missing (bashrc, manual, tests)
+  ensure_daemons.py once     # same, but skip if a check ran in the last 30 s (loop hooks)
+  ensure_daemons.py status
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = next((d for d in HERE.parents if (d / "paths.py").is_file() and (d / "ai-memory").is_dir()), Path("/workspace/iris"))
+STATE = Path(os.environ.get("BOX_KEEPALIVE_STATE", HERE / "state"))
+LOGS = Path(os.environ.get("BOX_KEEPALIVE_LOGS", HERE / "logs"))
+THROTTLE_S = float(os.environ.get("BOX_KEEPALIVE_THROTTLE_S", "30"))
+
+
+def paths():
+    iris = Path(os.environ.get("BOX_KEEPALIVE_IRIS", ROOT))
+    vm = Path(os.environ.get("BOX_KEEPALIVE_VOICE_MONITOR", "/workspace/voice-monitor"))
+    enrich = iris / "jobs" / "audio-enrich"
+    return {
+        "iris": iris,
+        "voice_monitor": vm,
+        "epicenter": iris / "jobs" / "epicenter-daemon",
+        "watcher": iris / "jobs" / "call-start-watcher",
+        "enrich": enrich,
+    }
+
+
+def stop_files_for(p):
+    enrich = p["enrich"]
+    guest = [
+        enrich / "GUEST_HERE",
+        enrich / "state" / "GUEST_HERE",
+        enrich / "pc" / "GUEST_HERE",
+        Path("/workspace/iris/jobs/audio-features/GUEST_HERE"),
+        Path("/dev/shm/iris-audio/GUEST_HERE"),
+    ]
+    helper = [
+        enrich / "HELPER_STOP",
+        enrich / "state" / "HELPER_STOP",
+        enrich / "pc" / "HELPER_STOP",
+        enrich / "CORTEX_DUTIES_OFF",
+        enrich / "state" / "CORTEX_DUTIES_OFF",
+        enrich / "pc" / "CORTEX_DUTIES_OFF",
+    ]
+    return {
+        "voice_monitor": [],
+        "epicenter_daemon": [p["epicenter"] / "state" / "DAEMON_STOP"],
+        "call_start_watcher": [p["watcher"] / "STOP"],
+        "beats_from_fan": [enrich / "state" / "BEATS_STOP", *guest, *helper],
+    }
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def read_pid(pidf):
+    try:
+        pid = int(Path(pidf).read_text().strip().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return pid if pid_alive(pid) else None
+
+
+def running(spec):
+    for f in spec["pid_files"]:
+        pid = read_pid(f)
+        if pid:
+            return pid
+    needle = spec.get("cmdline")
+    if not needle:
+        return None
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        return None
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and needle in parts[1] and "ensure_daemons" not in parts[1]:
+            try:
+                return int(parts[0])
+            except ValueError:
+                continue
+    return None
+
+
+def first_existing(files):
+    for f in files:
+        if Path(f).exists():
+            return Path(f)
+    return None
+
+
+def log(msg):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %I:%M:%S %p MST", time.localtime()).replace(" 0", " ")
+    if stamp.startswith("0"):
+        stamp = stamp[1:]
+    # 12-hour with lstrip already handled roughly; keep a plain ISO-like plus MST
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    stamp = datetime.now(ZoneInfo("America/Phoenix")).strftime("%Y-%m-%d %I:%M:%S %p MST").replace(" 0", " ")
+    line = f"{stamp} {msg}\n"
+    with open(LOGS / "ensure.log", "a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+    return line
+
+
+def start_voice_monitor(p):
+    return subprocess.run(
+        [sys.executable, str(p["voice_monitor"] / "voice_monitor.py"), "start"],
+        cwd=str(p["voice_monitor"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
+def start_epicenter(p):
+    return subprocess.run(
+        [sys.executable, "-B", str(p["epicenter"] / "epicenter_daemon.py"), "start"],
+        cwd=str(p["epicenter"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
+def start_watcher(p):
+    # start.sh unlinks STOP; the caller must already have refused if STOP exists.
+    return subprocess.run(
+        ["bash", str(p["watcher"] / "start.sh")],
+        cwd=str(p["watcher"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
+def start_beats(p):
+    """Start beats without touching BEATS_STOP (the official start script removes it)."""
+    enrich = p["enrich"]
+    state, logs = enrich / "state", enrich / "logs"
+    state.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    stop, pidf, logf = state / "BEATS_STOP", state / "beats_from_fan.pid", logs / "beats_from_fan.log"
+    py = enrich / ".venv" / "bin" / "python"
+    if not py.is_file():
+        py = Path(sys.executable)
+    out = open(logf, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(py), "-B", str(enrich / "beats_from_fan.py"), "run", "--stop-file", str(stop)],
+        cwd=str(enrich), stdout=out, stderr=subprocess.STDOUT, start_new_session=True, stdin=subprocess.DEVNULL,
+    )
+    time.sleep(0.8)
+    pidf.write_text(str(proc.pid) + "\n")
+    class R:
+        returncode = 0 if pid_alive(proc.pid) else 1
+        stdout = f"started pid {proc.pid}" if pid_alive(proc.pid) else "failed to stay up"
+    return R()
+
+
+def specs(p=None):
+    p = p or paths()
+    stops = stop_files_for(p)
+    return [
+        {"name": "voice_monitor", "pid_files": [p["voice_monitor"] / "monitor.pid"],
+         "cmdline": "voice_monitor.py run", "stop_files": stops["voice_monitor"],
+         "start": lambda: start_voice_monitor(p)},
+        {"name": "epicenter_daemon", "pid_files": [p["epicenter"] / "state" / "daemon.pid"],
+         "cmdline": "epicenter_daemon.py run", "stop_files": stops["epicenter_daemon"],
+         "start": lambda: start_epicenter(p)},
+        {"name": "call_start_watcher", "pid_files": [p["watcher"] / "run" / "watcher.pid"],
+         "cmdline": "call_start_watcher.py run", "stop_files": stops["call_start_watcher"],
+         "start": lambda: start_watcher(p)},
+        {"name": "beats_from_fan", "pid_files": [p["enrich"] / "state" / "beats_from_fan.pid"],
+         "cmdline": "beats_from_fan.py run", "stop_files": stops["beats_from_fan"],
+         "start": lambda: start_beats(p)},
+    ]
+
+
+def ensure(source="unknown", force=True, service_specs=None):
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    thr = STATE / "last_ensure"
+    if not force:
+        try:
+            if time.time() - thr.stat().st_mtime < THROTTLE_S:
+                return {"throttled": True, "services": []}
+        except OSError:
+            pass
+    thr.write_text(str(time.time()))
+    source = os.environ.get("BOX_KEEPALIVE_SOURCE", source)
+    out = []
+    for s in (service_specs if service_specs is not None else specs()):
+        row = {"name": s["name"], "action": None, "pid": None, "stop_file": None}
+        held = first_existing(s["stop_files"])
+        pid = running(s)
+        if held:
+            row["action"] = "skipped_stop"
+            row["stop_file"] = str(held)
+            row["pid"] = pid
+            log(f"source={source} {s['name']} skipped (stop file {held.name} present)" + (f" pid {pid}" if pid else ""))
+        elif pid:
+            row["action"] = "already"
+            row["pid"] = pid
+        else:
+            try:
+                r = s["start"]()
+                time.sleep(0.2)
+                row["pid"] = running(s)
+                row["action"] = "started" if row["pid"] else "start_failed"
+                extra = (r.stdout or "").strip().replace("\n", " ")[:200]
+                log(f"source={source} {s['name']} {row['action']} pid {row['pid']} {extra}")
+            except Exception as e:  # noqa: BLE001
+                row["action"] = "start_error"
+                log(f"source={source} {s['name']} start_error {type(e).__name__}: {str(e)[:160]}")
+        out.append(row)
+    return {"throttled": False, "source": source, "services": out}
+
+
+def status():
+    rows = []
+    for s in specs():
+        held = first_existing(s["stop_files"])
+        pid = running(s)
+        rows.append({"name": s["name"], "running": bool(pid), "pid": pid,
+                     "held": str(held) if held else None})
+    return rows
+
+
+def main(argv=None):
+    argv = list(argv or sys.argv[1:])
+    cmd = (argv[0] if argv else "ensure")
+    if cmd not in ("ensure", "once", "status"):
+        print("usage: ensure_daemons.py ensure|once|status", file=sys.stderr)
+        return 2
+    if cmd == "status":
+        print(json.dumps(status(), indent=2))
+        return 0
+    res = ensure(source=os.environ.get("BOX_KEEPALIVE_SOURCE", "cli"), force=(cmd == "ensure"))
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
