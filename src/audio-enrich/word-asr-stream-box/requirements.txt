@@ -1,0 +1,6 @@
+# Isolated box streaming-ASR venv. Do not install into other project venvs.
+# Versions match the November 18 asr-box install.
+sherpa-onnx==2.0.1
+numpy==2.5.5
+av==19.0.2
+psutil>=6.0,<8

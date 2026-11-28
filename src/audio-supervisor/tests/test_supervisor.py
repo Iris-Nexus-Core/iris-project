@@ -38,7 +38,8 @@ class World:
         for n in PROCS:
             self.spawn(n)
         cfg = A.load_config()
-        cfg.update(alerts_dir=str(self.root / "alerts"), shm=str(self.shm), enabled=True)
+        cfg.update(alerts_dir=str(self.root / "alerts"), shm=str(self.shm), enabled=True,
+                   pc_stall_s=0.2, pc_stall_s_by_feed={"pc_mic": 3.0, "pc_speaker": 0.2})
         A.STATE_DIR = self.root / "state"
         A.GUEST_FILES = [self.root / "GUEST_HERE"]
         self.sup = A.Supervisor(cfg=cfg, procs_fn=lambda: list(self.procs), starter=self.start, stopper=self.stop,
@@ -224,7 +225,8 @@ def test_asr_stall_detected_only_while_frames_flow():
 def test_pc_stall_recycles_pull_before_sealed_start():
     w = World("pc_stall")
     run_healthy(w, 20)
-    # 3 s of no mic frames (timeout is 0.2 s; poll 3 s in the test helper)
+    # write_all sets last_frame_t to now-60 when a feed is not flowing, which is past both
+    # the 3.0 s mic limit and the first-poll override (2 x limit). Speaker keeps flowing.
     o = w.step(dt=3.0, flow=("pc_speaker",))
     rec = [a for a in o["actions"] if a.get("recycle_silent")]
     assert rec and rec[0]["action"] == "started" and rec[0].get("job") == "pull_mic", o["actions"]
@@ -271,29 +273,73 @@ def test_recycle_cooldown_after_resume():
 
 
 def test_single_subsecond_hitch_does_not_recycle():
+    """Speaker stays at 0.2 s: one 0.21 s hitch does not recycle; two consecutive polls do."""
     w = World("hitch")
     run_healthy(w, 8)
-    # one 0.21 s hitch with last_frame_t (not a multi-second freeze)
+    def write(mic_lag, spk_lag):
+        w.frames["pc_mic"] += 12
+        w.frames["pc_speaker"] += 12
+        (w.shm / "pc_hosted_pull_status.json").write_text(json.dumps({
+            "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
+            "reason": "active", "last_frame_t": w.now - mic_lag}))
+        (w.shm / "pc_hosted_pull_speaker_status.json").write_text(json.dumps({
+            "t": w.now, "connected": True, "frames": w.frames["pc_speaker"], "host_state": "ready",
+            "reason": "active", "last_frame_t": w.now - spk_lag}))
+    # one 0.21 s hitch on the speaker path (mic keeps flowing)
     w.now += 0.25
-    w.frames["pc_speaker"] += 12
-    (w.shm / "pc_hosted_pull_status.json").write_text(__import__("json").dumps({
-        "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
-        "reason": "active", "last_frame_t": w.now - 0.21}))
-    (w.shm / "pc_hosted_pull_speaker_status.json").write_text(__import__("json").dumps({
-        "t": w.now, "connected": True, "frames": w.frames["pc_speaker"], "host_state": "ready",
-        "reason": "active", "last_frame_t": w.now}))
+    write(0.0, 0.21)
     o = w.sup.tick(w.now)
     assert o["actions"] == [] and w.started == [], o["actions"]
-    # a second consecutive 0.21 s sample does recycle
+    # a second consecutive 0.21 s sample does recycle the speaker pull
     w.now += 0.25
-    (w.shm / "pc_hosted_pull_status.json").write_text(__import__("json").dumps({
-        "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
-        "reason": "active", "last_frame_t": w.now - 0.21}))
-    (w.shm / "pc_hosted_pull_speaker_status.json").write_text(__import__("json").dumps({
-        "t": w.now, "connected": True, "frames": w.frames["pc_speaker"] + 12, "host_state": "ready",
-        "reason": "active", "last_frame_t": w.now}))
+    write(0.0, 0.21)
     o = w.sup.tick(w.now)
-    assert any(a.get("recycle_silent") and a.get("job")=="pull_mic" for a in o["actions"]), o["actions"]
+    assert any(a.get("recycle_silent") and a.get("job") == "pull_speaker" for a in o["actions"]), o["actions"]
+    assert not any(a.get("job") == "pull_mic" for a in o["actions"])
+
+
+def test_mic_stall_threshold_is_three_seconds():
+    """Mic stall is 3.0 s. A 2.9 s spike (above the 1.26 s tunnel hitch) must not recycle, even twice."""
+    w = World("mic_stall")
+    run_healthy(w, 8)
+
+    def write(mic_lag, spk_lag=0.0):
+        w.frames["pc_speaker"] += 12
+        (w.shm / "pc_hosted_pull_status.json").write_text(json.dumps({
+            "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
+            "reason": "active", "last_frame_t": w.now - mic_lag}))
+        (w.shm / "pc_hosted_pull_speaker_status.json").write_text(json.dumps({
+            "t": w.now, "connected": True, "frames": w.frames["pc_speaker"], "host_state": "ready",
+            "reason": "active", "last_frame_t": w.now - spk_lag}))
+
+    # two consecutive 2.9 s mic stalls: under the 3.0 s limit
+    for _ in range(2):
+        w.now += 0.25
+        write(2.9)
+        o = w.sup.tick(w.now)
+        assert o["actions"] == [] and w.started == [], o["actions"]
+    # one 3.1 s sample: over the limit but needs two polls (3.1 < 2 x 3.0)
+    w.now += 0.25
+    write(3.1)
+    o = w.sup.tick(w.now)
+    assert o["actions"] == [] and w.started == [], o["actions"]
+    # second consecutive 3.1 s sample recycles mic only
+    w.now += 0.25
+    write(3.1)
+    o = w.sup.tick(w.now)
+    assert any(a.get("recycle_silent") and a.get("job") == "pull_mic" for a in o["actions"]), o["actions"]
+    assert not any(a.get("job") == "pull_speaker" for a in o["actions"])
+
+
+def test_config_mic_stall_is_relaxed():
+    cfg = A.load_config()
+    assert A.pc_stall_limit(cfg, "pc_mic") == 3.0
+    assert A.pc_stall_limit(cfg, "pc_speaker") == 0.2
+    assert float(cfg["pc_stall_s"]) == 0.2
+    assert cfg["pc_stall_s_by_feed"]["pc_mic"] == 3.0
+    assert cfg["pc_stall_s_by_feed"]["pc_speaker"] == 0.2
+    # fallback when a feed is omitted
+    assert A.pc_stall_limit({"pc_stall_s": 0.2, "pc_stall_s_by_feed": {"pc_mic": 3.0}}, "pc_speaker") == 0.2
 
 def test_legacy_status_without_last_frame_t_does_not_false_recycle():
     w = World("legacy")

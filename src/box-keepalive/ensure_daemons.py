@@ -4,7 +4,7 @@
 Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
 path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
 
-Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan.
+Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27).
 Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
 
 Usage:
@@ -181,6 +181,14 @@ def start_beats(p):
     return R()
 
 
+def start_audio_supervisor(p):
+    """Audio supervisor (2026-11-27, call 488d4e67). Its start script never removes its stop file."""
+    return subprocess.run(
+        ["bash", str(p["iris"] / "jobs" / "audio-supervisor" / "start_audio_supervisor.sh")],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
 def specs(p=None):
     p = p or paths()
     stops = stop_files_for(p)
@@ -200,6 +208,10 @@ def specs(p=None):
         {"name": "beats_from_fan", "pid_files": [p["enrich"] / "state" / "beats_from_fan.pid"],
          "cmdline": "beats_from_fan.py run", "stop_files": stops["beats_from_fan"],
          "start": lambda: start_beats(p)},
+        {"name": "audio_supervisor", "pid_files": [p["iris"] / "jobs" / "audio-supervisor" / "state" / "supervisor.pid"],
+         "cmdline": "audio_supervisor.py run",
+         "stop_files": [p["iris"] / "jobs" / "audio-supervisor" / "state" / "SUPERVISOR_STOP"],
+         "start": lambda: start_audio_supervisor(p)},
     ]
 
 

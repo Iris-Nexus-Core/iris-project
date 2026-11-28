@@ -62,7 +62,7 @@ STOP_FILE = STATE_DIR / "SUPERVISOR_STOP"
 
 DEFAULTS = {
     "enabled": True, "active_poll_s": 0.25, "idle_poll_s": 30.0, "pull_status_stale_s": 10.0, "words_stall_s": 30.0,
-    "beats_stale_s": 10.0, "pc_stall_s": 0.2, "pull_recycle_start_grace_s": 5.0, "call_start_grace_s": 45.0, "asr_startup_grace_s": 90.0,
+    "beats_stale_s": 10.0, "pc_stall_s": 0.2, "pc_stall_s_by_feed": {"pc_mic": 3.0, "pc_speaker": 0.2}, "pull_recycle_start_grace_s": 5.0, "call_start_grace_s": 45.0, "asr_startup_grace_s": 90.0,
     "pull_startup_grace_s": 20.0, "resolve_after_s": 15.0, "backoff_s": [0, 5, 10, 20, 40, 80, 120],
     "backoff_reset_after_s": 120.0, "max_restarts_per_10min": 6, "kill_grace_s": 5.0, "tunnel_probe_every_s": 20.0,
     "pc_request_min_interval_s": 60.0, "pc_request_max_per_hour": 10, "pc_request_retries": 3, "ntfy_quota_reserve": 20,
@@ -89,6 +89,25 @@ def load_config(path=None):
     except (OSError, ValueError):
         pass
     return cfg
+
+
+
+def pc_stall_limit(cfg, feed):
+    """Per-feed connected-but-silent timeout, in seconds.
+
+    Mic is 3.0 s (2026-11-28 10:05 AM MST: above the 1.26 s mic-tunnel spikes, with margin).
+    Speaker stays at pc_stall_s (0.2 s). Unknown feeds fall back to pc_stall_s.
+    """
+    per = cfg.get("pc_stall_s_by_feed") or {}
+    if feed in per:
+        return float(per[feed])
+    short = "mic" if feed == "pc_mic" else "speaker" if feed == "pc_speaker" else feed
+    if short in per:
+        return float(per[short])
+    alt = cfg.get(f"pc_stall_s_{short}")
+    if alt is not None:
+        return float(alt)
+    return float(cfg.get("pc_stall_s") or 0.2)
 
 
 def read_json(p):
@@ -621,9 +640,9 @@ class Supervisor:
             out["pc"][feed] = fs
             if not live or fs["paused"] or out["jobs"][pull]["ok"] is not True:
                 continue
-            stall_limit = float(self.cfg["pc_stall_s"])
+            stall_limit = pc_stall_limit(self.cfg, feed)
             if not fs.get("fine_timestamp"):
-                stall_limit = max(stall_limit, 8.0)   # 1 s status cadence: do not use the 0.2 s timeout
+                stall_limit = max(stall_limit, 8.0)   # 1 s status cadence: do not use the tight per-feed timeout
             if fs["stalled_s"] < stall_limit:
                 pst["flowed_this_call"] = self.call_since
                 pst["stall_hits"] = 0
@@ -635,9 +654,10 @@ class Supervisor:
                 continue
             if pst.get("flowed_this_call") != self.call_since and now - self.call_since < float(self.cfg["call_start_grace_s"]):
                 continue
+            # Require two consecutive polls over the per-feed stall limit, unless the already-measured
+            # stall is well past one poll (tests and true multi-second silences still fire on the first tick).
+            # Mic is 3.0 s (10:05 AM 28 Nov: above 1.26 s tunnel spikes); speaker stays at 0.2 s.
             # A single 0.20–0.21 s sample on the mic path false-recycled every ~20 s at 00:01–00:03.
-            # Require two consecutive polls over the 0.2 s limit, unless the already-measured stall
-            # is well past one poll (tests and true multi-second silences still fire on the first tick).
             pst["stall_hits"] = int(pst.get("stall_hits") or 0) + 1
             confirm = pst["stall_hits"] >= 2 or fs["stalled_s"] >= max(1.0, 2 * stall_limit)
             if not confirm:

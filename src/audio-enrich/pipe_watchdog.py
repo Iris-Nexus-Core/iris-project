@@ -38,6 +38,7 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import os
 import re
@@ -69,6 +70,10 @@ DEFAULTS = {
     "notice_hold_seconds": 900.0,
     "control_enabled": True,
     "control_min_interval_seconds": 20.0,
+    "call_end_debounce_seconds": 30.0,  # 2026-11-27 11:41 PM: do not send call_end on a brief call_live flap
+    "supervisor_recycle_skip_s": 15.0,
+    "supervisor_recycle_path": "/dev/shm/iris-audio/supervisor_recycled.json",
+
     "status_path": "/dev/shm/iris-audio/status.json",
     "words_path": "/dev/shm/iris-audio/words.jsonl",
     "beats_path": "/dev/shm/iris-audio/beats.json",
@@ -570,6 +575,20 @@ def active_status_doc(cfg, now, pipe, call, state, extra=None):
             "also": "any /workspace/iris/alerts/active/audio_pipe_*.json with active=true and severity=RED",
         },
     }
+    # 2026-11-27 ~10:30 PM MST (audio supervisor, call 488d4e67): the supervisor writes its own RED alerts as
+    # alerts/active/audio_pipe_sup_*.json. Surface them here too so the routine's active_red check sees them.
+    try:
+        sup = []
+        for f in sorted((alerts_paths(cfg)["active"]).glob("audio_pipe_sup_*.json")):
+            a = read_json(f) or {}
+            if a.get("active") and a.get("severity") == "RED":
+                sup.append({"path": str(f), "opened_at": a.get("opened_at"), "summary": a.get("reason")})
+        doc["supervisor_red"] = sup
+        if sup and not doc["active_red"]:
+            doc.update(active_red=True, alert_path=sup[0]["path"], severity="RED", kind="audio_supervisor",
+                       opened_at=sup[0]["opened_at"], summary=sup[0]["summary"] or "")
+    except Exception:
+        pass
     if extra:
         doc.update(extra)
     return doc
@@ -793,6 +812,15 @@ def send_start(cfg, state, now, reason, publisher=None):
     last = state.get("start_sent_at")
     if last is not None and (now - float(last)) < float(cfg["control_min_interval_seconds"]):
         return {"skipped": "min_interval"}
+    # 2026-11-27 11:41 PM: if the supervisor just recycled a silent pull, do not also send start
+    # (at 23:21 tonight the watchdog start won the min-interval and the supervisor never recycled).
+    rec = read_json(Path(cfg.get("supervisor_recycle_path") or "/dev/shm/iris-audio/supervisor_recycled.json"))
+    if isinstance(rec, dict) and rec.get("at") is not None:
+        try:
+            if now - float(rec["at"]) < float(cfg.get("supervisor_recycle_skip_s") or 15.0):
+                return {"skipped": "supervisor_recycled"}
+        except (TypeError, ValueError):
+            pass
     if not cfg.get("control_enabled"):
         state["start_sent_at"] = now
         return {"skipped": "control_disabled"}
@@ -859,18 +887,34 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
         else:
             result["action"] = "call_open_audio_ok"
         append_watch_log(cfg, now, f"call looks live ({call['summary']}); pipe={pipe['kind']}")
-    if state.get("was_live") and not call["live"]:
-        # Falling edge: tell the PC helper the call is over so it stops watching the capture page (2026-11-27).
-        # control_enabled false = no network; same min-interval guard is not needed (once per call end).
-        if cfg.get("control_enabled"):
-            try:
-                tk = _token(cfg)
-                if tk:
-                    pipe_control.publish(tk, pipe_control.cmd_payload("call_end", src="box-watchdog"), timeout=8)
-                    append_watch_log(cfg, now, "sent sealed call_end (call no longer live)")
-            except Exception as e:
-                append_watch_log(cfg, now, f"call_end publish failed: {type(e).__name__}")
-    state["was_live"] = call["live"]
+    if call["live"]:
+        state["live_fell_at"] = None
+        if not state.get("was_live"):
+            pass  # rising edge handled above
+        state["was_live"] = True
+    elif state.get("was_live"):
+        # Falling edge is debounced (30 s default, call 36357d6c 11:41 PM): a 6 s flap at 22:42:44
+        # tonight sent call_end and took IrisCapture to idle during a still-live call.
+        if state.get("live_fell_at") is None:
+            state["live_fell_at"] = now
+            append_watch_log(cfg, now, "call looks not live; waiting for call_end debounce")
+        if now - float(state["live_fell_at"]) >= float(cfg.get("call_end_debounce_seconds") or 30.0):
+            if cfg.get("control_enabled"):
+                try:
+                    payload = pipe_control.cmd_payload("call_end", src="box-watchdog")
+                    if publisher is not None:
+                        publisher(payload)
+                        append_watch_log(cfg, now, "sent sealed call_end (call no longer live after debounce)")
+                    else:
+                        tk = _token(cfg)
+                        if tk:
+                            pipe_control.publish(tk, payload, timeout=8)
+                            append_watch_log(cfg, now, "sent sealed call_end (call no longer live after debounce)")
+                except Exception as e:
+                    append_watch_log(cfg, now, f"call_end publish failed: {type(e).__name__}")
+            state["was_live"] = False
+            state["live_fell_at"] = None
+        # else: keep was_live so a return to live cancels the pending call_end
 
     # Soft warning: words stale
     if pipe.get("words_warning"):
@@ -948,6 +992,12 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
         if sent.get("sent"):
             result["action"] = "start_sent"
 
+    elif state.get("active_alert") and now - float(state.get("start_sent_at") or 0) >= 600.0:
+        # 2026-11-27 8:2x PM: after RED the old code stopped nudging the PC for good. If the PC helper was down at call
+        # start it never learned about the call. Keep nudging (one sealed start every 10 min) while the call is live.
+        sent = send_start(cfg, state, now, f"still no audio after RED ({silence:.0f}s)", publisher=publisher)
+        result["start"] = sent
+
     if silence >= float(cfg["grace_seconds"]):
         if not state.get("active_alert"):
             dest, alert = raise_red(cfg, now, pipe, call, state, silence, lookup_outage=lookup_outage)
@@ -964,6 +1014,21 @@ def tick(cfg, state, now=None, clock=None, procs=None, publisher=None, lookup_ou
     return result
 
 
+
+def _box_keepalive_tick():
+    """Start missing Iris daemons; respects stop files. Does not touch pull/recognizer."""
+    try:
+        path = Path("/workspace/iris/jobs/box-keepalive/ensure_daemons.py")
+        if not path.is_file():
+            return
+        env = dict(os.environ)
+        env["BOX_KEEPALIVE_SOURCE"] = "pipe-watchdog"
+        subprocess.Popen([sys.executable, "-B", str(path), "once"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    except Exception:
+        pass
+
+
 def run_loop(cfg, stop=None):
     state = load_state(cfg)
     append_watch_log(cfg, time.time(), f"watchdog start enabled={cfg.get('enabled')} poll={cfg.get('poll_seconds')}s")
@@ -975,6 +1040,7 @@ def run_loop(cfg, stop=None):
             tick(cfg, state, lookup_outage=True)
         except Exception as e:
             append_watch_log(cfg, time.time(), f"tick error: {type(e).__name__}: {e}")
+        _box_keepalive_tick()
         time.sleep(float(cfg.get("poll_seconds") or 2))
 
 

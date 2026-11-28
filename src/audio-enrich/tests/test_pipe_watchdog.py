@@ -76,6 +76,8 @@ class Fixture:
             "voice_calls_dirs": [str(self.calls)],
             "closeout_run_dir": str(root / "closeout-run"),
             "token_path": str(root / "no-token.txt"),
+            "call_end_debounce_seconds": 30.0,
+            "supervisor_recycle_path": str(root / "supervisor_recycled.json"),
         })
         self.sent = []
         self.procs = {"recognizer_alive": True}
@@ -323,12 +325,55 @@ class TestWatchdog(unittest.TestCase):
         self.assertEqual(doc["routine_check"]["condition"], "active_red == true")
         self.assertTrue(Path(doc["routine_check"]["path"]).is_file())
 
+    def test_call_end_is_debounced_and_cancelled_on_return(self):
+        """A brief call_live flap must not send call_end (22:42 flap)."""
+        fx = self.fx
+        fx.set_live_relay(T0 - 5)
+        fx.set_status(connected=True, packets=80, written=T0, now=T0)
+        fx.tick(T0)
+        self.assertTrue(w.load_state(fx.cfg).get("was_live"))
+        # hang up at T0+10; first not-live tick starts debounce
+        fx.set_hangup(T0 + 10)
+        r1 = fx.tick(T0 + 12)
+        self.assertFalse(r1["call"]["live"])
+        self.assertFalse(any(p.get("cmd") == "call_end" for p in fx.sent))
+        st = w.load_state(fx.cfg)
+        self.assertTrue(st.get("was_live"))
+        self.assertIsNotNone(st.get("live_fell_at"))
+        # 6 s flap: still no call_end
+        r2 = fx.tick(T0 + 18)
+        self.assertFalse(any(p.get("cmd") == "call_end" for p in fx.sent))
+        # live returns (fresh relay after hangup time — hangup is older than the new relay)
+        fx.set_live_relay(T0 + 19, entry="back")
+        r3 = fx.tick(T0 + 20)
+        self.assertTrue(r3["call"]["live"])
+        self.assertIsNone(w.load_state(fx.cfg).get("live_fell_at"))
+        self.assertFalse(any(p.get("cmd") == "call_end" for p in fx.sent))
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_call_end_sends_after_debounce(self):
+        fx = self.fx
+        fx.set_live_relay(T0 - 5)
+        fx.set_status(connected=True, packets=80, written=T0, now=T0)
+        fx.tick(T0)
+        fx.set_hangup(T0 + 10)
+        fx.tick(T0 + 12)
+        fx.tick(T0 + 43.0)
+        self.assertTrue(any(p.get("cmd") == "call_end" for p in fx.sent))
+        self.assertFalse(w.load_state(fx.cfg).get("was_live"))
 
+    def test_send_start_skips_when_supervisor_just_recycled(self):
+        fx = self.fx
+        rec_path = fx.root / "supervisor_recycled.json"
+        fx.cfg["supervisor_recycle_path"] = str(rec_path)
+        rec_path.write_text(json.dumps({"at": T0 + 28, "job": "pull_mic", "reason": "connected-but-silent"}))
+        fx.set_live_relay(T0 - 5)
+        fx.set_status(connected=False, packets=20, written=T0, now=T0)
+        fx.tick(T0)
+        r = fx.tick(T0 + 30)
+        self.assertFalse(any(p.get("cmd") == "start" for p in fx.sent))
 
 class TestOutageDiagnosis(unittest.TestCase):
+
     def test_never_claims_pc_offline(self):
         d = w.classify_outage({}, pipe={"reasons": ["receiver reports connected=false"]})
         self.assertNotIn("pc offline", d["text"].lower())
@@ -387,3 +432,6 @@ class TestOutageDiagnosis(unittest.TestCase):
             import shutil
             shutil.rmtree(fx_dir, ignore_errors=True)
 
+
+if __name__ == "__main__":
+    unittest.main()
