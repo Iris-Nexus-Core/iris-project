@@ -11,13 +11,13 @@
   "control_enabled": true,
   "_superseded_control_min_interval_seconds": 20.0,
   "note": "Audio-pipe red-flag watchdog (2026-11-27, call 7af6abd8). Set enabled to false to silence alerts without stopping the process. A drop during a live call is RED after grace_seconds; a drop with no active call is an expected disconnect. At restart_after_seconds the box sends a sealed start command to the PC helper. A powered-off PC cannot be started remotely.",
-  "status_path": "/dev/shm/iris-audio/status.json",
+  "status_path": "/dev/shm/iris-audio/pc_hosted_pull_status.json",
   "words_path": "/dev/shm/iris-audio/words.jsonl",
   "beats_path": "/dev/shm/iris-audio/beats.json",
   "alerts_dir": "/workspace/iris/alerts",
   "state_path": "/workspace/iris/jobs/audio-enrich/state/pipe_watchdog.json",
   "log_path": "/workspace/iris/jobs/audio-enrich/logs/watchdog.log",
-  "receiver_log": "/workspace/iris/jobs/audio-enrich/logs/receiver.log",
+  "receiver_log": "/workspace/iris/jobs/audio-cortex/logs/pc_hosted_pull.log",
   "stream_box_needle": "stream_box.py",
   "live_capture_dir": "/workspace/voice-monitor/live-capture",
   "search_index": "/home/box/sand-data/search-index.db",
@@ -34,5 +34,7 @@
     "poll_note": "Routines run at most every 5 minutes. Check status.json; if active_red is true, message Drayden in chat with the summary and the alert_path."
   },
   "maintenance_config": "/workspace/iris/config/audio_pipe_maintenance.json",
-  "_maintenance_note": "2026-11-27: restart_after_seconds (30), grace_seconds (60) and control_min_interval_seconds (20) now live ONLY in the maintenance config as timing.pc_start_seconds, red_seconds and start_resend_min_interval_seconds. The underscore copies here are inert records of the old values (nothing deleted). If the maintenance config is unreadable the watchdog falls back to the same compiled-in defaults."
+  "_maintenance_note": "2026-11-27: restart_after_seconds (30), grace_seconds (60) and control_min_interval_seconds (20) now live ONLY in the maintenance config as timing.pc_start_seconds, red_seconds and start_resend_min_interval_seconds. The underscore copies here are inert records of the old values (nothing deleted). If the maintenance config is unreadable the watchdog falls back to the same compiled-in defaults.",
+  "_cutover_note": "2026-11-27 ~7:05 PM MST (Drayden approved 7:01 PM): the browser capture page (pc_hosted_pull) is the sole audio source. status_path now the pull status file (frames/t/reason map to packets/written/paused). control_enabled=false so the watchdog no longer sends the sealed PC start command (that started audio_features_pc.py, retired). Old values: status_path /dev/shm/iris-audio/status.json, receiver_log jobs/audio-enrich/logs/receiver.log, control_enabled true. A dead page link or no frames during a live call is RED after the maintenance red_seconds.",
+  "_control_note": "control_enabled re-enabled 2026-11-27 ~7:12 PM MST: the sealed 'start' now means CALL START for the PC helper (opens the capture page; the old sender is retired and not started) and 'call_end' stops its page watch. Old meaning: start audio_features_pc.py."
 }

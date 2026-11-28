@@ -571,6 +571,20 @@ def active_status_doc(cfg, now, pipe, call, state, extra=None):
             "also": "any /workspace/iris/alerts/active/audio_pipe_*.json with active=true and severity=RED",
         },
     }
+    # 2026-11-27 ~10:30 PM MST (audio supervisor, call 488d4e67): the supervisor writes its own RED alerts as
+    # alerts/active/audio_pipe_sup_*.json. Surface them here too so the routine's active_red check sees them.
+    try:
+        sup = []
+        for f in sorted((alerts_paths(cfg)["active"]).glob("audio_pipe_sup_*.json")):
+            a = read_json(f) or {}
+            if a.get("active") and a.get("severity") == "RED":
+                sup.append({"path": str(f), "opened_at": a.get("opened_at"), "summary": a.get("reason")})
+        doc["supervisor_red"] = sup
+        if sup and not doc["active_red"]:
+            doc.update(active_red=True, alert_path=sup[0]["path"], severity="RED", kind="audio_supervisor",
+                       opened_at=sup[0]["opened_at"], summary=sup[0]["summary"] or "")
+    except Exception:
+        pass
     if extra:
         doc.update(extra)
     return doc

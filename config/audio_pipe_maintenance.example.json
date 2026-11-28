@@ -451,6 +451,16 @@
       "added": "2026-11-27 about 6:01 PM MST, voice call 7af6abd8"
     },
     "pc_hosted": "Added 2026-11-27 about 7:00 PM MST. The box-publishes-through-tunnel plan is dead (box egress blocks Cloudflare's edge). The PC hosts; the box pulls. See ai-memory/topics/Audio_Cortex_Browser_Capture.md section 11.",
-    "sole_source": "pc_hosted_pull since 2026-11-27 7:05 PM MST; see ai-memory/topics/Audio_Cortex_Browser_Capture.md section 12 and Audio_Call_Start_Checklist.md"
+    "sole_source": "pc_hosted_pull since 2026-11-27 7:05 PM MST; see ai-memory/topics/Audio_Cortex_Browser_Capture.md section 12 and Audio_Call_Start_Checklist.md",
+    "speaker_stream": {
+      "added": "2026-11-27 ~9:00 PM MST (call e478032b)",
+      "pc_app": "C:\\Users\\<PC_USER>\\GrokBot-CallCapture\\iris-capture (IrisCapture 0.1.0, <PC_USER>, kept alive by IrisAudioPipeHelper; no own task)",
+      "pc_speaker_host": "pc_host.py run --port 8791, IRIS_CORTEX_HOST_DIR=audio-cortex-host\\speaker, primary secret, IRIS_CORTEX_SEAL_LABEL=speaker; own quick tunnel (speaker\\logs\\tunnel.log)",
+      "box_pull": "pc_hosted_pull.py with IRIS_PULL_PROFILE=speaker -> fan 18801, status /dev/shm/iris-audio/pc_hosted_pull_speaker_status.json, address cache pull_address_speaker.txt",
+      "box_recognizer": "stream_box.py --live-pcm --fan-port 18801 --words-jsonl /dev/shm/iris-audio/words_iris.jsonl (speaker=iris; never mixed into words.jsonl)",
+      "call_start": "helper mints ticket into iris-capture\\ingest_ticket.txt, mic_enabled true, CALL_OPEN; Brave page only if 8790 not linked after 20 s (then app mic off). call_end removes CALL_OPEN.",
+      "off_switch": "audio-features\\IRISCAPTURE_OFF",
+      "note": "box speaker pull + recognizer are NOT yet supervised by the box watchdog; restart by hand if they die."
+    }
   }
 }

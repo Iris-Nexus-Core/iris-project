@@ -63,7 +63,7 @@ SECRET_PATH = Path(os.environ.get("IRIS_AUDIO_CORTEX_SECRET") or HERE / "secrets
 LOG_PATH = Path(os.environ.get("IRIS_AUDIO_CORTEX_LOG") or HERE / "logs" / "browser_ingest.log")
 STATUS_PATH = Path(os.environ.get("IRIS_AUDIO_CORTEX_STATUS") or "/dev/shm/iris-audio/browser_status.json")
 HDR = struct.Struct("<Id")           # uint32 seq, float64 client epoch ms
-SOURCES = ("pc_pipe", "browser", "owned_app")
+SOURCES = ("pc_pipe", "browser", "owned_app", "pc_hosted_pull")
 BUSY_SECONDS = 5.0
 
 # keepalive: same 20 s ping / 60 s timeout as the rest of the audio pipe (config/audio_pipe_maintenance.json)
@@ -78,6 +78,8 @@ DEFAULTS = {
         "echo_cancellation_default": True, "allow_echo_cancel_off": True, "aec_off_also_disables_ns_agc": True,
         "ticket_ttl_seconds": 21600, "ring_seconds": 30.0, "max_msg_samples": 1600,
     },
+    # PC-hosted capture host that the BOX dials out to and pulls from (added 2026-11-27 about 6:50 PM MST).
+    "pc_hosted_pull": {"enabled": False, "route_to_recognizer": False, "fanout_port": 18800, "min_accept_interval_seconds": 1.0},
 }
 
 
@@ -89,8 +91,8 @@ def load_config(path=None):
         raw = {}
     cfg = json.loads(json.dumps(DEFAULTS))
     for k, v in raw.items():
-        if k == "browser_capture" and isinstance(v, dict):
-            cfg["browser_capture"].update(v)
+        if k in ("browser_capture", "pc_hosted_pull") and isinstance(v, dict):
+            cfg[k].update(v)
         elif not k.startswith("_"):
             cfg[k] = v
     return cfg
@@ -141,15 +143,21 @@ def _secret(path=None, create=True):
     return s.encode()
 
 
-def mint_ticket(ttl_s, now=None, secret_path=None):
+def _key(sec, scope):
+    # scope "page" keeps the original key (existing tickets stay valid); other scopes use a derived key, so a pull
+    # ticket cannot open a page connection and the other way round.
+    return sec if scope == "page" else hmac.new(sec, b"scope:" + scope.encode(), hashlib.sha256).digest()
+
+
+def mint_ticket(ttl_s, now=None, secret_path=None, scope="page"):
     exp = int((now or time.time()) + ttl_s)
     nonce = _secrets.token_hex(8)
     body = f"v1.{exp}.{nonce}"
-    mac = hmac.new(_secret(secret_path), body.encode(), hashlib.sha256).hexdigest()[:32]
+    mac = hmac.new(_key(_secret(secret_path), scope), body.encode(), hashlib.sha256).hexdigest()[:32]
     return f"{body}.{mac}"
 
 
-def verify_ticket(ticket, now=None, secret_path=None) -> bool:
+def verify_ticket(ticket, now=None, secret_path=None, scope="page") -> bool:
     try:
         v, exp, nonce, mac = str(ticket).split(".")
         if v != "v1" or int(exp) < (now or time.time()):
@@ -159,7 +167,7 @@ def verify_ticket(ticket, now=None, secret_path=None) -> bool:
     sec = _secret(secret_path, create=False)
     if not sec:
         return False
-    good = hmac.new(sec, f"{v}.{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()[:32]
+    good = hmac.new(_key(sec, scope), f"{v}.{exp}.{nonce}".encode(), hashlib.sha256).hexdigest()[:32]
     return hmac.compare_digest(good, mac)
 
 
@@ -195,7 +203,8 @@ class SourceSelector:
 
     def recognizer_port(self):
         cfg = load_config(self.path)
-        return {"pc_pipe": 18795, "browser": int(cfg["browser_capture"]["fanout_port"]), "owned_app": None}.get(cfg.get("active_source"))
+        return {"pc_pipe": 18795, "browser": int(cfg["browser_capture"]["fanout_port"]), "owned_app": None,
+                "pc_hosted_pull": int(cfg["pc_hosted_pull"]["fanout_port"])}.get(cfg.get("active_source"))
 
     def set_active(self, name):
         """Flip the selector (one writer, atomic). Refuses unknown or unimplemented sources. Does NOT start or stop any
@@ -331,13 +340,16 @@ SEC_HEADERS = [
 class BrowserCaptureSource(CaptureSource):
     name = "browser"
 
-    def __init__(self, config_path=None, secret_path=None, status_path=None, log_path=None):
+    def __init__(self, config_path=None, secret_path=None, status_path=None, log_path=None, gate=None, pull_handler=None):
         super().__init__()
         self.config_path = Path(config_path or CONFIG)
         self.secret_path = secret_path
         self.status_path = Path(status_path or STATUS_PATH)
         self.log_path = log_path
-        self.selector = SourceSelector(self.config_path)
+        # gate: anything with .state() -> {"accepting","reason","active_source"}. Default is the config selector; the
+        # PC-hosted host passes a PullGate (accept only while the box is pulling and says accepting).
+        self.selector = gate or SourceSelector(self.config_path)
+        self.pull_handler = pull_handler
         self.ring = Ring(30.0)
         self.fanout = None
         self.loop = None
@@ -457,6 +469,24 @@ class BrowserCaptureSource(CaptureSource):
                     except Exception:
                         pass
             self._write_status()
+            await self._call_end_flag()
+
+    async def _call_end_flag(self):
+        # PC host only: the helper drops a CALL_END file when the box says the call is over; tell the open page, then clear it.
+        fp = os.environ.get("IRIS_AUDIO_CORTEX_CALL_END_FLAG")
+        if not fp or not Path(fp).exists():
+            return
+        ws = self.active_ws
+        try:
+            Path(fp).unlink()
+        except OSError:
+            pass
+        if ws is not None:
+            try:
+                await ws.send(json.dumps({"type": "call_end"}))
+                self._log("call end: told the open page to close")
+            except Exception:
+                pass
 
     def _state_msg(self, typ, st):
         bc = load_config(self.config_path)["browser_capture"]
@@ -466,7 +496,7 @@ class BrowserCaptureSource(CaptureSource):
 
     def _process_request(self, conn, request):
         path = request.path.split("?", 1)[0]
-        if path == "/ws":
+        if path == "/ws" or (path == "/pull" and self.pull_handler):
             origin, host = request.headers.get("Origin"), request.headers.get("Host")
             if origin and host and origin.split("://", 1)[-1] != host:
                 return conn.respond(HTTPStatus.FORBIDDEN, "cross-origin websocket refused\n")
@@ -493,6 +523,8 @@ class BrowserCaptureSource(CaptureSource):
         return r
 
     async def _handler(self, ws):
+        if ws.request.path.split("?", 1)[0] == "/pull" and self.pull_handler:
+            return await self.pull_handler(ws)
         # 1. auth
         try:
             raw = await asyncio.wait_for(ws.recv(), 5)
