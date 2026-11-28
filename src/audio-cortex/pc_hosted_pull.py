@@ -183,7 +183,9 @@ class PcHostedPullSource(CaptureSource):
                 # 2026-11-27 11:41 PM MST (call 36357d6c): ping_interval 0.2 s, ping_timeout 0.5 s.
                 # Stall timeout from tonight's data is 0.20 s; ping_timeout uses a 0.5 s floor (2x the largest
                 # observed path delay, 210.6 ms audio-latency p95). Old values: 20 / 60.
-                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=0.2, ping_timeout=0.5) as ws:
+                # 2026-11-28 9:45 AM MST: 0.5 s was too tight (mic pull dropped 3x in 2 min idle; box->tunnel request RTT max 0.497 s,
+                # median ~0.12-0.18 s). Floor rule 2 x max observed RTT = ~1.0 s -> ping_timeout 1.0, interval 0.5.
+                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=0.5, ping_timeout=1.0) as ws:
                     await ws.send(json.dumps({"type": "auth", "ticket": d["pull_ticket"], "role": "pull"}))
                     self.connected = True
                     self.stats["connects"] += 1
@@ -201,6 +203,7 @@ class PcHostedPullSource(CaptureSource):
             except Exception as e:
                 self.stats["fail"] += 1
                 self.stats["last_error"] = type(e).__name__
+                self._log(f"pull ended: {type(e).__name__}: {str(e)[:160]}")   # 2026-11-28: log the close reason (code/keepalive)
             finally:
                 if self.connected:
                     self._log("disconnected from the PC host; ring cleared")
