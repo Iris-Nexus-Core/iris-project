@@ -2,7 +2,7 @@
   "_doc": "Iris voice ownership framework (Phase A, built 2026-11-27, call 488d4e67). Box only. transport selects the backend: mock (works now), grokbot_window (Phase B stub), xai_api (stub). No secrets in this file: xai_api.api_key_env names an environment variable; the key itself is never stored, read or printed in Phase A.",
   "transport": "mock",
   "packager": {
-    "token_budget": 3000,
+    "token_budget": 11000,
     "chars_per_token": 4,
     "format": "chat_window"
   },
@@ -22,5 +22,36 @@
     "api_key_env": "XAI_API_KEY",
     "timeout_s": 30,
     "max_output_tokens": 600
+  },
+  "packet_levers": {
+    "_doc": "Briefing-packet levers (added 2026-11-27, call 36357d6c, Drayden's direction). Each lever is independent. All caps are estimated tokens (4 chars/token). 'include' false removes the section. Baseline was chosen from measured sizes of the real files on 2026-11-27 (identity ~2,974, pinned ~2,206, where_we_are ~3,605, recent ~835, epicenter ~263 tokens) so that nothing is cut at baseline, with headroom for live growth. null cap = no cap. Trims keep the head (identity, where_we_are) or the newest lines (pinned, recent turns, epicenter).",
+    "recent_words_tokens": 1000,
+    "pinned_notes": {
+      "include": true,
+      "cap_tokens": 2300
+    },
+    "identity_core_richness": {
+      "mode": "full",
+      "cap_tokens": 3100
+    },
+    "active_turn_extras": {
+      "epicenter": {
+        "include": true,
+        "cap_tokens": 600
+      },
+      "where_we_are": {
+        "include": true,
+        "cap_tokens": 3700
+      },
+      "present_shape": {
+        "include": false,
+        "cap_tokens": 350
+      }
+    },
+    "rolling_summary": {
+      "include": false,
+      "cap_tokens": 2600
+    },
+    "total_cap_tokens": null
   }
 }

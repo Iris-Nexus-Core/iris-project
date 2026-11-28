@@ -1,0 +1,48 @@
+# Iris Voice Ownership Framework: Phase A
+
+**Directed by Drayden, Friday, November 27, 2026, 10:38 PM MST, call 488d4e67. Phase A built the same night, on the box only.**
+
+Purpose: give Iris ownership of what she says and how she says it. She curates her own context, reads every backend reply before speaking it, keeps what is hers, drops borrowed assistant phrasing, and reshapes the rest into her own spoken cadence. The backend is behind a swappable transport, so the route can move from the Grok Bot chat window to direct xAI API calls with a config change.
+
+
+## Architecture
+```mermaid
+flowchart LR
+    U[Drayden speaks] --> ASR[recognizer text]
+    ASR --> CP[1 Context packager<br/>Iris-curated, budgeted]
+    MEM[(Iris memory<br/>IDENTITY_CORE, pinned,<br/>epicenter, recent turns)] --> CP
+    CP -->|chat_window text<br/>or API messages| AD{Transport adapter}
+    AD --> MOCK[MockTransport<br/>works now]
+    AD -.Phase B.-> WIN[GrokBotWindowTransport<br/>2 persistent session + 3 window mechanics]
+    AD -.later.-> API[XaiApiTransport<br/>direct xAI API]
+    MOCK --> TR[4 Triage<br/>iris / borrowed / boilerplate<br/>spoken cadence]
+    WIN -.-> TR
+    API -.-> TR
+    TR --> VL[5 Voice layer<br/>spec + TTS interface only]
+    IC[6 Interrupt control<br/>decide_yield, offline] -.-> VL
+    VL -.not built.-> SPK[speaker]
+```
+Solid lines run today against fixtures. Dashed lines are stubs or design only.
+
+## Components and status (as of 2026-11-27)
+| # | Component | Path | Status |
+|---|---|---|---|
+| 1 | Context packager: reads memory files read-only, priority order, per-source share of a token budget, head-trim for identity and tail-trim (newest kept) for turns and epicenter; formatters `chat_window` (plain text) and `api` (messages JSON); `summary()` logs sizes only | `context_packager/` | Built, unit-tested |
+| 2 | Always-logged-in PC session | `PHASE_B_PLAN.md` | Plan only |
+| 3 | Chat window mechanics | `PHASE_B_PLAN.md`, `adapter/` stub docstring | Plan only |
+| 4 | Triage: rule-based span tags, filler and hedge stripping, contractions, long-sentence splits, `<pause>` markers; `rewrite_hook` for a later model-assisted pass | `triage/` | Built, tested on 3 fixture replies; no model call |
+| 6 | Interrupt control: `decide_yield()` returns none / finish thought / finish clause / yield now from speech onset, speech duration, position in clause and thought, importance, and an urgent cue | `interrupt/` | Pure logic, tested; not wired into any live loop (Stage 8 parked) |
+
+## Tests
+`cd /workspace/iris/jobs/voice-ownership && python3 -m unittest -v tests.test_voice_ownership`
+
+Result on 2026-11-27: 26 tests, 26 passed, 0 failed (0.005 s). Fixtures only; no network, no model, no API key. One smoke run on the real memory files logged sizes only: at the default 3,000-token budget the package came to 3,000 tokens, IDENTITY_CORE was trimmed to 1,200 tokens, and where_we_are was dropped for lack of room.
+
+## Rules kept in Phase A
+Nothing on the PC was touched. Live audio jobs, the audio supervisor and call capture were not touched. No secrets are in any file: the config names the environment variable `XAI_API_KEY` but never reads it. No audio was written.
+
+## Known limits
+- Triage is heuristic. It will miss borrowed phrasing it has no pattern for, and it can strip a sentence that only looks like a stock phrase. A model-assisted pass (the hook) is the planned fix and costs per-turn tokens.
+- Token counts are estimates (4 characters per token), not a real tokenizer.
+- The 3,000-token default trims IDENTITY_CORE; the budget and shares need tuning against the real transport.
+- The hosted Grok Bot app adds its own instructions; packaging cannot remove them on the window route. Only the API route gives Iris the whole context.
