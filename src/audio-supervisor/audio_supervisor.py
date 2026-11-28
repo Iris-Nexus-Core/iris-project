@@ -61,8 +61,8 @@ LOG_DIR = Path(os.environ.get("AUDIO_SUPERVISOR_LOGS", HERE / "logs"))
 STOP_FILE = STATE_DIR / "SUPERVISOR_STOP"
 
 DEFAULTS = {
-    "enabled": True, "active_poll_s": 3.0, "idle_poll_s": 30.0, "pull_status_stale_s": 10.0, "words_stall_s": 30.0,
-    "beats_stale_s": 10.0, "pc_stall_s": 10.0, "call_start_grace_s": 45.0, "asr_startup_grace_s": 90.0,
+    "enabled": True, "active_poll_s": 0.25, "idle_poll_s": 30.0, "pull_status_stale_s": 10.0, "words_stall_s": 30.0,
+    "beats_stale_s": 10.0, "pc_stall_s": 0.2, "pull_recycle_start_grace_s": 5.0, "call_start_grace_s": 45.0, "asr_startup_grace_s": 90.0,
     "pull_startup_grace_s": 20.0, "resolve_after_s": 15.0, "backoff_s": [0, 5, 10, 20, 40, 80, 120],
     "backoff_reset_after_s": 120.0, "max_restarts_per_10min": 6, "kill_grace_s": 5.0, "tunnel_probe_every_s": 20.0,
     "pc_request_min_interval_s": 60.0, "pc_request_max_per_hour": 10, "pc_request_retries": 3, "ntfy_quota_reserve": 20,
@@ -376,14 +376,28 @@ class Supervisor:
         fr = int(s.get("frames") or 0)
         prev = self.frames.get(feed)
         fs = self.st.setdefault("flow_since", {})
+        last_frame_t = s.get("last_frame_t")
+        try:
+            last_frame_t = float(last_frame_t) if last_frame_t else None
+        except (TypeError, ValueError):
+            last_frame_t = None
         if prev is None or fr != prev[0]:
             if prev is None or now - prev[1] >= 8.0:
                 fs[name] = now                      # flow (re)started now
             self.frames[feed] = (fr, now)
-        last_change = self.frames[feed][1]
+        # Prefer last_frame_t (flushed every 0.1 s). Frame-count only updates visibly on each status
+        # write; without last_frame_t a 0.2 s stall would false-trigger on the old 1 s write cadence,
+        # so the limit then falls back to at least 8 s.
+        if last_frame_t:
+            stalled = now - last_frame_t
+            fine = True
+        else:
+            stalled = now - self.frames[feed][1]
+            fine = False
         paused = str(s.get("reason") or "").startswith("paused") or bool((s.get("fanout") or {}).get("paused"))
-        return {"connected": bool(s.get("connected")), "frames": fr, "stalled_s": round(now - last_change, 1),
-                "host_state": s.get("host_state"), "reason": s.get("reason"), "paused": paused}
+        return {"connected": bool(s.get("connected")), "frames": fr, "stalled_s": round(stalled, 3),
+                "host_state": s.get("host_state"), "reason": s.get("reason"), "paused": paused,
+                "last_frame_t": last_frame_t, "fine_timestamp": fine}
 
     # ---- starting jobs
     def _start_real(self, name):
@@ -607,11 +621,26 @@ class Supervisor:
             out["pc"][feed] = fs
             if not live or fs["paused"] or out["jobs"][pull]["ok"] is not True:
                 continue
-            if fs["stalled_s"] < float(self.cfg["pc_stall_s"]):
+            stall_limit = float(self.cfg["pc_stall_s"])
+            if not fs.get("fine_timestamp"):
+                stall_limit = max(stall_limit, 8.0)   # 1 s status cadence: do not use the 0.2 s timeout
+            if fs["stalled_s"] < stall_limit:
                 pst["flowed_this_call"] = self.call_since
+                pst["stall_hits"] = 0
+                # Keep recycled_at so a 0.2 s hitch after a successful resume cannot
+                # immediately recycle again (00:01:37 / 00:02:20 / 00:02:42 MST, mic death spiral).
+                if pst.get("recycled_at"):
+                    pst["resumed_after_recycle"] = True
                 self.healthy(feed, now, "PC feed flowing again")
                 continue
             if pst.get("flowed_this_call") != self.call_since and now - self.call_since < float(self.cfg["call_start_grace_s"]):
+                continue
+            # A single 0.20–0.21 s sample on the mic path false-recycled every ~20 s at 00:01–00:03.
+            # Require two consecutive polls over the 0.2 s limit, unless the already-measured stall
+            # is well past one poll (tests and true multi-second silences still fire on the first tick).
+            pst["stall_hits"] = int(pst.get("stall_hits") or 0) + 1
+            confirm = pst["stall_hits"] >= 2 or fs["stalled_s"] >= max(1.0, 2 * stall_limit)
+            if not confirm:
                 continue
             probe_due = now - float(pst.get("probe_at") or 0) >= float(self.cfg["tunnel_probe_every_s"])
             if probe_due or feed not in self.st.get("episodes", {}):
@@ -620,17 +649,41 @@ class Supervisor:
             pr = pst.get("probe") or {}
             where = ("tunnel unreachable" if pr.get("ok") is False and pr.get("code") in (None, 530, 1033)
                      else "PC host behind the tunnel not answering" if pr.get("ok") is False
-                     else "tunnel answers; PC capture/link not sending")
-            why = (f"{feed} feed stalled {fs['stalled_s']:.0f}s during a live call "
+                     else "connected but silent; recycling the box pull")
+            why = (f"{feed} feed stalled {fs['stalled_s']:.2f}s during a live call "
                    f"(connected={fs['connected']}, host_state={fs['host_state']}, tunnel /healthz={pr.get('code')}: {where})")
-            self.open_alert(feed, "pc_feed_drop", why, now, {"call_live": True, "call_evidence": evidence})
-            req = self.pc_request(feed, why, now)
-            out["actions"].append({"pc": feed, **req})
-            ep = self.st["episodes"].get(feed)
-            if ep is not None:
-                a = read_json(ep["path"]) or {}
-                a.setdefault("pc_requests", []).append({"at": iso(now), **req})
-                atomic_write(ep["path"], a)
+            # Open the RED only when we actually recycle or send a start, not on a cooldown skip.
+            will_recycle = (not pst.get("recycled_at")) or (now - float(pst.get("recycled_at")) > 60.0)
+            will_start = (pst.get("recycled_at") and now - float(pst["recycled_at"]) >= float(self.cfg.get("pull_recycle_start_grace_s") or 5.0)
+                          and not pst.get("resumed_after_recycle"))
+            if will_recycle or will_start:
+                self.open_alert(feed, "pc_feed_drop", why, now, {"call_live": True, "call_evidence": evidence})
+            # Recycle the box pull first (GAP 2). A sealed start is only sent if frames do not resume
+            # after pull_recycle_start_grace_s, so we do not race the watchdog the way 23:21 did.
+            recycled_at = pst.get("recycled_at")
+            grace = float(self.cfg.get("pull_recycle_start_grace_s") or 5.0)
+            if not recycled_at or now - float(recycled_at) > 60.0:
+                r = self.restart(pull, why, procs, now, kill_pids=out["jobs"][pull].get("pids") or ())
+                pst["recycled_at"] = now
+                pst["resumed_after_recycle"] = False
+                out["actions"].append({"job": pull, "recycle_silent": True, **r})
+                self.st.setdefault("recycled", {})[pull] = now
+                try:
+                    atomic_write(Path(self.cfg["shm"]) / "supervisor_recycled.json",
+                                 {"at": now, "iso": iso(now), "job": pull, "reason": "connected-but-silent"})
+                except OSError:
+                    pass
+                if r.get("action") in ("started", "already_running", "duplicate_removed", "backoff"):
+                    log(f"{pull}: connected-but-silent {fs['stalled_s']:.2f}s -> {r.get('action')} {r.get('pids', '')}", now)
+                # do not also send a sealed start in this tick
+            elif now - float(recycled_at) >= grace and not pst.get("resumed_after_recycle"):
+                req = self.pc_request(feed, why, now)
+                out["actions"].append({"pc": feed, **req})
+                ep = self.st["episodes"].get(feed)
+                if ep is not None:
+                    a = read_json(ep["path"]) or {}
+                    a.setdefault("pc_requests", []).append({"at": iso(now), **req})
+                    atomic_write(ep["path"], a)
         self._save(out)
         return out
 

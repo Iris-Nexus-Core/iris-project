@@ -77,7 +77,8 @@ class World:
                 self.frames[feed] += 150
             if pull_t:
                 (self.shm / fn).write_text(json.dumps({"t": self.now, "connected": connected, "frames": self.frames[feed],
-                                                       "host_state": "ready", "reason": "active"}))
+                                                       "host_state": "ready", "reason": "active",
+                                                       "last_frame_t": self.now if feed in flow else self.now - 60}))
         for fn in ("words.jsonl", "words_iris.jsonl"):
             if words:
                 p = self.shm / fn
@@ -183,10 +184,13 @@ def test_hung_pull_killed_then_restarted():
     w = World("hung_pull")
     run_healthy(w)
     old = [p["pid"] for p in w.procs if p["_n"] == "pull_mic"]
-    for _ in range(4):                       # mic status frozen 12 s while connected
+    for _ in range(4):                       # mic status frozen 12 s while connected; speaker keeps a fresh last_frame_t
         w.now += 3
+        w.frames["pc_speaker"] += 150
         (w.shm / "pc_hosted_pull_speaker_status.json").write_text(json.dumps(
-            {"t": w.now, "connected": True, "frames": w.frames["pc_speaker"] + 1, "host_state": "ready"}))
+            {"t": w.now, "connected": True, "frames": w.frames["pc_speaker"], "host_state": "ready",
+             "last_frame_t": w.now}))
+        (w.shm / "beats.json").write_text(json.dumps({"written": w.now, "beats": []}))
         o = w.sup.tick(w.now)
     assert w.stopped == old and w.started == ["pull_mic"], (w.stopped, w.started)
 
@@ -217,24 +221,99 @@ def test_asr_stall_detected_only_while_frames_flow():
     assert "asr_mic" in w.started and "asr_speaker" in w.started, w.started
 
 
-def test_pc_stall_request_rate_limited_and_resolved():
+def test_pc_stall_recycles_pull_before_sealed_start():
     w = World("pc_stall")
     run_healthy(w, 20)
-    for _ in range(5):             # 15 s with no mic frames, pull alive and connected
-        o = w.step(flow=("pc_speaker",))
-    assert len(w.published) == 1 and w.published[0]["cmd"] == "start", w.published
+    # 3 s of no mic frames (timeout is 0.2 s; poll 3 s in the test helper)
+    o = w.step(dt=3.0, flow=("pc_speaker",))
+    rec = [a for a in o["actions"] if a.get("recycle_silent")]
+    assert rec and rec[0]["action"] == "started" and rec[0].get("job") == "pull_mic", o["actions"]
+    assert w.started[-1] == "pull_mic" and w.published == [], (w.started, w.published)
     assert any("pc_mic" in a for a in w.active_alerts())
-    for _ in range(10):            # 30 s more: min interval 60 s holds further sends
-        w.step(flow=("pc_speaker",))
+    # within recycle grace (5 s) still no sealed start
+    o = w.step(dt=3.0, flow=("pc_speaker",))
+    assert w.published == []
+    # after grace, one sealed start; min interval then holds
+    o = w.step(dt=3.0, flow=("pc_speaker",))
+    assert len(w.published) == 1 and w.published[0]["cmd"] == "start", w.published
+    for _ in range(10):
+        w.step(dt=3.0, flow=("pc_speaker",))
     assert len(w.published) == 1
-    for _ in range(10):            # 30 s more (60 s since first send) -> one more
-        w.step(flow=("pc_speaker",))
+    # more than 60 s after the first recycle: recycle again (do not send immediately), then start after grace
+    w.now += 61
+    o = w.step(dt=0, flow=("pc_speaker",))
+    assert any(a.get("recycle_silent") for a in o["actions"]) and len(w.published) == 1, o["actions"]
+    w.step(dt=3.0, flow=("pc_speaker",))
+    w.step(dt=3.0, flow=("pc_speaker",))
     assert len(w.published) == 2
     for _ in range(8):
         w.step()
     assert w.active_alerts() == [] and len(w.resolved_alerts()) == 1
     a = json.loads((w.root / "alerts" / "resolved" / w.resolved_alerts()[0]).read_text())
-    assert len(a["pc_requests"]) >= 2 and a["resolved_how"] == "PC feed flowing again"
+    assert a["resolved_how"] == "PC feed flowing again"
+
+def test_recycle_cooldown_after_resume():
+    """A 0.2 s hitch after a successful recycle must not immediately recycle again."""
+    w = World("cooldown")
+    run_healthy(w, 20)
+    o = w.step(dt=3.0, flow=("pc_speaker",))
+    assert any(a.get("recycle_silent") and a.get("job")=="pull_mic" for a in o["actions"]), o["actions"]
+    first = list(w.started)
+    # resume, then stall again 12 s later (well under the 60 s cooldown)
+    w.step()
+    for _ in range(4):
+        o = w.step(dt=3.0, flow=("pc_speaker",))
+    assert w.started == first, (w.started, first)
+    # after 60 s the cooldown expires and a still-silent feed may be recycled again
+    w.now += 61
+    o = w.step(dt=0, flow=("pc_speaker",))
+    assert any(a.get("recycle_silent") and a.get("job")=="pull_mic" for a in o["actions"]), o["actions"]
+
+
+def test_single_subsecond_hitch_does_not_recycle():
+    w = World("hitch")
+    run_healthy(w, 8)
+    # one 0.21 s hitch with last_frame_t (not a multi-second freeze)
+    w.now += 0.25
+    w.frames["pc_speaker"] += 12
+    (w.shm / "pc_hosted_pull_status.json").write_text(__import__("json").dumps({
+        "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
+        "reason": "active", "last_frame_t": w.now - 0.21}))
+    (w.shm / "pc_hosted_pull_speaker_status.json").write_text(__import__("json").dumps({
+        "t": w.now, "connected": True, "frames": w.frames["pc_speaker"], "host_state": "ready",
+        "reason": "active", "last_frame_t": w.now}))
+    o = w.sup.tick(w.now)
+    assert o["actions"] == [] and w.started == [], o["actions"]
+    # a second consecutive 0.21 s sample does recycle
+    w.now += 0.25
+    (w.shm / "pc_hosted_pull_status.json").write_text(__import__("json").dumps({
+        "t": w.now, "connected": True, "frames": w.frames["pc_mic"], "host_state": "ready",
+        "reason": "active", "last_frame_t": w.now - 0.21}))
+    (w.shm / "pc_hosted_pull_speaker_status.json").write_text(__import__("json").dumps({
+        "t": w.now, "connected": True, "frames": w.frames["pc_speaker"] + 12, "host_state": "ready",
+        "reason": "active", "last_frame_t": w.now}))
+    o = w.sup.tick(w.now)
+    assert any(a.get("recycle_silent") and a.get("job")=="pull_mic" for a in o["actions"]), o["actions"]
+
+def test_legacy_status_without_last_frame_t_does_not_false_recycle():
+    w = World("legacy")
+    run_healthy(w)
+    # rewrite status without last_frame_t; frames still increment
+    for _ in range(10):
+        w.now += 3.0
+        w.frames["pc_mic"] += 150
+        w.frames["pc_speaker"] += 150
+        for feed, fn in (("pc_mic", "pc_hosted_pull_status.json"), ("pc_speaker", "pc_hosted_pull_speaker_status.json")):
+            (w.shm / fn).write_text(json.dumps({"t": w.now, "connected": True, "frames": w.frames[feed],
+                                                "host_state": "ready", "reason": "active"}))
+        (w.shm / "beats.json").write_text(json.dumps({"written": w.now, "beats": []}))
+        for fn in ("words.jsonl", "words_iris.jsonl"):
+            path = w.shm / fn
+            path.write_text("{}" + chr(10))
+            import os as _os
+            _os.utime(path, (w.now, w.now))
+        o = w.sup.tick(w.now)
+        assert o["actions"] == [], o["actions"]
 
 
 def test_call_start_grace():

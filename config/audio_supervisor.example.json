@@ -1,12 +1,12 @@
 {
   "enabled": true,
-  "_doc": "Audio supervisor (built 2026-11-27, call 488d4e67, Drayden's direction). Box-side only. Watches the two pulls, the two recognizers, beats and the pipe watchdog; restarts box jobs with a duplicate-start guard and backoff; for PC-side feed drops it sends the existing sealed 'start' to the PC helper; every drop and restart is a RED alert in /workspace/iris/alerts/active/audio_pipe_sup_*.json. Set enabled=false to make it observe-only (no restarts, no PC requests, alerts still written). Stop file: /workspace/iris/jobs/audio-supervisor/state/SUPERVISOR_STOP.",
-  "active_poll_s": 3.0,
+  "_doc": "Audio supervisor (built 2026-11-27, call 488d4e67, Drayden's direction). Box-side only. Watches the two pulls, the two recognizers, beats and the pipe watchdog; restarts box jobs with a duplicate-start guard and backoff; for PC-side feed drops it sends the existing sealed 'start' to the PC helper; every drop and restart is a RED alert in /workspace/iris/alerts/active/audio_pipe_sup_*.json. Set enabled=false to make it observe-only (no restarts, no PC requests, alerts still written). Stop file: /workspace/iris/jobs/audio-supervisor/state/SUPERVISOR_STOP. Updated 11:41 PM MST 2026-11-27: pc_stall_s 0.2 s, recycle a connected-but-silent pull before any sealed start.",
+  "active_poll_s": 0.25,
   "idle_poll_s": 30.0,
   "pull_status_stale_s": 10.0,
   "words_stall_s": 30.0,
   "beats_stale_s": 10.0,
-  "pc_stall_s": 10.0,
+  "pc_stall_s": 0.2,
   "call_start_grace_s": 45.0,
   "asr_startup_grace_s": 90.0,
   "pull_startup_grace_s": 20.0,
@@ -32,5 +32,8 @@
   "alerts_dir": "/workspace/iris/alerts",
   "shm": "/dev/shm/iris-audio",
   "token_path": "/workspace/iris/jobs/audio-enrich/secrets/features_token.txt",
-  "pull_disconnected_stale_s": 90.0
+  "pull_disconnected_stale_s": 90.0,
+  "pull_recycle_start_grace_s": 5.0,
+  "_timeout_note": "2026-11-27 11:41 PM MST, call 36357d6c, Drayden's formula: worst healthy inter-frame silence tonight was 0.160 s (speaker: 42 frames in a 1.00 s status interval, 8 missing at 20 ms), times 1.25 = 0.200 s. That is under 2 s. WebSocket ping_timeout is 0.5 s (floor: 2 x 210.6 ms, the largest path-delay sample). active_poll_s is 0.25 s so a 0.2 s stall is visible; last_frame_t is required (1 s status writes would false-trigger).",
+  "_live_apply_note": "Live as of 2026-11-28 00:00 MST, call 36357d6c. pc_stall_s=0.2 s and active_poll_s=0.25 s after both pulls publish last_frame_t. Temporarily held at 10 s / 3 s from 23:53:13 while the previous supervisor process was still running and would have false-triggered on 1 s status writes."
 }
