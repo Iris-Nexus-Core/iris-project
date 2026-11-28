@@ -91,7 +91,7 @@ class PcHostedPullSource(CaptureSource):
         self.loop = None
         self.stop_evt = None
         self.host_state = None
-        self.stats = {"connects": 0, "frames": 0, "bytes": 0, "last_cap_t": None, "fail": 0, "last_error": None, "lat_ms": collections.deque(maxlen=200)}
+        self.stats = {"connects": 0, "frames": 0, "bytes": 0, "last_cap_t": None, "last_frame_t": None, "fail": 0, "last_error": None, "lat_ms": collections.deque(maxlen=200)}
 
     def _log(self, m):
         B.log(m, self.log_path)
@@ -154,6 +154,7 @@ class PcHostedPullSource(CaptureSource):
                 "host_state": self.host_state, "connects": self.stats["connects"], "frames": self.stats["frames"],
                 "bytes": self.stats["bytes"], "last_error": self.stats["last_error"], "ring_seconds": round(self.ring.seconds_held(), 2),
                 "latency_ms_p50": lat[len(lat) // 2] if lat else None,
+                "last_frame_t": self.stats.get("last_frame_t"),
                 "fanout": None if self.fanout is None else dict(self.fanout.stats, port=self.fanout.port, clients=len(self.fanout.clients))}
 
     def _write_status(self):
@@ -179,7 +180,10 @@ class PcHostedPullSource(CaptureSource):
                 if not d:
                     self.stats["last_error"] = self.stats["last_error"] or "no sealed host address"
                     raise ConnectionError("no host address")
-                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=20, ping_timeout=60) as ws:
+                # 2026-11-27 11:41 PM MST (call 36357d6c): ping_interval 0.2 s, ping_timeout 0.5 s.
+                # Stall timeout from tonight's data is 0.20 s; ping_timeout uses a 0.5 s floor (2x the largest
+                # observed path delay, 210.6 ms audio-latency p95). Old values: 20 / 60.
+                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=0.2, ping_timeout=0.5) as ws:
                     await ws.send(json.dumps({"type": "auth", "ticket": d["pull_ticket"], "role": "pull"}))
                     self.connected = True
                     self.stats["connects"] += 1
@@ -238,8 +242,14 @@ class PcHostedPullSource(CaptureSource):
         self.stats["frames"] += 1
         self.stats["bytes"] += len(b)
         self.stats["last_cap_t"] = cap_t
-        self.stats["lat_ms"].append((time.time() - (cap_t + n / FRAME_FORMAT.sample_rate)) * 1000.0)
+        now = time.time()
+        self.stats["last_frame_t"] = now
+        self.stats["lat_ms"].append((now - (cap_t + n / FRAME_FORMAT.sample_rate)) * 1000.0)
         self._emit(cap_t, pcm)
+        # Flush status at least every 100 ms so the supervisor can see a 0.2 s stall (1 s accept-loop writes are too coarse).
+        if now - float(self.stats.get("_status_flushed") or 0) >= 0.1:
+            self.stats["_status_flushed"] = now
+            self._write_status()
         return True
 
     def _sinks(self, cap_t, pcm):
