@@ -1,14 +1,5 @@
 # Iris Project Version Notes
 
-## 2026-11-28, about 3:02 PM MST: cortex two-lane design (Drayden agreed 2:46 PM MST, chat t3097u/t3098u)
-
-Design only. No build, no model run, no live-flag change, no supervisor or packager edit.
-
-- **Agreement.** The context cortex has two lanes. Fast lane (in-call, every turn, no model): key words from Drayden's turn, preferably from the raw PC capture because the call relay paraphrases, are searched in the hot cache (`/workspace/iris/hot_cache`, `hc find` / `rg -F` over segments); the top few matching raw lines, with call id and MST time, go into Iris's view before she answers. His goal, in his words, is to help Iris's perception get back into the conversation with him quicker. Slow lane (post-call): the Qwen 4B after-processor weighs which past moments matter and leaves richer notes the fast lane can find next time. The hot cache is the raw layer underneath both.
-- **Design doc.** `jobs/voice-ownership/design/context_cortex_after_processor_2026-11-28.md` is v0.3. New section 11 records the two lanes. Section 0 points at them. Section 10 now also lists three open items from the baseline: the still-pending 12-ID cap, a frozen `pinned.md.prev` snapshot before any rerun, and a simple no-model rule to always include `where_we_are` in the live deterministic package. Prior version: `design/context_cortex_after_processor_2026-11-28.md.backup-20261128-1500-pre-two-lanes`.
-- **OneDrive.** The revised design doc and `design/context_cortex_baseline_results_2026-11-28.md` are mirrored to the existing voice-ownership `design` folder.
-- **Backup.** `CHANGELOG.md.backup-20261128-1502-pre-two-lanes`. `/workspace/opentrain` is a symlink to `/workspace/iris`, so there is no separate copy.
-
 ## 2026-11-28, about 2:35 PM MST: cortex baseline replay resumed once WITHOUT the call_live gate (Drayden's order, 2:33 PM MST)
 
 
@@ -17,7 +8,6 @@ Design only. No build, no model run, no live-flag change, no supervisor or packa
 - **Turns.** Appends to `shadow_logs/shadow_run_baseline_2026-11-28.jsonl`; finished turns are not redone. Remaining at start: 8 (`488d4e67#12, #14, #16, #22, #24, #28, #32, #40`). `#12` had only an interrupted fallback record (server killed by the old guard on call_live at 2:33:05 PM MST), so it was re-run.
 - **Untouched.** `cortex_config.json` (live flags false), packager, supervisor, audio files. llama-server is shut down when the run completes.
 - **Backup.** `CHANGELOG.md.backup-20261128-1437-pre-nogate-run`.
-- **Completed 2:50:28 PM MST.** 20 of 20 turns recorded (19 cortex packets, 1 fallback on malformed output); llama-server shut down 2:50:29 PM; no call_live or audio RED seen during the run, so the bypass was not exercised as far as sampled. Results and scoring: `jobs/voice-ownership/design/context_cortex_baseline_results_2026-11-28.md`, `context_cortex/score_baseline.py`, `shadow_logs/baseline_scores.json`. Caveat recorded there: `hot/pinned.md.prev` (a live file the replay reads) was rewritten at 2:27 PM, so the P-labeled lines are unscorable. Backup of this edit: `CHANGELOG.md.backup-20261128-1510-pre-baseline-complete`.
 
 ## 2026-11-28, about 2:45 PM MST: hot memory cache installed, recall-first (Drayden, call ed23df2e, approved 2:24 PM MST)
 
