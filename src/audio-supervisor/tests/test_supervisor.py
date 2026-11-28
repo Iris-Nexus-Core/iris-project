@@ -35,6 +35,8 @@ class World:
         self.live = True
         self.frames = {"pc_mic": 0, "pc_speaker": 0}
         self.publish_fail = []
+        self.venv_bad = {}                 # key -> detail; empty = every interpreter imports its modules
+        self.venv_rebuilds = []
         for n in PROCS:
             self.spawn(n)
         cfg = A.load_config()
@@ -45,7 +47,9 @@ class World:
         self.sup = A.Supervisor(cfg=cfg, procs_fn=lambda: list(self.procs), starter=self.start, stopper=self.stop,
                                 publisher=self.publish, call_fn=lambda now: (self.live, "test"),
                                 probe_fn=lambda feed: {"ok": True, "code": 200}, clock=lambda: self.now,
-                                sleep=lambda s: None)
+                                sleep=lambda s: None,
+                                venv_check_fn=lambda key: (key not in self.venv_bad, self.venv_bad.get(key, "ok")),
+                                venv_rebuild_fn=lambda key: self.venv_rebuilds.append(key) or None)
         self.sup.specs["beats"]["stop_files"] = [self.root / "BEATS_STOP"]
         self.sup.specs["watchdog"]["stop_files"] = [self.root / "WATCHDOG_STOP"]
         self.write_all()
@@ -360,6 +364,146 @@ def test_legacy_status_without_last_frame_t_does_not_false_recycle():
             _os.utime(path, (w.now, w.now))
         o = w.sup.tick(w.now)
         assert o["actions"] == [], o["actions"]
+
+
+def test_jobs_use_venv_keep_never_system_python():
+    specs = A.job_specs(A.load_config())
+    for name in ("pull_mic", "pull_speaker"):
+        assert specs[name]["start"]["argv"][0].endswith("/audio-enrich/venv-keep/bin/python"), specs[name]["start"]["argv"]
+    for name in ("asr_mic", "asr_speaker"):
+        assert specs[name]["start"]["argv"][0].endswith("/word-asr-stream-box/venv-keep/bin/python"), specs[name]["start"]["argv"]
+    for sp in specs.values():
+        argv = sp["start"].get("argv") or []
+        assert not argv or argv[0] != sys.executable and "/usr/bin/python" not in argv[0] and ".venv" not in argv[0]
+
+
+def test_broken_venv_blocks_start_alerts_once_rebuilds_once_no_loop():
+    w = World("venv_broken")
+    run_healthy(w)
+    w.venv_bad["enrich"] = "import failed: websockets:ModuleNotFoundError"
+    w.kill("pull_mic")
+    w.sup.venv["enrich"]["at"] = 0.0
+    lines0 = len(Path(A.LOG_DIR / "supervisor.log").read_text().splitlines()) if (A.LOG_DIR / "supervisor.log").exists() else 0
+    for _ in range(60):                      # 3 minutes of ticks while the interpreter is broken
+        o = w.step()
+    assert w.started == [], w.started                       # NEVER started on a broken interpreter / system python
+    assert w.venv_rebuilds == ["enrich"], w.venv_rebuilds   # one rebuild, not one per tick
+    assert [a for a in w.active_alerts() if "venv_enrich" in a], w.active_alerts()
+    assert sum(1 for a in w.active_alerts() if "venv_enrich" in a) == 1
+    assert w.sup.st["jobs"]["pull_mic"].get("restarts", []) == [] and not w.sup.st["jobs"]["pull_mic"].get("gave_up")
+    log_lines = Path(A.LOG_DIR / "supervisor.log").read_text().splitlines()[lines0:]
+    assert len([l for l in log_lines if "venv enrich" in l]) <= 2, log_lines     # alert + rebuild start, not per tick
+    # rebuild finishes: interpreter healthy again -> alert resolved on the real check, job started
+    w.venv_bad.clear()
+    w.sup.venv["enrich"]["at"] = 0.0
+    for _ in range(10):
+        w.step()
+    assert w.started and w.started[0] == "pull_mic", w.started
+    assert not [a for a in w.active_alerts() if "venv_enrich" in a], w.active_alerts()
+
+
+def test_startup_venv_check_raises_alert_for_broken_interpreter_before_any_job_needs_it():
+    w = World("venv_startup")
+    w.venv_bad["asr"] = "/x/venv-keep/bin/python missing"
+    w.step()
+    assert w.venv_rebuilds == ["asr"] and any("venv_asr" in a for a in w.active_alerts()), (w.venv_rebuilds, w.active_alerts())
+
+
+def test_gave_up_logs_once_backs_off_and_retries_every_10_minutes():
+    w = World("gave_up_quiet")
+    run_healthy(w)
+    w.sup.starter = lambda name: (w.started.append(name), None)[1]    # start never stays up
+    w.kill("pull_mic")
+    for _ in range(80):                                              # ~4 min: all 6 restarts used, then gave up
+        w.step()
+    n_start = w.started.count("pull_mic")
+    assert n_start == 6 and w.sup.st["jobs"]["pull_mic"].get("gave_up"), n_start
+    lines0 = len((A.LOG_DIR / "supervisor.log").read_text().splitlines())
+    acts = []
+    for _ in range(600):                                             # 600 ticks x 0.25 s... use 3 s steps = 30 min of ticks
+        o = w.step()
+        acts += [a["action"] for a in o["actions"] if a.get("job") == "pull_mic"]
+    new = (A.LOG_DIR / "supervisor.log").read_text().splitlines()[lines0:]
+    gave_lines = [l for l in new if "pull_mic" in l]
+    # 30 min = ~3 retry windows; each retry is 1 start + 1 gave-up retry line, never one line per tick
+    assert len(gave_lines) <= 10, (len(gave_lines), gave_lines[:6])
+    assert 2 <= w.started.count("pull_mic") - n_start <= 4, w.started.count("pull_mic") - n_start
+    assert "gave_up" not in acts or acts.count("gave_up") <= 0, acts.count("gave_up")
+    assert sum(1 for a in w.active_alerts() if "pull_mic" in a) == 1
+
+
+def test_gave_up_cleared_when_job_healthy_again():
+    w = World("gave_up_clear")
+    run_healthy(w)
+    w.sup.starter = lambda name: (w.started.append(name), None)[1]
+    w.kill("pull_mic")
+    for _ in range(80):
+        w.step()
+    assert w.sup.st["jobs"]["pull_mic"].get("gave_up")
+    w.spawn("pull_mic")                         # someone brought it back
+    for _ in range(12):
+        w.step()
+    assert not w.sup.st["jobs"]["pull_mic"].get("gave_up"), w.sup.st["jobs"]["pull_mic"]
+
+
+def test_gave_up_asr_cleared_when_upstream_starts_flowing():
+    w = World("gave_up_up")
+    run_healthy(w)
+    w.sup.starter = lambda name: (w.started.append(name), None)[1]
+    w.kill("asr_mic")
+    for _ in range(80):
+        w.step()
+    js = w.sup.st["jobs"]["asr_mic"]
+    assert js.get("gave_up"), js
+    # upstream stops, then starts flowing again after we gave up
+    for _ in range(5):
+        w.step(flow=())
+    for _ in range(4):
+        w.step()
+    assert not w.sup.st["jobs"]["asr_mic"].get("gave_up") or w.started.count("asr_mic") > 6, w.sup.st["jobs"]["asr_mic"]
+
+
+def test_supervisor_restart_does_not_resolve_alerts_without_real_evidence():
+    w = World("restart_hygiene")
+    run_healthy(w)
+    w.kill("asr_mic")
+    w.step()                                       # RED for asr_mic opened, job restarted
+    assert len(w.active_alerts()) == 1
+    # simulate a supervisor restart: in-memory flow history gone, nothing flowing (no call audio), 0 frames
+    w.sup.frames.clear()
+    w.sup.flow_ok_t.clear()
+    w.frames["pc_mic"] = w.frames["pc_speaker"] = 0
+    w.live = False                                 # no call: pulls connected, ASR alive, but NO frames and no words
+    for _ in range(40):                            # 2 min
+        w.step(flow=(), words=False)
+    assert len(w.active_alerts()) == 1 and w.resolved_alerts() == [], (w.active_alerts(), w.resolved_alerts())
+    # real evidence: frames move and fresh words arrive -> resolves after resolve_after_s of it
+    w.live = True
+    for _ in range(12):
+        w.step()
+    assert w.active_alerts() == [] and len(w.resolved_alerts()) == 1, (w.active_alerts(), w.resolved_alerts())
+
+
+def test_pc_feed_alert_not_resolved_by_first_observation_with_zero_frames():
+    w = World("pc_hygiene")
+    run_healthy(w, 20)
+    w.step(dt=3.0, flow=("pc_speaker",))          # mic stall -> RED
+    assert any("pc_mic" in a for a in w.active_alerts()), w.active_alerts()
+    w.sup.frames.clear()
+    w.sup.flow_ok_t.clear()
+    w.frames["pc_mic"] = 0
+    for _ in range(8):                              # restart: mic reports connected, frames 0, no last_frame_t freshness
+        w.now += 3.0
+        w.frames["pc_speaker"] += 150
+        (w.shm / "pc_hosted_pull_status.json").write_text(json.dumps({"t": w.now, "connected": True, "frames": 0,
+                                                                      "host_state": "ready", "reason": "active", "last_frame_t": None}))
+        (w.shm / "pc_hosted_pull_speaker_status.json").write_text(json.dumps({"t": w.now, "connected": True, "frames": w.frames["pc_speaker"],
+                                                                              "host_state": "ready", "reason": "active", "last_frame_t": w.now}))
+        for fn in ("words.jsonl", "words_iris.jsonl"):
+            (w.shm / fn).write_text("{}\n")
+        (w.shm / "beats.json").write_text(json.dumps({"written": w.now, "beats": []}))
+        w.sup.tick(w.now)
+    assert any("pc_mic" in a for a in w.active_alerts()), "resolved without real frames"
 
 
 def test_call_start_grace():

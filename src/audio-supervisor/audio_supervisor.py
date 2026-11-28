@@ -24,6 +24,12 @@ sealed 'start' command (pipe_control.py, ntfy) to the PC helper, with retries, a
 watchdog, an hourly cap, and a check of the box's ntfy message quota. Success is judged by effect (frames resume),
 not by a reply, because the PC's own ntfy replies can be blocked by ntfy's daily cap (HTTP 429).
 
+Interpreters (2026-11-28, Drayden 10:39 AM): the pulls, beats and both recognizers run ONLY from non-dot folders
+audio-enrich/venv-keep and word-asr-stream-box/venv-keep (a box refresh wipes dot-named caches such as .venv). Before any
+start the interpreter is checked by importing the modules the job needs (venv_guard.py); if it is broken the supervisor
+raises a RED alert (audio_venv_<key>), rebuilds it from the pinned requirements in a detached venv_guard process, and does
+not start the job meanwhile. It never falls back to the system python and never counts this as a restart (no loop).
+
 Alerts: every drop and every restart opens a RED alert /workspace/iris/alerts/active/audio_pipe_sup_<stamp>_<job>.json
 (the routine's audio_pipe_*.json glob), a line in alerts.log, and a notice in call_open.txt. It is resolved (moved to
 alerts/resolved/) after resolve_after_s of health. One alert per episode, not one per retry.
@@ -53,7 +59,12 @@ JOBS = HERE.parent
 ENRICH = JOBS / "audio-enrich"
 CORTEX = JOBS / "audio-cortex"
 ASR_DIR = ENRICH / "word-asr-stream-box"
-VENV_PY = ENRICH / ".venv" / "bin" / "python"
+VENV_PY = ENRICH / "venv-keep" / "bin" / "python"          # 2026-11-28: non-dot folder, survives box refreshes
+ASR_PY = ASR_DIR / "venv-keep" / "bin" / "python"
+JOB_VENV = {"pull_mic": "enrich", "pull_speaker": "enrich", "beats": "enrich", "asr_mic": "asr", "asr_speaker": "asr"}
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import venv_guard  # noqa: E402
 TZ = ZoneInfo("America/Phoenix")
 CONFIG_PATH = Path(os.environ.get("AUDIO_SUPERVISOR_CONFIG", "/workspace/iris/config/audio_supervisor.json"))
 STATE_DIR = Path(os.environ.get("AUDIO_SUPERVISOR_STATE", HERE / "state"))
@@ -68,6 +79,7 @@ DEFAULTS = {
     "pc_request_min_interval_s": 60.0, "pc_request_max_per_hour": 10, "pc_request_retries": 3, "ntfy_quota_reserve": 20,
     "restart_idle_jobs": True, "alerts_dir": "/workspace/iris/alerts", "shm": "/dev/shm/iris-audio",
     "token_path": str(ENRICH / "secrets" / "features_token.txt"),
+    "gave_up_retry_s": 600.0, "venv_recheck_s": 300.0, "venv_rebuild_retry_s": 600.0, "alert_rewrite_min_s": 30.0,
 }
 GUEST_FILES = [ENRICH / "GUEST_HERE", ENRICH / "state" / "GUEST_HERE", ENRICH / "pc" / "GUEST_HERE",
               Path("/workspace/iris/jobs/audio-features/GUEST_HERE"), Path("/dev/shm/iris-audio/GUEST_HERE")]
@@ -218,8 +230,8 @@ def _popen(argv, cwd, logf, env_extra=None):
 # ---------------------------------------------------------------- job specs
 def job_specs(cfg):
     shm = Path(cfg["shm"])
-    py = str(VENV_PY if VENV_PY.is_file() else sys.executable)
-    asr_py = str(ASR_DIR / ".venv" / "bin" / "python")
+    py = str(VENV_PY)            # never falls back to the system python; Supervisor.venv_gate() blocks a broken one
+    asr_py = str(ASR_PY)
 
     def asr(port, words, logname):
         return {"argv": [asr_py, "-u", "stream_box.py", "--live-pcm", "--fan-host", "127.0.0.1", "--fan-port", str(port),
@@ -261,7 +273,7 @@ def job_specs(cfg):
 # ---------------------------------------------------------------- the supervisor
 class Supervisor:
     def __init__(self, cfg=None, procs_fn=None, starter=None, stopper=None, publisher=None, call_fn=None,
-                 probe_fn=None, quota_fn=None, clock=None, sleep=None):
+                 probe_fn=None, quota_fn=None, clock=None, sleep=None, venv_check_fn=None, venv_rebuild_fn=None):
         self.cfg = cfg or load_config()
         self.specs = job_specs(self.cfg)
         self.procs_fn = procs_fn or scan_procs
@@ -279,6 +291,10 @@ class Supervisor:
         self.st.setdefault("pc", {})
         self.st.setdefault("pc_requests", [])
         self.frames = {}                       # feed -> (frames, ts of last change)
+        self.flow_ok_t = {}                    # feed -> last time frames were REALLY seen moving (not just first observed)
+        self.venv_check_fn = venv_check_fn or venv_guard.check
+        self.venv_rebuild_fn = venv_rebuild_fn or self._venv_rebuild_real
+        self.venv = {}                         # key -> {ok, detail, at, building_since, rebuild_at, handle}
         self.call_since = None
         self._wd_cfg = None
 
@@ -364,8 +380,7 @@ class Supervisor:
                 return False, f"hung: status file not updated for {age:.0f}s" if age else "hung: no status file", pids
             return True, "ok", pids
         if "words" in spec:
-            up = self.frames.get(self.specs[spec["upstream"]]["feeds"])
-            flowing = up is not None and now - up[1] < 8.0
+            flowing = self.upstream_flowing(spec["upstream"], now)
             if not flowing or in_grace:
                 return None, "upstream not flowing" if not flowing else "starting", pids
             age = mtime_age(spec["words"], now)
@@ -374,10 +389,11 @@ class Supervisor:
                 since_flow = now - float(self.st.get("flow_since", {}).get(spec["upstream"], now))
                 if since_flow > float(self.cfg["words_stall_s"]):
                     return False, f"hung: {Path(spec['words']).name} not written for {age:.0f}s while audio frames flow", pids
+            if age is None or age > float(self.cfg["words_stall_s"]):
+                return None, "awaiting words", pids       # frames flow but no fresh words yet: not judged, never "healthy"
             return True, "ok", pids
         if "beats" in spec:
-            up = self.frames.get("pc_mic")
-            if up is None or now - up[1] >= 8.0 or in_grace:
+            if not self.upstream_flowing("pull_mic", now) or in_grace:
                 return None, "upstream not flowing", pids
             b = read_json(spec["beats"]) or {}
             age = now - float(b.get("written") or 0)
@@ -385,8 +401,30 @@ class Supervisor:
                 since_flow = now - float(self.st.get("flow_since", {}).get("pull_mic", now))
                 if since_flow > float(self.cfg["beats_stale_s"]) and not b.get("paused"):
                     return False, f"hung: beats.json not written for {age:.0f}s while audio frames flow", pids
+                if not b.get("paused"):
+                    return None, "awaiting beats", pids
             return True, "ok", pids
         return True, "ok", pids
+
+    def upstream_flowing(self, pull_name, now):
+        """True only if frames were really seen moving in the last 8 s (see feed_state)."""
+        feed = self.specs[pull_name]["feeds"]
+        return now - self.flow_ok_t.get(feed, -1e9) < 8.0
+
+    def resolve_evidence(self, name, now):
+        """Real evidence that a job works, required before an alert about it may be resolved."""
+        spec = self.specs[name]
+        if "status" in spec:                                  # pulls: connected with a fresh status file
+            s = read_json(spec["status"]) or {}
+            age = now - float(s.get("t") or 0) if s.get("t") else None
+            return bool(s.get("connected")) and age is not None and age <= float(self.cfg["pull_status_stale_s"])
+        if "words" in spec:                                   # recognizers: frames moving AND fresh words
+            age = mtime_age(spec["words"], now)
+            return self.upstream_flowing(spec["upstream"], now) and age is not None and age <= float(self.cfg["words_stall_s"])
+        if "beats" in spec:
+            b = read_json(spec["beats"]) or {}
+            return self.upstream_flowing("pull_mic", now) and (now - float(b.get("written") or 0)) <= float(self.cfg["beats_stale_s"])
+        return True                                           # watchdog: process present is the evidence
 
     # ---- PC feed view (read from outside)
     def feed_state(self, feed, now):
@@ -400,10 +438,16 @@ class Supervisor:
             last_frame_t = float(last_frame_t) if last_frame_t else None
         except (TypeError, ValueError):
             last_frame_t = None
+        changed = prev is not None and fr != prev[0]
         if prev is None or fr != prev[0]:
             if prev is None or now - prev[1] >= 8.0:
                 fs[name] = now                      # flow (re)started now
             self.frames[feed] = (fr, now)
+        # Real flow evidence (2026-11-28, alert hygiene): frames were seen to MOVE, or the pull reports a fresh
+        # last_frame_t with frames > 0. The first observation after a supervisor restart is NOT evidence; it used to
+        # look like "flowing" and auto-resolved the 00:51 ASR REDs at 10:06 with 0 frames.
+        if changed or (last_frame_t and fr > 0 and now - last_frame_t < 2.0):
+            self.flow_ok_t[feed] = now
         # Prefer last_frame_t (flushed every 0.1 s). Frame-count only updates visibly on each status
         # write; without last_frame_t a 0.2 s stall would false-trigger on the old 1 s write cadence,
         # so the limit then falls back to at least 8 s.
@@ -415,8 +459,87 @@ class Supervisor:
             fine = False
         paused = str(s.get("reason") or "").startswith("paused") or bool((s.get("fanout") or {}).get("paused"))
         return {"connected": bool(s.get("connected")), "frames": fr, "stalled_s": round(stalled, 3),
+                "flow_age": round(now - self.flow_ok_t.get(feed, -1e9), 3),
                 "host_state": s.get("host_state"), "reason": s.get("reason"), "paused": paused,
                 "last_frame_t": last_frame_t, "fine_timestamp": fine}
+
+    # ---- interpreters (venv-keep): check, alert, rebuild; never fall back to system python
+    def _venv_rebuild_real(self, key):
+        """Detached rebuild (pip can take minutes; the supervisor loop must not block). Returns a handle with poll()."""
+        logf = open(LOG_DIR / f"venv_rebuild_{key}.log", "a", encoding="utf-8")
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        h = subprocess.Popen(["/usr/bin/python3", "-B", str(HERE / "venv_guard.py"), "ensure", key], cwd=str(HERE),
+                             stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        logf.close()
+        return h
+
+    def venv_status(self, key, now, force=False):
+        """Cached interpreter check. Returns the state dict (ok, detail, building)."""
+        v = self.venv.setdefault(key, {"ok": None, "detail": "unchecked", "at": 0.0})
+        h = v.get("handle")
+        if h is not None:
+            if h.poll() is None:
+                v["building"] = True
+                return v
+            v["handle"] = None
+            v["building"] = False
+            force = True                       # builder exited: look at the result
+        stale = now - float(v.get("at") or 0) >= float(self.cfg["venv_recheck_s"])
+        if v["ok"] is False and not v.get("building"):
+            stale = True                       # a broken interpreter is re-checked on every ask (cheap: file missing)
+        if force or stale or v["ok"] is None:
+            ok, detail = self.venv_check_fn(key)
+            v.update(ok=bool(ok), detail=detail, at=now)
+            ep = self.st.get("episodes", {}).get(f"venv_{key}")
+            if ok:
+                v["alerted"] = False
+                if ep:
+                    self._resolve(f"venv_{key}", now, "interpreter imports its modules again (real import check)")
+        return v
+
+    def venv_gate(self, name, now):
+        """None when the job's interpreter is fine; otherwise an action dict and the job is NOT started.
+        Not counted as a restart, so there is no start loop; one RED alert and one log line per episode."""
+        key = JOB_VENV.get(name)
+        if not key:
+            return None
+        v = self.venv_status(key, now)
+        if v["ok"]:
+            return None
+        if v.get("building"):
+            return {"job": name, "action": "venv_rebuilding", "venv": key, "quiet": True}
+        last = float(v.get("rebuild_at") or 0)
+        retry = float(self.cfg["venv_rebuild_retry_s"])
+        py = venv_guard.py_path(key)
+        if not v.get("alerted"):
+            self.open_alert(f"venv_{key}", "audio_venv_broken",
+                            f"{key} interpreter {py} is broken ({v['detail']}); rebuilding from pinned requirements; "
+                            f"jobs that need it are not started and the system python is never used instead", now,
+                            {"call_live": bool(self.call_since)})
+            v["alerted"] = True
+            log(f"venv {key} broken ({v['detail']}); alert raised", now)
+        if not self.cfg.get("enabled", True):
+            return {"job": name, "action": "venv_broken_observe_only", "venv": key, "quiet": True}
+        if now - last >= retry:
+            v["rebuild_at"] = now
+            try:
+                v["handle"] = self.venv_rebuild_fn(key)
+                v["building"] = True
+                log(f"venv {key}: rebuild started (venv_guard ensure {key})", now)
+            except Exception as e:          # noqa: BLE001 - report, never loop
+                log(f"venv {key}: could not start rebuild: {type(e).__name__}: {e}", now)
+        return {"job": name, "action": "venv_unavailable", "venv": key, "detail": v["detail"], "quiet": True}
+
+    def venv_maintenance(self, now, force=False):
+        """Startup and periodic (idle only) interpreter check, so a wiped venv is rebuilt before a job needs it."""
+        last = float(self.st.get("venv_checked_at") or 0)
+        if not force and now - last < float(self.cfg["venv_recheck_s"]):
+            return
+        self.st["venv_checked_at"] = now
+        for key in venv_guard.SPECS:
+            v = self.venv_status(key, now, force=True)
+            if not v["ok"] and not v.get("building"):
+                self.venv_gate(next(n for n, k in JOB_VENV.items() if k == key), now)
 
     # ---- starting jobs
     def _start_real(self, name):
@@ -438,10 +561,22 @@ class Supervisor:
         for f in self.specs[name].get("stop_files", []):
             if Path(f).exists():
                 return {"action": "held_by_stop_file", "file": str(f)}
+        gate = self.venv_gate(name, now)
+        if gate:
+            return gate
+        retry_attempt = False
+        if js.get("gave_up"):
+            wait = float(self.cfg["gave_up_retry_s"])
+            since = now - float(js.get("gave_up_at") or 0)
+            if since < wait:                      # quiet: one log line was written when it gave up
+                return {"action": "gave_up_wait", "retry_in_s": round(wait - since, 1), "quiet": True}
+            js["restarts"], js["backoff_step"] = [], 0       # 10 min passed: exactly one more attempt
+            retry_attempt = True
+            log(f"{name}: gave-up retry (every {wait:.0f}s)", now)
         hist = [t for t in js.get("restarts", []) if now - t < 600]
         js["restarts"] = hist
         if len(hist) >= int(self.cfg["max_restarts_per_10min"]):
-            js["gave_up"] = True
+            js["gave_up"], js["gave_up_at"] = True, now
             return {"action": "gave_up", "restarts_10min": len(hist)}
         backoff = list(self.cfg["backoff_s"])
         step = int(js.get("backoff_step") or 0)
@@ -472,6 +607,8 @@ class Supervisor:
                 self.stopper(new_pid)
                 after = [p for p in after if p != new_pid]
                 return {"action": "duplicate_removed", "pids": after}
+            if retry_attempt:
+                js["gave_up_at"] = now               # still unhealthy -> next try in gave_up_retry_s; healthy clears gave_up
             return {"action": "started" if after else "start_failed", "pids": after, "reason": reason}
         finally:
             try:
@@ -533,6 +670,11 @@ class Supervisor:
     def open_alert(self, key, kind, reason, now, extra=None):
         ep = self.st.setdefault("episodes", {})
         if key in ep:
+            e = ep[key]
+            if (e.get("last_reason") == reason and now - float(e.get("last_write") or 0) < float(self.cfg["alert_rewrite_min_s"])):
+                e["healthy_since"] = None
+                return e["path"]                   # same reason, written moments ago: no per-tick rewrite (gave_up spam)
+            e["last_reason"], e["last_write"] = reason, now
             a = read_json(ep[key]["path"]) or {}
             a.update({"last_update": iso(now), "reason": reason, **(extra or {})})
             a["events"] = (a.get("events") or [])[-20:] + [{"at": iso(now), "note": reason}]
@@ -551,7 +693,7 @@ class Supervisor:
             f.write(json.dumps({"at": iso(now), "event": "RED", "id": a["id"], "path": str(path), "reason": reason}) + "\n")
         with open(notice, "a", encoding="utf-8") as f:
             f.write(f"RED FLAG (audio supervisor) {iso(now)}: {key}: {reason}\nActive alert: {path}\n")
-        ep[key] = {"path": str(path), "opened": now, "healthy_since": None}
+        ep[key] = {"path": str(path), "opened": now, "healthy_since": None, "last_reason": reason, "last_write": now}
         log(f"RED {a['id']}: {reason}", now)
         return str(path)
 
@@ -565,6 +707,15 @@ class Supervisor:
             return None
         if now - e["healthy_since"] < float(self.cfg["resolve_after_s"]):
             return None
+        return self._resolve(key, now, how)
+
+    def _resolve(self, key, now, how):
+        ep = self.st.setdefault("episodes", {})
+        e = ep.get(key)
+        if not e:
+            return None
+        if e.get("healthy_since") is None:
+            e["healthy_since"] = now
         _, resolved, alog, _ = self._paths()
         a = read_json(e["path"]) or {}
         a.update({"active": False, "resolved_at": iso(now), "resolved_unix": now,
@@ -598,6 +749,9 @@ class Supervisor:
             out["paused"] = "GUEST_HERE"
             self._save(out)
             return out
+        if not live or not getattr(self, "_venv_started", False):
+            self._venv_started = True
+            self.venv_maintenance(now)               # startup check, then every venv_recheck_s while idle
         procs = self.procs_fn()
         feeds = {f: self.feed_state(f, now) for f, pull in (("pc_mic", "pull_mic"), ("pc_speaker", "pull_speaker"))
                  if pull in self.specs}
@@ -608,7 +762,17 @@ class Supervisor:
             if ok:
                 if js.get("backoff_step") and now - float(js.get("last_attempt") or 0) > float(self.cfg["backoff_reset_after_s"]):
                     js["backoff_step"] = 0
-                self.healthy(name, now, "job healthy again")
+                if js.get("gave_up") and self.resolve_evidence(name, now):
+                    js.pop("gave_up", None)
+                    js.pop("gave_up_at", None)
+                    js["restarts"], js["backoff_step"] = [], 0
+                    log(f"{name}: healthy again; gave-up state cleared", now)
+                if self.resolve_evidence(name, now):
+                    self.healthy(name, now, "job healthy again")      # an alert may only resolve on real evidence
+                else:
+                    e = self.st.get("episodes", {}).get(name)
+                    if e:
+                        e["healthy_since"] = None
                 continue
             if ok is None:
                 continue
@@ -623,15 +787,31 @@ class Supervisor:
             if not self.cfg.get("enabled", True):
                 out["actions"].append({"job": name, "action": "observe_only"})
                 continue
+            up = self.specs[name].get("upstream")
+            if js.get("gave_up") and up and self.upstream_flowing(up, now) \
+                    and float(self.st.get("flow_since", {}).get(up) or 0) > float(js.get("gave_up_at") or 0):
+                js.pop("gave_up", None)              # upstream (re)started flowing after we gave up: try again now
+                js.pop("gave_up_at", None)
+                js["restarts"], js["backoff_step"] = [], 0
+                log(f"{name}: upstream {up} flowing again; gave-up state cleared, restarting", now)
             r = self.restart(name, reason, procs, now, kill_pids=pids if hung else ())
-            out["actions"].append({"job": name, **r})
+            if not r.get("quiet"):
+                out["actions"].append({"job": name, **r})
+            else:
+                out["actions"].append({"job": name, "action": r["action"], "quiet": True})
+            if r["action"] == "gave_up":
+                msg = (f"{name} {reason}; supervisor gave up after {r.get('restarts_10min')} restarts in 10 min and will retry "
+                       f"every {float(self.cfg['gave_up_retry_s']):.0f}s (cleared automatically when upstream flows or it recovers)")
+                log(f"{name}: GAVE UP ({reason}); retry every {float(self.cfg['gave_up_retry_s']):.0f}s", now)
+                self.open_alert(name, "audio_job_gave_up", msg, now, {"call_live": bool(live)})
             if r["action"] in ("started", "start_failed", "gave_up", "kill_failed", "duplicate_removed"):
-                log(f"{name}: {reason} -> {r['action']} {r.get('pids', '')}", now)
+                if r["action"] != "gave_up":
+                    log(f"{name}: {reason} -> {r['action']} {r.get('pids', '')}", now)
                 if not live and r["action"] == "started":
                     with open(self._paths()[2], "a", encoding="utf-8") as f:
                         f.write(json.dumps({"at": iso(now), "event": "INFO", "id": f"sup_idle_restart_{name}",
                                             "reason": f"{name} {reason}; restarted with no call live"}) + "\n")
-                if r["action"] in ("start_failed", "gave_up", "kill_failed") and live:
+                if r["action"] in ("start_failed", "kill_failed") and live:
                     self.open_alert(name, "audio_job_drop", f"{name} {reason}; restart {r['action']}", now)
         # PC side: only during a live call, after the call-start grace or once the feed has flowed this call
         for feed, fs in feeds.items():
@@ -644,6 +824,9 @@ class Supervisor:
             if not fs.get("fine_timestamp"):
                 stall_limit = max(stall_limit, 8.0)   # 1 s status cadence: do not use the tight per-feed timeout
             if fs["stalled_s"] < stall_limit:
+                # Real evidence only: frames seen moving, not a first observation with 0 frames after a supervisor restart.
+                if fs["flow_age"] > max(2.0 if fs.get("fine_timestamp") else 8.0, stall_limit):
+                    continue
                 pst["flowed_this_call"] = self.call_since
                 pst["stall_hits"] = 0
                 # Keep recycled_at so a 0.2 s hitch after a successful resume cannot

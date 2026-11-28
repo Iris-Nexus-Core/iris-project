@@ -40,5 +40,10 @@
     "pc_mic": 3.0,
     "pc_speaker": 0.2
   },
-  "_mic_stall_note": "2026-11-28 10:05 AM MST, Drayden approved relaxing the mic-path stall only. The mic Cloudflare tunnel spikes up to 1.26 s (5/185 probes >0.5 s; PC host local max 66 ms; speaker tunnel max 0.47 s). pc_stall_s_by_feed.pc_mic = 3.0 s (above that spike with margin). pc_stall_s and pc_stall_s_by_feed.pc_speaker stay 0.2 s. Two-poll confirmation and 60 s cooldown kept. A stall already >= max(1.0, 2 x the feed's limit) still fires on the first poll."
+  "_mic_stall_note": "2026-11-28 10:05 AM MST, Drayden approved relaxing the mic-path stall only. The mic Cloudflare tunnel spikes up to 1.26 s (5/185 probes >0.5 s; PC host local max 66 ms; speaker tunnel max 0.47 s). pc_stall_s_by_feed.pc_mic = 3.0 s (above that spike with margin). pc_stall_s and pc_stall_s_by_feed.pc_speaker stay 0.2 s. Two-poll confirmation and 60 s cooldown kept. A stall already >= max(1.0, 2 x the feed's limit) still fires on the first poll.",
+  "gave_up_retry_s": 600.0,
+  "venv_recheck_s": 300.0,
+  "venv_rebuild_retry_s": 600.0,
+  "alert_rewrite_min_s": 30.0,
+  "_hardening_note": "2026-11-28 10:47 AM MST (Drayden 10:39 AM): interpreters live in non-dot venv-keep folders and are import-checked and rebuilt by venv_guard (venv_recheck_s 300 s while idle, at startup, and before any job start); a gave-up job logs once and retries every gave_up_retry_s (600 s), cleared when it recovers or its upstream starts flowing; an alert is only resolved on real evidence (frames seen moving, fresh words/beats, connected pull); same-reason alert rewrites are limited to every alert_rewrite_min_s."
 }
