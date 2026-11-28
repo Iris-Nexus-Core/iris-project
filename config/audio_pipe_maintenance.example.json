@@ -22,8 +22,8 @@
   "enforced_in": {
     "reconnect_reset_seconds": "jobs/audio-enrich/audio_receiver.py (main loop: back = 2.0 after a session with packets)",
     "reconnect_backoff_max_seconds": "jobs/audio-enrich/audio_receiver.py (back = min(60.0, back * 2))",
-    "keepalive_ping_interval_seconds": "jobs/audio-enrich/audio_receiver.py and jobs/audio-enrich/pc/doors.py (ping_interval=20)",
-    "keepalive_ping_timeout_seconds": "jobs/audio-enrich/audio_receiver.py and jobs/audio-enrich/pc/doors.py (ping_timeout=60)",
+    "keepalive_ping_interval_seconds": "jobs/audio-enrich/audio_receiver.py and jobs/audio-enrich/pc/doors.py (ping_interval=20); jobs/audio-cortex/browser_ingest.py (PING_KW) for the staged browser source",
+    "keepalive_ping_timeout_seconds": "jobs/audio-enrich/audio_receiver.py and jobs/audio-enrich/pc/doors.py (ping_timeout=60); jobs/audio-cortex/browser_ingest.py (PING_KW) for the staged browser source",
     "pc_start_seconds": "jobs/audio-enrich/pipe_watchdog.py (tick; reads this file)",
     "red_seconds": "jobs/audio-enrich/pipe_watchdog.py (tick; reads this file)",
     "start_resend_min_interval_seconds": "jobs/audio-enrich/pipe_watchdog.py (send_start; reads this file)"
@@ -77,6 +77,27 @@
       "owner": "Drayden (routine 'audio-pipe-red-flag-alert')",
       "location": "Grok Bot routines; reads /workspace/iris/alerts/status.json only",
       "state": "owned by Drayden; not changed by this system"
+    },
+    {
+      "id": "browser_ingest",
+      "role": "Box-side ingest for the browser capture page: serves the page, authenticates it with an expiring sealed ticket, accepts int16 16 kHz mono frames ONLY while the source selector says browser and Guest is not here, keeps a 30 s memory-only ring, and (only if route_to_recognizer) publishes the same fan-out format on the sibling port 18796, never on 18795.",
+      "owner": "browser_ingest.py (box)",
+      "location": "/workspace/iris/jobs/audio-cortex/browser_ingest.py (run with the audio-enrich venv: .venv/bin/python -B browser_ingest.py run); config /workspace/iris/config/audio_cortex.json",
+      "state": "STAGED, NOT RUNNING. Selector active_source is pc_pipe and browser_capture.enabled is false. Added 2026-11-27 about 6:00 PM MST. Not an extra recovery path for the PC pipe."
+    },
+    {
+      "id": "browser_capture_page",
+      "role": "The thin capture page in Drayden's browser (web/). Owns its own reconnect to the ingest (1 s doubling to 10 s; stops for good on unauthorized or replaced), releases the microphone whenever the box says standby or paused.",
+      "owner": "web/uplink.js and web/main.js (browser)",
+      "location": "served by browser_ingest.py; source /workspace/iris/jobs/audio-cortex/web/",
+      "state": "staged; opened by hand only"
+    },
+    {
+      "id": "cortex_tunnel",
+      "role": "Publish the browser ingest's local port at a box-side public HTTPS address (cloudflared quick tunnel). Box-side only: nothing runs on Drayden's PC for this source.",
+      "owner": "cortex_tunnel.py (box)",
+      "location": "/workspace/iris/jobs/audio-cortex/cortex_tunnel.py; binary /workspace/audio-cortex-tools/cloudflared",
+      "state": "BLOCKED 2026-11-27: the box egress policy refuses Cloudflare's tunnel edge, so no public address can be reached. Staged for when that changes."
     }
   ],
   "recovery_actions": {
@@ -175,6 +196,44 @@
         "receiver",
         "pc_sender"
       ]
+    },
+    "reconnect_browser_page_to_ingest": {
+      "owner": "browser_capture_page",
+      "how": "FrameUplink in web/uplink.js: 1 s, 2 s, 4 s ... max 10 s; reset after a link that stayed up 5 s; no retry after 4401 or 4410",
+      "not_owned_by": [
+        "browser_ingest",
+        "watchdog",
+        "receiver",
+        "cortex_tunnel"
+      ]
+    },
+    "publish_browser_ingest_address": {
+      "owner": "cortex_tunnel",
+      "how": "cortex_tunnel.py start/stop/status; reports failure unless the tunnel's edge connection is registered",
+      "not_owned_by": [
+        "browser_ingest",
+        "browser_capture_page",
+        "pc_helper"
+      ]
+    },
+    "restart_browser_ingest_process": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart exists, on purpose; the source is staged and optional",
+      "not_owned_by": [
+        "watchdog",
+        "browser_ingest",
+        "receiver",
+        "pc_helper"
+      ]
+    },
+    "select_active_audio_source": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "config/audio_cortex.json active_source via SourceSelector.set_active; exactly one of pc_pipe, browser, owned_app; flipping it never restarts the recognizer",
+      "not_owned_by": [
+        "watchdog",
+        "receiver",
+        "browser_ingest"
+      ]
     }
   },
   "overlap_audit": {
@@ -231,5 +290,11 @@
     "reads": "/workspace/iris/alerts/status.json",
     "condition": "active_red == true",
     "note": "Unchanged by the maintenance merge. status.json keys are untouched."
+  },
+  "audio_cortex": {
+    "_doc": "Pointer only. The staged browser capture source is registered above (components browser_ingest, browser_capture_page, cortex_tunnel; four recovery actions). It adds no recovery logic to the PC pipe. The watchdog still watches the PC pipe only: before active_source is ever set to browser, the watchdog must learn that PC-pipe silence is expected, or it will raise RED.",
+    "config": "/workspace/iris/config/audio_cortex.json",
+    "doc": "/workspace/iris/ai-memory/topics/Audio_Cortex_Browser_Capture.md",
+    "added": "2026-11-27 about 6:00 PM MST, voice call 7af6abd8"
   }
 }
