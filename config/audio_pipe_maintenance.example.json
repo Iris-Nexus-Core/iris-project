@@ -34,21 +34,21 @@
       "role": "Capture the mic (WASAPI shared mode), send 16 kHz mono int16 PCM in 20 ms chunks through the token-protected door and its cloudflared quick tunnel; retry the tunnel with backoff and restart cloudflared if it dies.",
       "owner": "audio_features_pc.py (PC)",
       "location": "C:\\Users\\<PC_USER>\\GrokBot-CallCapture\\audio-features\\audio_features_pc.py --raw --tunnel (launched by start_features.bat); box staging copy: /workspace/iris/jobs/audio-enrich/pc/",
-      "state": "on the PC; PC offline at time of writing"
+      "state": "RETIRED 2026-11-27 7:05 PM MST (browser capture page is the sole source); code kept for rollback"
     },
     {
       "id": "pc_door",
       "role": "Token-protected WebSocket door on 127.0.0.1:8768 carried by the tunnel. Keepalive 20/60 (staged copy only).",
       "owner": "doors.py (PC)",
       "location": "pc/doors.py (staged; the PC still has the older keepalive until the next PC copy)",
-      "state": "staged, not deployed"
+      "state": "RETIRED 2026-11-27 7:05 PM MST (browser capture page is the sole source); code kept for rollback"
     },
     {
       "id": "pc_helper",
       "role": "Always-on helper that listens for sealed start/status commands and launches start_features.bat if no sender is running. Also owns local sender-process restart: if audio_features_pc.py dies while no STOP file and no Guest pause are set, it restarts the sender without waiting for a box command. That is the fix for the 2026-11-27 4:52 PM silent death.",
       "owner": "pipe_helper.py (PC)",
-      "location": "pc/pipe_helper.py, pc/start_pipe_helper.bat, pc/install_pipe_helper.ps1, pc/INSTALL_PIPE_HELPER.md",
-      "state": "installed 2026-11-27 5:29 PM MST (task IrisAudioPipeHelper); pid-query fix copied at 5:33 PM; running after 5:34:33 PM restart"
+      "location": "pc/pipe_helper.py, pc/start_pipe_helper.bat, pc/install_pipe_helper.ps1, pc/INSTALL_PIPE_HELPER.md; pc/cortex_duties.py",
+      "state": "running; 2026-11-27 ~7:12 PM MST: sender supervision OFF, now runs cortex_duties.py (keeps pc_host.py + 8790 tunnel alive, opens the capture page at call start via sealed start, relaunches on link drop, call_end ends the watch). Same IrisAudioPipeHelper task."
     },
     {
       "id": "receiver",
@@ -450,6 +450,7 @@
       "protocol_notes": "/workspace/iris/jobs/audio-cortex/owned-apps/PROTOCOL_ASSUMPTIONS.md",
       "added": "2026-11-27 about 6:01 PM MST, voice call 7af6abd8"
     },
-    "pc_hosted": "Added 2026-11-27 about 7:00 PM MST. The box-publishes-through-tunnel plan is dead (box egress blocks Cloudflare's edge). The PC hosts; the box pulls. See ai-memory/topics/Audio_Cortex_Browser_Capture.md section 11."
+    "pc_hosted": "Added 2026-11-27 about 7:00 PM MST. The box-publishes-through-tunnel plan is dead (box egress blocks Cloudflare's edge). The PC hosts; the box pulls. See ai-memory/topics/Audio_Cortex_Browser_Capture.md section 11.",
+    "sole_source": "pc_hosted_pull since 2026-11-27 7:05 PM MST; see ai-memory/topics/Audio_Cortex_Browser_Capture.md section 12 and Audio_Call_Start_Checklist.md"
   }
 }
