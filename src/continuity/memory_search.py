@@ -1566,8 +1566,25 @@ def main(argv=None) -> int:
                 slim[-1]["date"] = str(h["date"])
         print(json.dumps(slim, ensure_ascii=False, indent=2, default=str))
         return 0
-    sys.stdout.write(format_hits(hits))
+    sys.stdout.write(hot_cache_first(" ".join(a.q)) + format_hits(hits))
     return 0
+
+
+def hot_cache_first(q: str, n: int = 5) -> str:
+    """Recall-first (2026-11-28): full verbatim call transcripts from the hot cache come BEFORE the summary/index hits.
+    Never raises; returns '' when the cache is missing or has no hit."""
+    try:
+        import subprocess
+        hc = PROJECT_ROOT / "hot_cache" / "hot_cache.py"
+        if not hc.is_file():
+            return ""
+        cp = subprocess.run([sys.executable, str(hc), "recall", "-n", str(n), *q.split()], capture_output=True, text=True, timeout=20)
+        if not cp.stdout.strip():
+            return ""
+        return ("== HOT CACHE: full transcripts, verbatim (searched first; exact search: hot_cache/hc find <words>; "
+                "context: hot_cache/hc show <id> -g <regex>) ==\n" + cp.stdout + "== index/summary hits ==\n")
+    except Exception:
+        return ""
 
 
 if __name__ == "__main__":

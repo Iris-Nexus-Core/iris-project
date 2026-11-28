@@ -1,5 +1,16 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 3:24 PM MST: where_we_are always included in the deterministic packager (re-applied after box replacement; Drayden, call bc8fb9dd)
+
+The 3:12 PM MST packager rule was lost when the box was replaced around 3:07–3:16 PM MST (`levers.py` had reverted to the 00:44 version). Re-applied on this box. The 20-turn rescore stays skipped. No cortex_config change, live flags stay off, audio supervisor and hot cache untouched. The after-processor design doc was not edited.
+
+- **Packager rule.** `jobs/voice-ownership/context_packager/levers.py` (`apply_levers`, `_fit_total_cap`): when `where_we_are` is included, it is always kept in source order (head, up to `WHERE_WE_ARE_RESERVED_TOKENS` = 1,400). The 8,000-token cap still holds. Locked load-time slices (identity_core, GUARDRAILS.md) are never trimmed or dropped. If room is short, `TRIM_FOR_WWA` sections shrink first (`rolling_summary`, `present_shape`, then `pinned`, newest pinned lines kept) so epicenter and recent turns stay whole if possible.
+- **Monitor, no duplicate.** Live-turn flags already go into `logs/shadow_pipeline/shadow_turns.jsonl` (watcher pid 11395, reloads `levers.py` on change). `build_shadow_packet` now calls `build_packet(..., monitor=False)` and folds `cap_report` into that existing monitor dict. A standalone size-only log (`logs/where_we_are_monitor.jsonl`, plus a `FLAG` line in `alerts/alerts.log` if missing / over cap / other items trimmed) is used only on the real `build_packet` path (`monitor=True` or a live call outside the shadow pipeline). No second watcher was started.
+- **Keepalive.** No new daemon. Live-turn monitoring is already covered by `voice_shadow_pipeline` in `jobs/box-keepalive/ensure_daemons.py` (registered 3:18 PM MST). The packager itself is not a long-running process.
+- **Tests.** New tests in `tests/test_levers.py`. Shadow pipeline test `test_small_cap_keeps_where_we_are` updated for the new rule. README load-time section updated.
+- **OneDrive.** `levers.py` and `jobs/voice-ownership/README.md` mirrored to `GrokBot_Backup` and recorded in `onedrive_mirror_ledger.json`, so a later box swap can recover them.
+- **Backup.** `context_packager/levers.py.backup-20261128-1522-pre-wwa-always`, `tests/test_levers.py.backup-20261128-1522-pre-wwa-always`, `tests/test_shadow_pipeline.py.backup-20261128-1522-pre-wwa-always`, `shadow_pipeline/shadow_watcher.py.backup-20261128-1522-pre-wwa-always`, `README.md.backup-20261128-1522-pre-wwa-always`, `CHANGELOG.md.backup-20261128-1522-pre-wwa-always`.
+
 ## 2026-11-28, about 3:13 PM MST: 12-ID cap, required reason codes, and required recent-turn ID (Iris under authority Drayden delegated at 3:07 PM MST)
 
 Shadow/after-processor only. No replay, no rescore, no live-flag change, no deterministic packet-builder edit.
