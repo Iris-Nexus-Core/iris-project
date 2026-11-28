@@ -126,6 +126,27 @@
       "owner": "owned_app_ingest.py (box)",
       "location": "/workspace/iris/jobs/audio-cortex/owned-apps/box/owned_app_ingest.py; config block owned_app_capture in /workspace/iris/config/audio_cortex.json (absent = disabled)",
       "state": "STAGED, NOT RUNNING"
+    },
+    {
+      "id": "pc_capture_host",
+      "role": "PC-hosted capture host: serves the capture page and the ingest WebSocket for the page and the apps on 127.0.0.1:8790, and a ticket-authed /pull endpoint the box dials. Accepts audio only while the box is pulling and says accepting and the PC GUEST_HERE flag is absent. Publishes its public address and a short-lived pull ticket sealed over ntfy every 2 minutes.",
+      "owner": "pc_host.py (PC)",
+      "location": "C:\\Users\\<PC_USER>\\GrokBot-CallCapture\\audio-cortex-host\\ (user-level process, started by hand; nothing persistent); box staging copy /workspace/iris/jobs/audio-cortex/pc_host.py",
+      "state": "RUNNING as a user process since 2026-11-27 6:49 PM MST (python pids 11356 launcher, 14532 listener on 8790); no logon task, no service"
+    },
+    {
+      "id": "pc_host_tunnel",
+      "role": "A NEW cloudflared quick tunnel (user process) that publishes the PC capture host's port 8790. Separate from the AudioPipe service and from the audio door's quick tunnels, which are not touched.",
+      "owner": "cloudflared.exe quick tunnel (PC), started by hand",
+      "location": "C:\\Users\\<PC_USER>\\GrokBot-CallCapture\\audio-cortex-host\\logs\\tunnel.log (cloudflared pid 15292 at start)",
+      "state": "RUNNING since 2026-11-27 6:50 PM MST; the address changes whenever it restarts"
+    },
+    {
+      "id": "pc_hosted_pull",
+      "role": "Box-side pull source: dials out to the PC capture host's /pull over wss, tells it 'accepting' about once a second only while active_source is pc_hosted_pull, enabled and Guest not here, and feeds frames to the cortex behind capture_source. Owns the box-to-PC-host reconnect (2 s, doubling to 30 s).",
+      "owner": "pc_hosted_pull.py (box)",
+      "location": "/workspace/iris/jobs/audio-cortex/pc_hosted_pull.py",
+      "state": "STAGED, NOT RUNNING; pc_hosted_pull.enabled false, active_source pc_pipe. 'probe' verified the handshake at 6:50 PM MST with synthetic frames only."
     }
   ],
   "recovery_actions": {
@@ -325,6 +346,42 @@
         "owned_app_android",
         "pc_helper"
       ]
+    },
+    "reconnect_box_to_pc_host": {
+      "owner": "pc_hosted_pull",
+      "how": "PcHostedPullSource main loop: 2 s after a link that carried frames, doubling to 30 s; address and pull ticket re-read from the sealed hand-off on every attempt",
+      "not_owned_by": [
+        "pc_capture_host",
+        "watchdog",
+        "receiver",
+        "pc_helper"
+      ]
+    },
+    "publish_pc_host_address": {
+      "owner": "pc_capture_host",
+      "how": "pc_host.py posts {url, pull ticket} sealed on ntfy every 2 minutes while the tunnel log shows an address",
+      "not_owned_by": [
+        "pc_hosted_pull",
+        "pc_host_tunnel"
+      ]
+    },
+    "restart_pc_capture_host_process": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart exists, on purpose; stop with pc_host.py stop (STOP file) and start with pc_host.py run",
+      "not_owned_by": [
+        "watchdog",
+        "pc_helper",
+        "pc_hosted_pull"
+      ]
+    },
+    "restart_pc_host_tunnel": {
+      "owner": "manual (Iris on Drayden's instruction)",
+      "how": "no automatic restart; a restart changes the public address, which the host republishes on its next 2-minute post",
+      "not_owned_by": [
+        "watchdog",
+        "pc_helper",
+        "pc_hosted_pull"
+      ]
     }
   },
   "overlap_audit": {
@@ -392,6 +449,7 @@
       "doc": "/workspace/iris/ai-memory/topics/Audio_Cortex_Owned_Apps.md",
       "protocol_notes": "/workspace/iris/jobs/audio-cortex/owned-apps/PROTOCOL_ASSUMPTIONS.md",
       "added": "2026-11-27 about 6:01 PM MST, voice call 7af6abd8"
-    }
+    },
+    "pc_hosted": "Added 2026-11-27 about 7:00 PM MST. The box-publishes-through-tunnel plan is dead (box egress blocks Cloudflare's edge). The PC hosts; the box pulls. See ai-memory/topics/Audio_Cortex_Browser_Capture.md section 11."
   }
 }
