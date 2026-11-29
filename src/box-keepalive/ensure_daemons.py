@@ -11,15 +11,27 @@ Usage:
   ensure_daemons.py ensure   # check and start anything missing (bashrc, manual, tests)
   ensure_daemons.py once     # same, but skip if a check ran in the last 30 s (loop hooks)
   ensure_daemons.py status
+
+voice_shadow_pipeline stale guard (2026-11-28, call 5221603d): if that pid is alive but
+health.json at_unix is older than SHADOW_STALE_S (default 180 s; the watcher writes health
+every 0.5 s live / 2 s idle), raise a RED alert in alerts/ (same JSON shape and alerts.log
+line as an audio-pipe drop, but named shadow_pipeline_stale_* so it does not trip the
+audio-pipe routine or the llama audio_guard), then TERM/KILL the frozen pid and restart
+it through the existing start function. WATCHER_STOP still means do nothing. A 5-minute
+cooldown and a cap of 3 restarts per hour stop a restart storm; the cap raises a flag and
+stops restarting. A fresh health file resolves the flag. No per-turn time limit or memory cap.
 """
 from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 ROOT = next((d for d in HERE.parents if (d / "paths.py").is_file() and (d / "ai-memory").is_dir()), Path("/workspace/iris"))
@@ -355,6 +367,350 @@ def specs(p=None):
     ]
 
 
+
+TZ = ZoneInfo("America/Phoenix")
+
+# Stale-guard defaults (2026-11-28, call 5221603d). The watcher writes health every
+# POLL_S=0.5 s while a call is live and IDLE_POLL_S=2.0 s when idle, so 180 s is a
+# clear margin (2–3 minutes) and will not trip on a slow but finite turn build.
+SHADOW_ALERT_PREFIX = "shadow_pipeline_stale_"
+
+
+def _shadow_cfg():
+    return {
+        "stale_s": float(os.environ.get("BOX_KEEPALIVE_SHADOW_STALE_S", "180")),
+        "cooldown_s": float(os.environ.get("BOX_KEEPALIVE_SHADOW_COOLDOWN_S", "300")),
+        "cap": int(os.environ.get("BOX_KEEPALIVE_SHADOW_RESTART_CAP", "3")),
+        "window_s": float(os.environ.get("BOX_KEEPALIVE_SHADOW_RESTART_WINDOW_S", "3600")),
+        "kill_wait_s": float(os.environ.get("BOX_KEEPALIVE_SHADOW_KILL_WAIT_S", "5")),
+    }
+
+
+def shadow_health_path(p=None):
+    env = os.environ.get("BOX_KEEPALIVE_SHADOW_HEALTH")
+    if env:
+        return Path(env)
+    iris = (p or paths())["iris"]
+    return iris / "jobs" / "voice-ownership" / "logs" / "shadow_pipeline" / "health.json"
+
+
+def alerts_root():
+    return Path(os.environ.get("BOX_KEEPALIVE_ALERTS", str(ROOT / "alerts")))
+
+
+def _iso(ts=None):
+    t = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
+    return t.strftime("%Y-%m-%d %H:%M:%S MST")
+
+
+def _stamp_slug(ts=None):
+    t = datetime.fromtimestamp(ts if ts is not None else time.time(), TZ)
+    return t.strftime("%Y%m%d-%H%M%S")
+
+
+def _atomic_write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _append_alerts_log(event):
+    logp = alerts_root() / "alerts.log"
+    logp.parent.mkdir(parents=True, exist_ok=True)
+    with open(logp, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def read_health_at_unix(path):
+    """Return (at_unix or None, err). err is None, 'missing', or 'unreadable'."""
+    path = Path(path)
+    if not path.is_file():
+        return None, "missing"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, "unreadable"
+    if not isinstance(data, dict):
+        return None, "unreadable"
+    try:
+        at = data.get("at_unix")
+        if at is None:
+            return None, "missing_at_unix"
+        return float(at), None
+    except (TypeError, ValueError):
+        return None, "unreadable"
+
+
+def restart_state_path():
+    return STATE / "shadow_pipeline_restarts.json"
+
+
+def load_restarts():
+    try:
+        data = json.loads(restart_state_path().read_text(encoding="utf-8"))
+        stamps = data.get("restarts") if isinstance(data, dict) else data
+        return [float(t) for t in (stamps or [])]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def save_restarts(stamps):
+    _atomic_write_json(restart_state_path(), {"restarts": list(stamps)})
+
+
+def recent_restarts(now, window_s):
+    return [t for t in load_restarts() if now - t <= window_s]
+
+
+def record_restart(now, window_s):
+    stamps = [t for t in load_restarts() if now - t <= window_s * 2]
+    stamps.append(now)
+    save_restarts(stamps)
+    return stamps
+
+
+def terminate_pid(pid, wait_s=None, kill_fn=None, alive_fn=None, sleep_fn=None):
+    """SIGTERM, then SIGKILL if the pid is still alive after wait_s. Never signals pid <= 1."""
+    kill_fn = kill_fn or os.kill
+    alive_fn = alive_fn or pid_alive
+    sleep_fn = sleep_fn or time.sleep
+    wait_s = _shadow_cfg()["kill_wait_s"] if wait_s is None else wait_s
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return {"term": False, "kill": False, "error": "bad pid"}
+    if pid <= 1:
+        return {"term": False, "kill": False, "error": "refused pid <= 1"}
+    try:
+        kill_fn(pid, signal.SIGTERM)
+    except (OSError, ProcessLookupError) as e:
+        return {"term": False, "kill": False, "error": f"{type(e).__name__}: {e}", "alive": alive_fn(pid)}
+    deadline = time.time() + max(0.0, float(wait_s))
+    while time.time() < deadline:
+        if not alive_fn(pid):
+            return {"term": True, "kill": False, "alive": False}
+        sleep_fn(min(0.2, max(0.0, deadline - time.time())))
+    if not alive_fn(pid):
+        return {"term": True, "kill": False, "alive": False}
+    try:
+        kill_fn(pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        pass
+    # Wait long enough for the pid to leave the table so shadow_watcher.py start
+    # will not see it as "already running" (it checks /proc/<pid>/cmdline).
+    deadline2 = time.time() + 2.0
+    while time.time() < deadline2:
+        if not alive_fn(pid):
+            return {"term": True, "kill": True, "alive": False}
+        sleep_fn(0.1)
+    return {"term": True, "kill": True, "alive": alive_fn(pid)}
+
+
+def list_active_shadow_alerts():
+    active = alerts_root() / "active"
+    if not active.is_dir():
+        return []
+    return sorted(active.glob(SHADOW_ALERT_PREFIX + "*.json"))
+
+
+def raise_shadow_alert(now, pid, stale_s, reason, extra=None):
+    """Open or update a RED alert in the audio-pipe JSON shape, different filename prefix."""
+    root = alerts_root()
+    active = root / "active"
+    active.mkdir(parents=True, exist_ok=True)
+    existing = list_active_shadow_alerts()
+    alert = {
+        "id": None,
+        "severity": "RED",
+        "kind": "shadow_pipeline_stale",
+        "flag": "red-flag-failure",
+        "active": True,
+        "opened_at": _iso(now),
+        "opened_unix": now,
+        "pid": pid,
+        "stale_s": None if stale_s is None else round(float(stale_s), 1),
+        "reason": reason,
+        "resolved_at": None,
+        "duration_s": None,
+        "paths": {"status": str(root / "status.json"), "this": None},
+    }
+    if extra:
+        alert.update(extra)
+    if existing:
+        dest = existing[0]
+        prev = {}
+        try:
+            prev = json.loads(dest.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError, TypeError):
+            prev = {}
+        if prev.get("opened_unix"):
+            alert["opened_at"] = prev.get("opened_at") or alert["opened_at"]
+            alert["opened_unix"] = prev["opened_unix"]
+            alert["id"] = prev.get("id") or dest.stem
+        else:
+            alert["id"] = prev.get("id") or dest.stem
+        alert["last_update"] = _iso(now)
+        alert["paths"]["this"] = str(dest)
+        _atomic_write_json(dest, alert)
+        return dest, alert, False
+    slug = _stamp_slug(now)
+    dest = active / f"{SHADOW_ALERT_PREFIX}{slug}.json"
+    alert["id"] = dest.stem
+    alert["paths"]["this"] = str(dest)
+    _atomic_write_json(dest, alert)
+    _append_alerts_log({"at": _iso(now), "event": "RED", "id": alert["id"], "path": str(dest), "reason": reason})
+    return dest, alert, True
+
+
+def resolve_shadow_alerts(now, how="health.json is fresh again"):
+    """Move any active shadow-pipeline stale flags to resolved/ and log RESOLVED."""
+    moved = []
+    resolved_dir = alerts_root() / "resolved"
+    for path in list_active_shadow_alerts():
+        try:
+            alert = json.loads(path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError, TypeError):
+            alert = {}
+        started = float(alert.get("opened_unix") or now)
+        alert["active"] = False
+        alert["resolved_at"] = _iso(now)
+        alert["resolved_unix"] = now
+        alert["duration_s"] = round(max(0.0, now - started), 1)
+        alert["resolved_how"] = how
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        dest = resolved_dir / path.name
+        _atomic_write_json(dest, alert)
+        try:
+            if path.exists() and path.resolve() != dest.resolve():
+                path.unlink()
+        except OSError:
+            pass
+        _append_alerts_log({
+            "at": _iso(now), "event": "RESOLVED", "id": alert.get("id"),
+            "path": str(dest), "duration_s": alert["duration_s"], "how": how,
+        })
+        moved.append(str(dest))
+    return moved
+
+
+def patch_status_shadow_red():
+    """Best-effort: surface active shadow flags on status.json without setting active_red.
+
+    pipe_watchdog rewrites status.json every ~2 s; a matching hook there keeps the field
+    after that rewrite. This write is so the flag is visible immediately.
+    """
+    root = alerts_root()
+    status_path = root / "status.json"
+    try:
+        doc = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError, TypeError):
+        return
+    flags = []
+    for f in list_active_shadow_alerts():
+        try:
+            a = json.loads(f.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError, TypeError):
+            continue
+        if a.get("active") and a.get("severity") == "RED":
+            flags.append({"path": str(f), "opened_at": a.get("opened_at"), "summary": a.get("reason")})
+    doc["shadow_pipeline_red"] = flags
+    # Never flip active_red: that field drives the audio-pipe routine and the llama guard.
+    try:
+        _atomic_write_json(status_path, doc)
+    except OSError:
+        pass
+
+
+def check_voice_shadow(spec, pid, source):
+    """If the voice shadow watcher is alive but its health file is stale, flag and restart."""
+    now = time.time()
+    cfg = _shadow_cfg()
+    health_path = shadow_health_path()
+    at_unix, err = read_health_at_unix(health_path)
+    if err == "unreadable":
+        log(f"source={source} voice_shadow_pipeline pid {pid} health.json unreadable; leaving it alone this cycle")
+        return {"action": "already", "pid": pid, "health": "unreadable"}
+
+    if at_unix is None:
+        stale_s = None
+        is_stale = True
+        age_note = f"health.json {err or 'missing'}"
+    else:
+        stale_s = now - at_unix
+        is_stale = stale_s > cfg["stale_s"]
+        age_note = f"health age {stale_s:.1f}s (threshold {cfg['stale_s']:.0f}s)"
+
+    if not is_stale:
+        moved = resolve_shadow_alerts(now, how="health.json is fresh again")
+        if moved:
+            patch_status_shadow_red()
+            log(f"source={source} voice_shadow_pipeline health fresh again ({age_note}); resolved {len(moved)} flag(s)")
+        row = {"action": "already", "pid": pid, "health_age_s": None if stale_s is None else round(stale_s, 1)}
+        if moved:
+            row["resolved"] = moved
+        return row
+
+    reason = (
+        f"Voice shadow pipeline watcher pid {pid} is alive but {age_note}. "
+        f"A frozen watcher stays up, so a pid-alive check cannot see it. "
+        f"This is a shadow-pipeline freeze, not an audio-pipe drop."
+    )
+    recents = recent_restarts(now, cfg["window_s"])
+    last = max(recents) if recents else 0.0
+    cooldown_left = (last + cfg["cooldown_s"]) - now if last else 0.0
+
+    if len(recents) >= cfg["cap"]:
+        reason_cap = (
+            reason
+            + f" Already restarted {len(recents)} times in the last {cfg['window_s']:.0f}s "
+            f"(cap {cfg['cap']}); not restarting again."
+        )
+        dest, alert, _new = raise_shadow_alert(now, pid, stale_s, reason_cap, extra={"restart_capped": True})
+        patch_status_shadow_red()
+        log(f"source={source} voice_shadow_pipeline STALE {age_note} pid {pid} restart cap reached; flag {dest}")
+        return {"action": "stale_capped", "pid": pid, "alert_path": str(dest),
+                "health_age_s": None if stale_s is None else round(stale_s, 1)}
+
+    if cooldown_left > 0:
+        dest, alert, _new = raise_shadow_alert(now, pid, stale_s, reason + f" Cooldown {cooldown_left:.0f}s left; not restarting yet.")
+        patch_status_shadow_red()
+        log(f"source={source} voice_shadow_pipeline STALE {age_note} pid {pid} cooldown {cooldown_left:.0f}s; flag {dest}")
+        return {"action": "stale_cooldown", "pid": pid, "alert_path": str(dest),
+                "cooldown_s": round(cooldown_left, 1),
+                "health_age_s": None if stale_s is None else round(stale_s, 1)}
+
+    dest, alert, new_flag = raise_shadow_alert(now, pid, stale_s, reason)
+    patch_status_shadow_red()
+    term = terminate_pid(pid)
+    record_restart(now, cfg["window_s"])
+    log(f"source={source} voice_shadow_pipeline STALE {age_note} pid {pid} flag {dest} terminate {term}")
+    row = {
+        "action": "stale_restarted",
+        "pid": pid,
+        "alert_path": str(dest),
+        "terminated": term,
+        "health_age_s": None if stale_s is None else round(stale_s, 1),
+    }
+    try:
+        r = spec["start"]()
+        time.sleep(0.2)
+        new_pid = running(spec)
+        row["pid"] = new_pid or pid
+        if new_pid:
+            row["action"] = "stale_restarted"
+        else:
+            row["action"] = "stale_start_failed"
+        extra = (getattr(r, "stdout", None) or "").strip().replace("\n", " ")[:200]
+        log(f"source={source} voice_shadow_pipeline {row['action']} pid {row['pid']} {extra}")
+    except Exception as e:  # noqa: BLE001
+        row["action"] = "stale_start_error"
+        log(f"source={source} voice_shadow_pipeline start_error {type(e).__name__}: {str(e)[:160]}")
+    return row
+
+
 def ensure(source="unknown", force=True, service_specs=None):
     STATE.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)
@@ -378,8 +734,11 @@ def ensure(source="unknown", force=True, service_specs=None):
             row["pid"] = pid
             log(f"source={source} {s['name']} skipped (stop file {held.name} present)" + (f" pid {pid}" if pid else ""))
         elif pid:
-            row["action"] = "already"
-            row["pid"] = pid
+            if s["name"] == "voice_shadow_pipeline":
+                row.update(check_voice_shadow(s, pid, source))
+            else:
+                row["action"] = "already"
+                row["pid"] = pid
         else:
             try:
                 r = s["start"]()

@@ -121,6 +121,141 @@ class T(unittest.TestCase):
         self.assertEqual(res["services"][0]["action"], "skipped_stop")
         self.assertTrue((self.d / "epicenter_standard_watch.STOP").exists())
 
+    def _shadow_spec(self, pid=424242, stop=False, started=None):
+        os.environ["BOX_KEEPALIVE_SHADOW_HEALTH"] = str(self.d / "health.json")
+        os.environ["BOX_KEEPALIVE_ALERTS"] = str(self.d / "alerts")
+        os.environ["BOX_KEEPALIVE_SHADOW_STALE_S"] = "180"
+        os.environ["BOX_KEEPALIVE_SHADOW_COOLDOWN_S"] = "300"
+        os.environ["BOX_KEEPALIVE_SHADOW_RESTART_CAP"] = "3"
+        os.environ["BOX_KEEPALIVE_SHADOW_KILL_WAIT_S"] = "0"
+        (self.d / "alerts" / "active").mkdir(parents=True, exist_ok=True)
+        (self.d / "alerts" / "resolved").mkdir(parents=True, exist_ok=True)
+        # A dummy status.json so the best-effort patch has somewhere to write.
+        (self.d / "alerts" / "status.json").write_text('{"active_red": false, "kind": null}\n')
+        s, calls = self.spec("voice_shadow_pipeline", pid=pid, stop=stop, started=started)
+        return s, calls
+
+    def _write_health(self, age_s, pid=424242):
+        import json, time
+        (self.d / "health.json").write_text(json.dumps({
+            "pid": pid, "at": "x", "at_unix": time.time() - age_s, "state": "live",
+        }))
+
+    def test_shadow_stale_fresh_health_no_action(self):
+        s, calls = self._shadow_spec()
+        self._write_health(age_s=5)
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid") as term:
+            res = E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(calls, [])
+        term.assert_not_called()
+        self.assertEqual(res["services"][0]["action"], "already")
+        self.assertEqual(res["services"][0]["pid"], 424242)
+        self.assertEqual(list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json")), [])
+        self.assertFalse((self.d / "alerts" / "alerts.log").exists())
+
+    def test_shadow_stale_live_pid_flags_and_restarts(self):
+        s, calls = self._shadow_spec()
+        self._write_health(age_s=200)
+        term_ret = {"term": True, "kill": False, "alive": False}
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid", return_value=term_ret) as term:
+            res = E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(calls, ["voice_shadow_pipeline"])
+        term.assert_called_once()
+        self.assertEqual(term.call_args[0][0], 424242)
+        row = res["services"][0]
+        self.assertEqual(row["action"], "stale_restarted")
+        flags = list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json"))
+        self.assertEqual(len(flags), 1)
+        alert = json.loads(flags[0].read_text())
+        self.assertEqual(alert["severity"], "RED")
+        self.assertEqual(alert["kind"], "shadow_pipeline_stale")
+        self.assertEqual(alert["flag"], "red-flag-failure")
+        self.assertTrue(alert["active"])
+        self.assertIn("frozen", alert["reason"].lower())
+        log = (self.d / "alerts" / "alerts.log").read_text()
+        self.assertIn('"event": "RED"', log)
+        self.assertIn(alert["id"], log)
+        status = json.loads((self.d / "alerts" / "status.json").read_text())
+        self.assertFalse(status["active_red"])  # must not trip the audio-pipe llama guard
+        self.assertEqual(len(status.get("shadow_pipeline_red") or []), 1)
+        ensure_log = (self.d / "logs" / "ensure.log").read_text()
+        self.assertIn("STALE", ensure_log)
+        self.assertIn("stale_restarted", ensure_log)
+
+    def test_shadow_stale_stop_file_no_action(self):
+        s, calls = self._shadow_spec(stop=True)
+        self._write_health(age_s=200)
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid") as term:
+            res = E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(calls, [])
+        term.assert_not_called()
+        self.assertEqual(res["services"][0]["action"], "skipped_stop")
+        self.assertEqual(list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json")), [])
+        self.assertFalse((self.d / "alerts" / "alerts.log").exists())
+
+    def test_shadow_stale_cooldown_skips_second_restart(self):
+        s, calls = self._shadow_spec()
+        self._write_health(age_s=200)
+        term_ret = {"term": True, "kill": False, "alive": False}
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid", return_value=term_ret) as term:
+            first = E.ensure(source="test", force=True, service_specs=[s])
+            second = E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(calls, ["voice_shadow_pipeline"])  # started once
+        self.assertEqual(term.call_count, 1)
+        self.assertEqual(first["services"][0]["action"], "stale_restarted")
+        self.assertEqual(second["services"][0]["action"], "stale_cooldown")
+        flags = list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json"))
+        self.assertEqual(len(flags), 1)  # updated in place, not a second file
+        # only one RED line (no log storm)
+        reds = [ln for ln in (self.d / "alerts" / "alerts.log").read_text().splitlines() if '"event": "RED"' in ln]
+        self.assertEqual(len(reds), 1)
+
+    def test_shadow_stale_restart_cap_stops_and_flags(self):
+        s, calls = self._shadow_spec()
+        self._write_health(age_s=200)
+        now = time.time()
+        E.save_restarts([now - 3000, now - 2000, now - 1000])
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid") as term:
+            res = E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(calls, [])
+        term.assert_not_called()
+        self.assertEqual(res["services"][0]["action"], "stale_capped")
+        flags = list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json"))
+        self.assertEqual(len(flags), 1)
+        self.assertTrue(json.loads(flags[0].read_text()).get("restart_capped"))
+
+    def test_shadow_stale_resolves_when_health_fresh(self):
+        s, calls = self._shadow_spec()
+        self._write_health(age_s=200)
+        term_ret = {"term": True, "kill": False, "alive": False}
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid", return_value=term_ret):
+            E.ensure(source="test", force=True, service_specs=[s])
+        self.assertEqual(len(list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json"))), 1)
+        self._write_health(age_s=1)
+        with mock.patch.object(E, "running", return_value=424242), \
+             mock.patch.object(E, "terminate_pid") as term:
+            res = E.ensure(source="test", force=True, service_specs=[s])
+        term.assert_not_called()
+        self.assertEqual(res["services"][0]["action"], "already")
+        self.assertEqual(list((self.d / "alerts" / "active").glob("shadow_pipeline_stale_*.json")), [])
+        resolved = list((self.d / "alerts" / "resolved").glob("shadow_pipeline_stale_*.json"))
+        self.assertEqual(len(resolved), 1)
+        alert = json.loads(resolved[0].read_text())
+        self.assertFalse(alert["active"])
+        self.assertEqual(alert["resolved_how"], "health.json is fresh again")
+        log = (self.d / "alerts" / "alerts.log").read_text()
+        self.assertIn('"event": "RESOLVED"', log)
+        status = json.loads((self.d / "alerts" / "status.json").read_text())
+        self.assertEqual(status.get("shadow_pipeline_red"), [])
+        self.assertFalse(status["active_red"])
+
+
 
 
 if __name__ == "__main__":
