@@ -32,3 +32,10 @@ cd /workspace/iris/jobs/voice-ownership && python3 -m unittest -v context_cortex
 context_cortex/run_low.sh context_cortex/runtime/llama-b12823/llama-server -m context_cortex/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf -t 2 -c 12288 --port 18931 -np 1
 python3 context_cortex/replay.py shadow_run
 ```
+
+## Qwen close-out shadow test (2026-11-28, 9:16 PM MST, call 77659293)
+
+Wraps the existing after-processor (Qwen3-4B, 12-pick cap, reason codes, `require_recent`) so it receives the same sources that `context_packager.build_packet` uses, built from a closed call's real turns. It runs beside the code packet; per-turn IDs, reason codes, latency, and a valid/fallback flag are logged to `shadow_logs/qwen_closeout/turns.jsonl`, with a short per-call overlap summary in `shadow_logs/qwen_closeout/summaries/`. Truncated model JSON (the earlier 300-token cap crash) is salvaged when possible, otherwise the turn is a logged fallback.
+
+`shadow_enabled_live` and `use_for_live_packets` stay false. This does not edit `core/closeout.py`. A waiter (`qwen_closeout_shadow.py`, box-keepalive target `qwen_closeout_shadow`) watches `last_call_closed.json` and new SUMMARIES headings, and also accepts `enqueue_closed_call(call_id)` so a later close-out worker can hook it. Qwen starts only when no call is live and audio is not RED, at nice 19 with 2 threads. Stop file: `shadow_logs/qwen_closeout/QWEN_SHADOW_STOP` (never removed by keepalive).
+

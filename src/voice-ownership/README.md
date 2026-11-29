@@ -59,3 +59,11 @@ The packet is two blocks. LOAD-TIME (never trimmed, never dropped, rendered firs
 - Token counts are estimates (4 characters per token), not a real tokenizer.
 - The packager `build()` default token_budget was raised from 3,000 to 8,000 on 2026-11-27 11:09 PM MST (call 36357d6c). The levers packager (`packet_levers.total_cap_tokens`) is also 8,000. config `packager.token_budget` remains 11,000 (set when levers were added so the old packager path would not cut at the ~10,000-token baseline). The original 3,000-token default trimmed IDENTITY_CORE; that behaviour is historical.
 - The hosted Grok Bot app adds its own instructions; packaging cannot remove them on the window route. Only the API route gives Iris the whole context.
+
+## Packet profile v2 (2026-11-28, about 10:20 PM MST, call 77659293 load-in redesign)
+SHADOW ONLY: transport is `mock`, so this packet never reaches the Grok voice model.
+`config/voice_ownership.json` `packet_profile: "v2"` with `packet_levers_v2`: identity_core, guardrails, fast_lane (reserved first),
+MAIN THREAD (hot/main_thread.md, top), pinned, epicenter (10 exchanges, recent_turns folded in), recent_raw (newest raw slice of the
+session timeline, fills the freed budget), MAIN THREAD repeated at the end. Dropped: rolling summaries, near-field digest, recent_verbatim,
+present_shape, where_we_are, recent_turns. Total 8,000. `levers.baseline()` stays the legacy profile (the Qwen cortex and close-out shadow
+use it); `levers.active_levers()` picks v2. Roll back: set `packet_profile` to `legacy`. The shadow watcher picks v2 up at its next restart.

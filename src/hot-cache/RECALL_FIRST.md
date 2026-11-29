@@ -31,3 +31,10 @@ Every SUMMARIES.md block closed after 2026-11-28 carries `- Cache: hot_cache seg
 `archive_call.py sync` runs `hc sync` (catch-up: appends anything missing, idempotent). Manual: `hc sync` (add `--all` to include a call that ended under 15 min ago), `hc status`, `hc verify`.
 A call that is live right now is not in the cache until it closes; for the live call use the epicenter / relay text.
 Cache size/shape: ~900 KB segments (so each uploads to OneDrive), closed segments are read-only, only the newest segment and pointers.jsonl grow.
+
+## Search order and budget (2026-11-28, about 10:20 PM MST, call 77659293 load-in redesign)
+- `hc recall`, `hc find2` and the shadow fast lane search the LAST 7 DAYS first (`recent:7d`), then widen to everything
+  only if that finds nothing. `--days N` changes the first window (`--days 0` = everything at once).
+- Each pull prints about 400-800 tokens (`--budget BYTES`, default 3,200 B) so it fits the turn; ask again with more words for more.
+- Ranking, not deletion: within a pass, lines the fixed rules rate as decisions or open asks (core/importance.py, Iris's inference)
+  rank above plain lines; nothing is ever dropped from the cache, and the tail has no size cap.

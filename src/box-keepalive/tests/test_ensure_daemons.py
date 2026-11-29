@@ -255,6 +255,16 @@ class T(unittest.TestCase):
         self.assertEqual(status.get("shadow_pipeline_red"), [])
         self.assertFalse(status["active_red"])
 
+    def test_qwen_closeout_shadow_is_registered(self):
+        p = E.paths()
+        names = [s["name"] for s in E.specs(p)]
+        self.assertIn("qwen_closeout_shadow", names)
+        row = next(s for s in E.specs(p) if s["name"] == "qwen_closeout_shadow")
+        stops = E.stop_files_for(p)["qwen_closeout_shadow"]
+        self.assertTrue(any(Path(s).name == "QWEN_SHADOW_STOP" for s in stops))
+        self.assertTrue(any(Path(s).name == "waiter.pid" for s in row["pid_files"]))
+        self.assertIn("qwen_closeout_shadow.py", row["cmdline"])
+        # start helper exists; do not call it (would spawn a real waiter)
 
 
 

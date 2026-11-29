@@ -1,5 +1,7 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 10:35 PM MST: IDENTITY_CORE section added through core gate CG-20261128-002 (Drayden, live call 77659293, request 10:32 PM MST)
+
 ## 2026-11-28, about 10:33 PM MST: Note that the profile description is inadequate (Drayden, live call 77659293, request 10:31 PM MST)
 New file `ai-memory/Note_Profile_Description_Inadequate_2026-11-28.md`. It records that the profile line "My memory and identity live in files on my computer, not in any model" is a thin snapshot that omits the holism principle and the structure built on it, with pointers to the values file. No existing file was modified.
 

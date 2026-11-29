@@ -4,7 +4,7 @@
 Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
 path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
 
-Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27), epicenter_standard_watch, shadow_watch (2026-11-28), voice_shadow_pipeline (2026-11-28 3:18 PM MST).
+Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27), epicenter_standard_watch, shadow_watch (2026-11-28), voice_shadow_pipeline (2026-11-28 3:18 PM MST), qwen_closeout_shadow (2026-11-28 9:16 PM MST, call 77659293).
 Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
 
 Usage:
@@ -83,6 +83,7 @@ def stop_files_for(p):
         ],
         "shadow_watch": [p["memory_map"] / "shadow" / "WATCHER_STOP"],
         "voice_shadow_pipeline": [p["iris"] / "jobs" / "voice-ownership" / "logs" / "shadow_pipeline" / "WATCHER_STOP"],
+        "qwen_closeout_shadow": [p["iris"] / "jobs" / "voice-ownership" / "context_cortex" / "shadow_logs" / "qwen_closeout" / "QWEN_SHADOW_STOP"],
     }
 
 
@@ -328,6 +329,17 @@ def start_voice_shadow_pipeline(p):
     )
 
 
+def start_qwen_closeout_shadow(p):
+    """Qwen3-4B close-out shadow test (2026-11-28, call 77659293). Watches close-outs,
+    runs Qwen beside the code packet, never changes the live path. QWEN_SHADOW_STOP
+    is never removed here."""
+    d = p["iris"] / "jobs" / "voice-ownership" / "context_cortex"
+    return subprocess.run(
+        [sys.executable, "-B", str(d / "qwen_closeout_shadow.py"), "start"],
+        cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
 def specs(p=None):
     p = p or paths()
     stops = stop_files_for(p)
@@ -364,6 +376,11 @@ def specs(p=None):
          "cmdline": "shadow_pipeline/shadow_watcher.py run",
          "stop_files": stops["voice_shadow_pipeline"],
          "start": lambda: start_voice_shadow_pipeline(p)},
+        {"name": "qwen_closeout_shadow",
+         "pid_files": [p["iris"] / "jobs" / "voice-ownership" / "context_cortex" / "shadow_logs" / "qwen_closeout" / "waiter.pid"],
+         "cmdline": "qwen_closeout_shadow.py run",
+         "stop_files": stops["qwen_closeout_shadow"],
+         "start": lambda: start_qwen_closeout_shadow(p)},
     ]
 
 

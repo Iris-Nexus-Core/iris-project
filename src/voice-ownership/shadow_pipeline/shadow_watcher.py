@@ -224,7 +224,7 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
     Returns (PackagedContext, report)."""
     t0 = time.perf_counter()
     lv = _levers_module()
-    base = levers or lv.baseline()
+    base = levers or getattr(lv, "active_levers", lv.baseline)()   # v2 profile (load-in redesign, 2026-11-28)
     cap = base.get("total_cap_tokens") or 8000
     fl = fast_lane.search(query_text if query_text is not None else user_text, segdir=segdir)
     t1 = time.perf_counter()
@@ -247,7 +247,10 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
     wwa_src = (sources.get("where_we_are") or "").strip()
     g_ok = pkt.meta.get("guardrails_sha256") == sha256_text(sources.get("guardrails", ""))
     flags = []
-    if "where_we_are" not in secs:
+    if base.get("layout") == "v2":   # v2 has no where_we_are; the carried-forward MAIN THREAD must be present instead
+        if "main_thread" not in secs:
+            flags.append("main_thread_missing")
+    elif "where_we_are" not in secs:
         flags.append("where_we_are_dropped" if wwa_src else "where_we_are_source_empty")
     elif secs["where_we_are"]["trimmed"]:
         flags.append("where_we_are_trimmed")

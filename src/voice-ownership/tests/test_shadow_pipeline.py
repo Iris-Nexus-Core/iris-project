@@ -103,13 +103,20 @@ class TestShadowPacket(unittest.TestCase):
         self.assertNotIn("from adapter", src)               # no transport is imported
         self.assertNotIn("18931", src)                       # never the Qwen llama-server
 
-    def test_small_cap_drops_and_flags_where_we_are(self):
+    def test_small_cap_keeps_where_we_are(self):
+        """The packager now reserves where_we_are (source-order head) under a tight cap
+        instead of dropping it first. Locked slices still fit; the packet stays under cap."""
         lev = W.LV.baseline()
-        lev["total_cap_tokens"] = 30
-        pkt, rep = W.build_shadow_packet("hello there", sources=self.sources("long " * 400), levers=lev,
+        lev["total_cap_tokens"] = 200
+        pkt, rep = W.build_shadow_packet("hello there", sources=self.sources("WWA head first\n" + "long " * 400), levers=lev,
                                          segdir=Path(tempfile.mkdtemp()))
-        self.assertIn("where_we_are_dropped", rep["monitor"]["flags"])
-        self.assertFalse(rep["monitor"]["where_we_are_present"])
+        self.assertTrue(rep["monitor"]["where_we_are_present"])
+        self.assertNotIn("where_we_are_dropped", rep["monitor"]["flags"])
+        self.assertLessEqual(rep["packet_tokens"], rep["cap_tokens"])
+        w = next(p for p in pkt.pieces if p.name == "where_we_are")
+        self.assertIn("WWA head first", w.text)
+        # cap_report is folded into the shadow monitor (not a second log)
+        self.assertIn("cap_report", rep["monitor"])
 
 
 class TestRealCacheSmoke(unittest.TestCase):

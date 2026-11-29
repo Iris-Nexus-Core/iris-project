@@ -35,6 +35,11 @@ terms appear in the line plus nearby lines in the same record (±3 lines or 2 mi
 When terms already share a line, or the query is a single word, ranking is unchanged.
 Toggle: two_pass.json split_vocab_fallback (or HOT_CACHE_SPLIT_VOCAB=0).
 Toggle and stoplist: two_pass.json (or HOT_CACHE_TWO_PASS). Exact AND: hc find --one-pass.
+Seven-day first pass (load-in redesign, Drayden, call 77659293, 2026-11-28 10:08 PM MST): find/find2/recall search
+records that started in the last RECENT_DAYS (7; two_pass.json recent_days or HOT_CACHE_RECENT_DAYS) first and widen
+to the whole cache only when that pass finds nothing. No size cap; nothing is deleted (decay = ranking). Output is
+held to a per-pull budget of RETURN_BUDGET_BYTES (~3,200 B, about 800 tokens; --budget 0 = no limit), and Drayden
+lines that core/importance.py rates as a decision/open ask/correction/personal statement rank above age on ties.
 """
 from __future__ import annotations
 
@@ -457,8 +462,54 @@ def rg_term(term: str) -> str:
     return r"\b" + re.escape(term) + r"\b"
 
 
-def _collect_or(terms: list[str], call=None, kind=None, cap=200) -> list[dict]:
-    """Unique lines matching ANY topic term, newest record first, capped."""
+RECENT_DAYS_DEFAULT = 7
+RETURN_BUDGET_BYTES = 3200   # ~800 tokens per pull (load-in redesign, 2026-11-28)
+
+
+def recent_days(cfg=None) -> int:
+    env = os.environ.get("HOT_CACHE_RECENT_DAYS")
+    if env is not None:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    try:
+        return int((cfg or two_pass_config()).get("recent_days", RECENT_DAYS_DEFAULT))
+    except Exception:
+        return RECENT_DAYS_DEFAULT
+
+
+def since_key(days: int) -> str:
+    """tkey cutoff for records that started within the last `days` days ('' = no cutoff)."""
+    if not days or days <= 0:
+        return ""
+    from datetime import timedelta
+    return (datetime.now(TZ) - timedelta(days=days)).strftime("%Y%m%d%H%M%S")
+
+
+_IMPMOD = {"m": None}
+
+
+def importance_weight(text: str) -> int:
+    """Rule-based importance of a hot-cache line (core/importance.py; Iris's inference). 0 when not a Drayden line."""
+    if _IMPMOD["m"] is None:
+        try:
+            import importlib.util as _u
+            f = IRIS / "core" / "importance.py"
+            s = _u.spec_from_file_location("iris_importance_hc", f); m = _u.module_from_spec(s); s.loader.exec_module(m)
+            _IMPMOD["m"] = m
+        except Exception:
+            _IMPMOD["m"] = False
+    m = _IMPMOD["m"]
+    if not m:
+        return 0
+    mt = re.search(r"\bDrayden[^:]{0,40}:\s?(.*)$", text or "")
+    return m.score(mt.group(1), "Drayden")["weight"] if mt else 0
+
+
+def _collect_or(terms: list[str], call=None, kind=None, cap=200, since: str = "") -> list[dict]:
+    """Unique lines matching ANY topic term, newest record first, capped. since: tkey cutoff (records starting
+    at or after it only; '' = all)."""
     if not terms or not any(SEGDIR.glob("seg-*.log")):
         return []
     rows = rg([rg_term(t) for t in terms])
@@ -479,18 +530,21 @@ def _collect_or(terms: list[str], call=None, kind=None, cap=200) -> list[dict]:
             continue
         if kind and (not p or p["kind"] != kind):
             continue
+        tk = tkey(p) if p else ""
+        if since and tk < since:
+            continue
         seen.add(t)
-        uniq.append({"p": p, "seg": seg, "ln": ln, "text": t, "tkey": tkey(p) if p else "", "n": n})
+        uniq.append({"p": p, "seg": seg, "ln": ln, "text": t, "tkey": tk, "n": n})
     uniq.sort(key=lambda h: h["ln"])
     uniq.sort(key=lambda h: h["tkey"], reverse=True)
     return uniq[:cap]
 
 
-def _collect_and(terms: list[str], call=None, kind=None, cap=200) -> list[dict]:
+def _collect_and(terms: list[str], call=None, kind=None, cap=200, since: str = "") -> list[dict]:
     """Unique lines matching ALL terms, newest record first, capped."""
     if not terms:
         return []
-    hits = _collect_or(terms, call=call, kind=kind, cap=10_000)
+    hits = _collect_or(terms, call=call, kind=kind, cap=10_000, since=since)
     keep = []
     for h in hits:
         tl = h["text"].lower()
@@ -591,7 +645,8 @@ def distinctive_terms(hit_texts: list[str], topic: list[str], term_cap: int, loa
     return chosen, phrases
 
 
-def tighten_and(terms: list[str], topic: list[str] | None = None, call=None, kind=None, cap=200) -> tuple[list[str], list[dict]]:
+def tighten_and(terms: list[str], topic: list[str] | None = None, call=None, kind=None, cap=200,
+                since: str = "") -> tuple[list[str], list[dict]]:
     """AND of terms, dropping extra (non-topic) terms from the end until there is a hit.
 
     Topic terms are kept together. If even the topic-only AND has no same-line hit, return
@@ -612,7 +667,7 @@ def tighten_and(terms: list[str], topic: list[str] | None = None, call=None, kin
         work = topic_keep + work_extra
         if not work:
             return [], []
-        hits = _collect_and(work, call=call, kind=kind, cap=cap)
+        hits = _collect_and(work, call=call, kind=kind, cap=cap, since=since)
         if hits:
             return work, hits
         if not work_extra:
@@ -738,12 +793,31 @@ def rank_split_vocab_fallback(hits: list[dict], terms: list[str], cfg: dict) -> 
     return scored
 
 
-def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: dict | None = None) -> dict:
-    """Run the two-pass conversation search. Pure function over the cache; no printing."""
+def tiered_search(words: list[str], n: int = 20, call=None, kind=None, cfg: dict | None = None,
+                  days: int | None = None) -> dict:
+    """Seven-day first pass, then the whole cache only if the first pass found nothing (2026-11-28).
+    result["tier"] = "recent:<days>d" or "all" (with "recent_empty": True when it widened)."""
+    cfg = cfg or two_pass_config()
+    d = recent_days(cfg) if days is None else days
+    if d and d > 0:
+        r = two_pass_search(words, n=n, call=call, kind=kind, cfg=cfg, since=since_key(d))
+        if r["hits"]:
+            r["tier"] = f"recent:{d}d"
+            return r
+    r = two_pass_search(words, n=n, call=call, kind=kind, cfg=cfg)
+    r["tier"] = "all"
+    r["recent_empty"] = bool(d and d > 0)
+    return r
+
+
+def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: dict | None = None,
+                    since: str = "") -> dict:
+    """Run the two-pass conversation search. Pure function over the cache; no printing.
+    since: tkey cutoff ('' = whole cache; tiered_search passes the 7-day cutoff first)."""
     cfg = cfg or two_pass_config()
     loaded = loaded_set(cfg)
     terms = topic_terms(words, loaded)
-    p1 = _collect_or(terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"])
+    p1 = _collect_or(terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"], since=since)
     result = {
         "pass1_query": terms,
         "pass2_query": [],
@@ -760,7 +834,7 @@ def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: di
     if not p1:
         return result
     chosen, phrases = distinctive_terms([h["text"] for h in p1], terms, cfg["pass2_term_cap"], loaded)
-    used, p2 = tighten_and(chosen, topic=terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"])
+    used, p2 = tighten_and(chosen, topic=terms, call=call, kind=kind, cap=cfg["pass1_hit_cap"], since=since)
     result["pass2_query"] = used
     result["pass2_phrases"] = phrases
     result["pass2_count"] = len(p2)
@@ -775,7 +849,8 @@ def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: di
             result["split_vocab_ranked"] = True
         else:
             ranked = sorted(p1, key=lambda h: h["ln"])
-            ranked.sort(key=lambda h: (h["n"], h["tkey"]), reverse=True)
+            # decay = ranking (2026-11-28): importance (Iris's rule-based inference) above age on ties
+            ranked.sort(key=lambda h: (h["n"], importance_weight(h["text"]), h["tkey"]), reverse=True)
         result["hits"] = ranked[:n]
         result["fallback"] = True
     return result
@@ -785,6 +860,27 @@ def cmd_find(a):
     if use_two_pass(a):
         return cmd_find2(a)
     return cmd_find_one_pass(a)
+
+
+def _print_budgeted(printers, budget) -> int:
+    """Run printer callables until the printed bytes would pass `budget` (0/None = no limit). The first is always
+    shown. Returns how many were shown; a note on stderr says how many were held back."""
+    import io
+    import contextlib
+    shown, used = 0, 0
+    for i, pr in enumerate(printers):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pr()
+        s = buf.getvalue()
+        if budget and shown and used + len(s.encode()) > budget:
+            print(f"-- per-pull budget {budget} B (~{budget // 4} tokens) reached; {len(printers) - i} more held back "
+                  f"(--budget 0 for all, or -n)", file=sys.stderr)
+            break
+        sys.stdout.write(s)
+        used += len(s.encode())
+        shown += 1
+    return shown
 
 
 def _print_hit(h, ctx=0):
@@ -808,7 +904,8 @@ def _print_hit(h, ctx=0):
 def cmd_find2(a):
     """Always two-pass (even when find's default is off). Print both queries, then the ranked hits."""
     words = [w for w in a.words if w]
-    res = two_pass_search(words, n=a.n, call=getattr(a, "call", None), kind=getattr(a, "kind", None))
+    res = tiered_search(words, n=a.n, call=getattr(a, "call", None), kind=getattr(a, "kind", None),
+                        days=getattr(a, "days", None))
     q1 = format_or_query(res["pass1_query"])
     q2 = format_and_query(res["pass2_query"], res["pass2_phrases"])
     note = "  [no AND hits; falling back to pass 1]" if res["fallback"] else ""
@@ -819,11 +916,12 @@ def cmd_find2(a):
     print(f"# pass 1 (OR, loaded words stripped): {q1}")
     print(f"# pass 2 (AND): {q2}{note}")
     ctx = getattr(a, "C", 0) or 0
-    for h in res["hits"]:
-        _print_hit(h, ctx)
+    budget = getattr(a, "budget", RETURN_BUDGET_BYTES)
+    shown = _print_budgeted([lambda h=h: _print_hit(h, ctx) for h in res["hits"]], budget)
     src = "pass 2" if not res["fallback"] else "pass 1 fallback"
+    tier = res.get("tier", "all") + (" (7-day pass empty; widened to everything)" if res.get("recent_empty") else "")
     print(
-        f"-- {src}: {len(res['hits'])} shown of "
+        f"-- searched {tier}; {src}: {shown} shown of "
         f"pass-2={res['pass2_count']} pass-1={res['pass1_count']}. "
         f"Exact AND: hot_cache/hc find --one-pass <words>. Context: hot_cache/hc show <id> -g '<regex>' -C 3",
         file=sys.stderr,
@@ -895,11 +993,22 @@ def cmd_recall(a):
         hit = [w for w in words if w in tl]
         p, idx = loc.find(seg, b)
         scored.append((sum(wt[w] for w in hit), tkey(p) if p else "", seg, ln, t, p, len(hit)))
-    scored.sort(key=lambda x: x[3])
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    for sc, idx, seg, ln, t, p, k in scored[:a.n]:
-        print(f"[{k}/{len(words)}] " + fmt(p, seg, ln, t))
-    print(f"-- words: {' '.join(words)}; {len(scored)} distinct line(s) matched; showing {min(len(scored), a.n)}. "
+    # 2026-11-28 (load-in redesign): last 7 days first; widen only when nothing there. Importance above age on ties.
+    d = getattr(a, "days", None)
+    d = recent_days() if d is None else d
+    cut = since_key(d) if d and d > 0 else ""
+    pool, tier = scored, "all"
+    if cut:
+        rec = [s for s in scored if s[1] and s[1] >= cut]
+        if rec:
+            pool, tier = rec, f"recent:{d}d"
+        else:
+            tier = "all (7-day pass empty; widened to everything)"
+    pool.sort(key=lambda x: x[3])
+    pool.sort(key=lambda x: (x[0], importance_weight(x[4]), x[1]), reverse=True)
+    budget = getattr(a, "budget", RETURN_BUDGET_BYTES)
+    shown = _print_budgeted([lambda r=r: print(f"[{r[6]}/{len(words)}] " + fmt(r[5], r[2], r[3], r[4])) for r in pool[:a.n]], budget)
+    print(f"-- words: {' '.join(words)}; searched {tier}; {len(pool)} distinct line(s) matched; showing {shown}. "
           f"Exact AND search: hot_cache/hc find <words>", file=sys.stderr)
 
 
@@ -985,10 +1094,15 @@ def main(argv=None):
     s = sub.add_parser("find"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=20); s.add_argument("-C", type=int, default=0)
     s.add_argument("-F", action="store_true"); s.add_argument("--call"); s.add_argument("--kind")
     g = s.add_mutually_exclusive_group(); g.add_argument("--two-pass", action="store_true"); g.add_argument("--one-pass", action="store_true")
+    s.add_argument("--days", type=int, default=None); s.add_argument("--budget", type=int, default=RETURN_BUDGET_BYTES)
     s.set_defaults(f=cmd_find)
     s = sub.add_parser("find2"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=20); s.add_argument("-C", type=int, default=0)
+    s.add_argument("--days", type=int, default=None); s.add_argument("--budget", type=int, default=RETURN_BUDGET_BYTES)
     s.add_argument("-F", action="store_true"); s.add_argument("--call"); s.add_argument("--kind"); s.set_defaults(f=cmd_find2)
-    s = sub.add_parser("recall"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=8); s.set_defaults(f=cmd_recall)
+    s = sub.add_parser("recall"); s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=8)
+    s.add_argument("--days", type=int, default=None, help="first-pass window in days (default 7; 0 = whole cache)")
+    s.add_argument("--budget", type=int, default=RETURN_BUDGET_BYTES, help="per-pull output bytes (default 3200; 0 = no limit)")
+    s.set_defaults(f=cmd_recall)
     s = sub.add_parser("show"); s.add_argument("id"); s.add_argument("-g"); s.add_argument("-C", type=int, default=2); s.add_argument("--kind"); s.set_defaults(f=cmd_show)
     s = sub.add_parser("ensure"); s.add_argument("--call", required=True); s.add_argument("--log")
     s.set_defaults(f=lambda a: (lambda r: (print(pointer_text(r[0]) + ("  [new]" if r[1] else "  [already cached]")) or 0) if r and r[0] else

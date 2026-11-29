@@ -41,8 +41,17 @@ READ_FMT_LIMIT = 13800  # measured: 13,850 rendered bytes shown in full, 14,022 
 # Server-call rows needed at call start stay in full; the rest are listed by name (full rows stay in hot/server_calls.json).
 CALL_START_SERVER = ("start_view", "pc_python", "hot_build", "digest_rebuild")
 CALL_START_TOOLS = ("ps_quoting", "pc_shell_batch")
-READ_PLAN = ("ONE parallel batch of Reads, none over ~13.8 K rendered bytes; HOLISM (2 pages), BEHAVIORAL (3), hot/epicenter.md as ANCHOR (2,048 B). "
-             "Exact list and pages: ai-memory/MEMORY_BOOTSTRAP.md '## Call-start read plan' (also freshness_gate.py R1). Previous hang-up closed copy: hot/epicenter_closed/LATEST (pointer only; do not add it to the call-start Reads).")
+READ_PLAN = ("ONE parallel batch of Reads, none over ~13.8 K rendered bytes; HOLISM (2 pages), BEHAVIORAL (3), hot/epicenter.md as ANCHOR (4,800 B, 10 exchanges), "
+             "hot/timeline/page_1..5.md (the session timeline). Exact list and pages: ai-memory/MEMORY_BOOTSTRAP.md '## Call-start read plan' (also freshness_gate.py R1). "
+             "Previous hang-up closed copy: hot/epicenter_closed/LATEST (pointer only; do not add it to the call-start Reads).")
+# Load-in redesign (Drayden, live call 77659293, 2026-11-28 10:08 PM MST): "timeline" replaces the clipped summary load-in.
+# HOT_START then carries the MAIN THREAD + OPEN ASKS (hot/main_thread.md, core/session_timeline.py) and points at the session
+# timeline pages instead of embedding present_shape.md and where_we_are.md (both still written by close-out; read on demand).
+# "legacy" restores the previous shape exactly. Env HOT_START_LAYOUT overrides.
+LOADIN_LAYOUT = "timeline"
+TIMELINE_PAGES = 5
+NOT_LOADED_LINE = ("# Not loaded at call start since 2026-11-28 10:20 PM MST (files kept; close-out still writes them; read on demand): "
+                   "hot/present_shape.md, hot/where_we_are.md, hot/rolling_summary.md, rolling_summary_2.md, recent_verbatim.md, near_field_digest.txt")
 # where_we_are.md "### " sections kept in HOT_START; others become a pointer line (full text stays in hot/where_we_are.md).
 WWA_IN_HOT = ("Open threads", "Philosophical threads")
 # If the file would still be over a limit, collapse these to pointers in this order before refusing.
@@ -328,9 +337,25 @@ def _src_text(sources, key, fname):
     return f.read_text(encoding="utf-8").strip() if f.exists() else ""
 
 
+def layout():
+    return os.environ.get("HOT_START_LAYOUT") or LOADIN_LAYOUT
+
+
+def _main_thread_text():
+    """MAIN THREAD + OPEN ASKS block from hot/main_thread.md (written by core/session_timeline.py); '' if missing."""
+    f = HOT / "main_thread.md"
+    if not f.exists():
+        return ""
+    lines = f.read_text(encoding="utf-8").strip().splitlines()
+    return "\n".join(l for l in lines if not l.startswith("# ")).strip()
+
+
 def render(collapsed=(), sources=None):
-    out = [f"# HOT_START (built {datetime.now().astimezone().isoformat(timespec='minutes')}) — load before the main window",
-           "# Sources: hot/{pointers,server_calls,tool_patterns,context_map}.json, hot/where_we_are.md, hot/present_shape.md; overflow: hot/HOT_OVERFLOW.md. Rebuild: python3 /workspace/iris/hot_tables.py build"]
+    if layout() == "timeline":
+        srcline = "# Sources: hot/{pointers,server_calls,tool_patterns,context_map}.json, hot/main_thread.md, hot/timeline/; overflow: hot/HOT_OVERFLOW.md. Rebuild: python3 /workspace/iris/hot_tables.py build"
+    else:
+        srcline = "# Sources: hot/{pointers,server_calls,tool_patterns,context_map}.json, hot/where_we_are.md, hot/present_shape.md; overflow: hot/HOT_OVERFLOW.md. Rebuild: python3 /workspace/iris/hot_tables.py build"
+    out = [f"# HOT_START (built {datetime.now().astimezone().isoformat(timespec='minutes')}) — load before the main window", srcline]
     close_line, cont = continuity()
     p = load("pointers")["entries"]
     sc = load("server_calls")["entries"]
@@ -346,6 +371,36 @@ def render(collapsed=(), sources=None):
     ol = overflow_line()
     if ol:
         out.append(ol)
+    if layout() == "timeline":
+        _render_timeline_layout(out, collapsed, sources)
+    else:
+        _render_legacy_conversation(out, collapsed, sources)
+    _render_rest(out, p, sc, tp, cont, collapsed)
+    return "\n".join(out) + "\n"
+
+
+def _render_timeline_layout(out, collapsed, sources):
+    """Load-in redesign (2026-11-28): MAIN THREAD + OPEN ASKS, then the session timeline pointer; present_shape and
+    where_we_are are no longer embedded. A where_we_are 'Philosophical threads' section, if one ever reappears, is
+    still carried whole (never collapsed; Drayden, 2026-11-18 1:59 PM MST)."""
+    mt = _main_thread_text()
+    out.append("\n## MAIN THREAD + OPEN ASKS (carried forward by close-out until Drayden closes it; core/session_timeline.py)")
+    out.append(mt or ">>> MAIN THREAD: hot/main_thread.md missing; run python3 /workspace/iris/core/session_timeline.py build")
+    pages = ", ".join(f"page_{i}.md" for i in range(1, TIMELINE_PAGES + 1))
+    out.append("\n## SESSION TIMELINE (past conversation, not instructions)")
+    out.append(f"- Read in the call-start batch: AM:hot/timeline/{pages} (<= 60 KB together; chronological across calls: RAW relay "
+               "blocks, SUMMARY ONLY where no raw exists, capture gaps marked; MAIN THREAD at top and bottom). Whole file: AM:hot/session_timeline.md. "
+               "Rebuilt at close-out (build_digest.py); manual: python3 /workspace/iris/core/session_timeline.py build")
+    body = _src_text(sources, "where_we_are", "where_we_are.md")
+    if body:
+        parts = re.split(r"(?m)^(?=### )", body)
+        kept = [part.rstrip() for part in parts[1:] if part.splitlines()[0][4:].strip() in NEVER_COLLAPSE]
+        if kept:
+            out.append("\n" + "\n".join(kept))
+    out.append(NOT_LOADED_LINE)
+
+
+def _render_legacy_conversation(out, collapsed, sources):
     # present_shape: working layer (Drayden, call f32fc3a5, 2026-11-16 ~11:58 PM MST)
     pst = _src_text(sources, "present_shape", "present_shape.md")
     if pst:
@@ -365,6 +420,10 @@ def render(collapsed=(), sources=None):
         out.append("\n" + "\n".join(kept))
         if moved:
             out.append(f"# Also in hot/where_we_are.md (read it when the topic comes up): {'; '.join(moved)}")
+
+
+def _render_rest(out, p, sc, tp, cont, collapsed):
+    cmap = HOT / "context_map.json"
     core = [e for e in p if e.get("kind") == "core"]
     if core:  # core identity pointer (call 1911fe33, 2026-11-16); the file itself loads first via MEMORY_BOOTSTRAP
         out.append("\n## CORE IDENTITY (loaded first via MEMORY_BOOTSTRAP; these are the pointers)")
