@@ -1,5 +1,19 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 11:53 PM MST: Close-out of 77659293; grow/wire stopped; empty 800 B slot kept
+
+Grow-the-load-in / wire-a-full-box-brief was stopped on Drayden's 11:38 PM MST post-call chat (the 60 Hz perception window does not need to be in the startup file; it should be live during a call, gathering as turns feed in; Iris may add some part she judges of value). Nothing had been edited toward that grow/wire, so nothing was reverted. The 11:29 PM MST builder and empty placeholder were left as they were: `core/session_timeline.py` still 32,676 B, sha 24d973bdff2a8766, `TOTAL_BYTES` 61,440, `PERCEPTION_BYTES` 800, no `read_snapshot`, no thinking-box import. Iris-reply clip unchanged. The empty 800 B slot was not filled. Iris's later four-line-brief decision was not implemented.
+
+
+Gaps (not failures): no sealed close-out buffer for 77659293; no official PC log secured (relay-only close-out, PENDING until topped up). Relay: `ai-memory/transcripts/relay/77659293.relay.txt` (156,608 B). `last_call_closed.json` points at 77659293, ended 11:32:55 PM MST, set at 11:49:34 PM MST.
+
+Close-out rebuild of the timeline (11:49 PM MST, 58,395 B) kept the empty placeholder (396 B, same empty fields, snapshot path named but not copied). Official raw for 77659293 is newest-part-only, 8:56–11:32 PM, with verbatim Drayden from 9:02:48 PM through his last line at 11:32:52 PM (236 Drayden lines). Opening 8:56–9:02 PM is outside that raw window because official verbatim of the long call exceeded the 60 KB cap, not because the brief was filled. 5221603d's six high-imp Drayden lines are in OLDER BUT IMPORTANT. Pages still fit one Read (12015, 10687, 12133, 12134, 11956). Builder was not changed. HOT_START was rebuilt by close-out (12,703 B raw / 13,284 rendered, under cap); no box brief was inserted there.
+
+Qwen was not started. Waiter 300239, shadow watcher 60584, epicenter daemon 266346, and thinking box 312224 were not touched and were still running after the close-out. Audio alerts were not deleted or resolved. `alerts/status.json` at 11:52:25 PM MST: active_red false, call_live false, pipe packets_stale. Evaladj `runs.jsonl` still ends with f509a432 model_error at 11:33:21 PM MST and 5221603d done at 11:35:39 PM MST (0 proposals / 0 applied); no 77659293 evaladj row was added, and none was started from this close-out.
+
+Backups include `CHANGELOG.md.backup-20261128-2344-pre-77659293-closeout` and `CHANGELOG.md.backup-20261128-2353-pre-77659293-closeout-entry`, the values-archive 2344 backup, and `core_change_queue.md` / `.jsonl` backups `*.backup-20261128-2351-pre-obs-24-25-propose`. OneDrive: changed close-out files mirrored to `GrokBot_Backup/<same relative path>` (never iCloud) and recorded in the ledger.
+
+
 ## 2026-11-28, about 11:30 PM MST: Session timeline trimmed; perception brief slot reserved, not wired (Drayden, live call 77659293, 11:21 PM MST)
 
 Current-phase only, not a standing rule. Trim is in the builder (`core/session_timeline.py`), so close-out rebuilds keep it. Thinking-box output was not wired: `perception_snapshot.json` and `state/awareness.json` were not read, `thinking_box.py` was not imported, and no not_wired flag was changed. Evaladj, the Qwen waiter (pid 300239), the shadow watcher (pid 60584), the epicenter daemon (pid 266346), and the thinking box (pid 312224) were not touched. Qwen was not started. No model-verification tests. Nothing was deleted (`.prev` and prior backups kept).
