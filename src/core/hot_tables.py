@@ -319,7 +319,16 @@ def fmt_bytes(text):
     return sum(len(f"{i:6d}|".encode()) + len(l.encode()) + 1 for i, l in enumerate(text.splitlines(), 1))
 
 
-def render(collapsed=()):
+def _src_text(sources, key, fname):
+    """where_we_are / present_shape text: from the shared loader (core/briefing_builder.py) when given, else read here.
+    Same semantics either way: whole file, stripped."""
+    if sources is not None and key in sources:
+        return sources[key] or ""
+    f = HOT / fname
+    return f.read_text(encoding="utf-8").strip() if f.exists() else ""
+
+
+def render(collapsed=(), sources=None):
     out = [f"# HOT_START (built {datetime.now().astimezone().isoformat(timespec='minutes')}) — load before the main window",
            "# Sources: hot/{pointers,server_calls,tool_patterns,context_map}.json, hot/where_we_are.md, hot/present_shape.md; overflow: hot/HOT_OVERFLOW.md. Rebuild: python3 /workspace/iris/hot_tables.py build"]
     close_line, cont = continuity()
@@ -337,28 +346,25 @@ def render(collapsed=()):
     ol = overflow_line()
     if ol:
         out.append(ol)
-    ps = HOT / "present_shape.md"  # working layer (Drayden, call f32fc3a5, 2026-11-16 ~11:58 PM MST)
-    if ps.exists():
-        pst = ps.read_text(encoding="utf-8").strip()
+    # present_shape: working layer (Drayden, call f32fc3a5, 2026-11-16 ~11:58 PM MST)
+    pst = _src_text(sources, "present_shape", "present_shape.md")
+    if pst:
         if len(pst.encode()) > 2048:
             raise SystemExit(f"REFUSED: present_shape.md is {len(pst.encode())} bytes (> 2048). Shorten it.")
-        if pst:
-            out.append("\n" + pst)
-    wwa = HOT / "where_we_are.md"
-    if wwa.exists():
-        body = wwa.read_text(encoding="utf-8").strip()
-        if body:  # head + kept "### " sections in the file's own order; others as a pointer (SHL-001)
-            parts = re.split(r"(?m)^(?=### )", body)
-            kept, moved = [parts[0].rstrip()], []
-            for part in parts[1:]:
-                title = part.splitlines()[0][4:].strip()
-                if title in WWA_IN_HOT and (title in NEVER_COLLAPSE or f"wwa:{title}" not in collapsed):
-                    kept.append(part.rstrip())
-                else:
-                    moved.append(f"{title} ({sum(1 for l in part.splitlines() if l.startswith('- '))} items)")
-            out.append("\n" + "\n".join(kept))
-            if moved:
-                out.append(f"# Also in hot/where_we_are.md (read it when the topic comes up): {'; '.join(moved)}")
+        out.append("\n" + pst)
+    body = _src_text(sources, "where_we_are", "where_we_are.md")
+    if body:  # head + kept "### " sections in the file's own order; others as a pointer (SHL-001)
+        parts = re.split(r"(?m)^(?=### )", body)
+        kept, moved = [parts[0].rstrip()], []
+        for part in parts[1:]:
+            title = part.splitlines()[0][4:].strip()
+            if title in WWA_IN_HOT and (title in NEVER_COLLAPSE or f"wwa:{title}" not in collapsed):
+                kept.append(part.rstrip())
+            else:
+                moved.append(f"{title} ({sum(1 for l in part.splitlines() if l.startswith('- '))} items)")
+        out.append("\n" + "\n".join(kept))
+        if moved:
+            out.append(f"# Also in hot/where_we_are.md (read it when the topic comes up): {'; '.join(moved)}")
     core = [e for e in p if e.get("kind") == "core"]
     if core:  # core identity pointer (call 1911fe33, 2026-11-16); the file itself loads first via MEMORY_BOOTSTRAP
         out.append("\n## CORE IDENTITY (loaded first via MEMORY_BOOTSTRAP; these are the pointers)")
@@ -401,20 +407,45 @@ def collapsed_text(step):
     return ""
 
 
-def render_stamped(collapsed=()):
+def render_stamped(collapsed=(), sources=None):
     """render() plus the write stamp on line 2, so the size checks below include it."""
-    return _write_stamp().set_file_stamp(render(collapsed), "core/hot_tables.py build", prefix="# ")
+    return _write_stamp().set_file_stamp(render(collapsed, sources), "core/hot_tables.py build", prefix="# ")
 
 
-def build():
-    collapsed, text = [], render_stamped()
+def compose(sources=None, record_overflow=None):
+    """HOT_START text and the collapse steps used, without writing HOT_START. This is the fast-mode shape of
+    core/briefing_builder.py (2026-11-28, call f509a432). record_overflow=None: append collapsed rows to the
+    overflow buffer unless $HOT_TABLES_OUT is set (staging), exactly as build() always has."""
+    if record_overflow is None:
+        record_overflow = not os.environ.get("HOT_TABLES_OUT")
+    collapsed, text = [], render_stamped(sources=sources)
     for step in COLLAPSE_ORDER:  # shrink only when needed, least-needed-at-call-start first
         if len(text.encode()) <= START_LIMIT and fmt_bytes(text) <= READ_FMT_LIMIT:
             break
         collapsed.append(step)
-        if not os.environ.get("HOT_TABLES_OUT"):  # honor the overflow buffer: collapsed rows go there verbatim (deduped) first,
+        if record_overflow:  # honor the overflow buffer: collapsed rows go there verbatim (deduped) first,
             overflow_append(f"HOT_START > {step}", collapsed_text(step), "collapsed by build (over cap)", by="hot_tables.py build")
-        text = render_stamped(tuple(collapsed))  # so this size already includes the buffer pointer line
+        text = render_stamped(tuple(collapsed), sources)  # so this size already includes the buffer pointer line
+    return text, collapsed
+
+
+def _compose_via_builder():
+    """Thin wrapper (2026-11-28): HOT_START is built by the one briefing builder in fast mode
+    (core/briefing_builder.py, shared source loader). Falls back to compose() here if the builder is missing."""
+    try:
+        import importlib.util as _u
+        _f = Path(__file__).resolve().parent / "briefing_builder.py"
+        if not _f.is_file():
+            raise ImportError(str(_f))
+        _s = _u.spec_from_file_location("iris_briefing_builder", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+    except Exception as e:  # never lose a HOT_START build over the wrapper
+        print(f"WARNING: briefing_builder not loaded ({e}); composing HOT_START directly", file=sys.stderr)
+        return compose()
+    return _m.compose_hot_start(sys.modules[__name__])
+
+
+def build():
+    text, collapsed = _compose_via_builder()
     n, nf = len(text.encode()), fmt_bytes(text)
     f = out_path()
     if n > START_LIMIT or nf > READ_FMT_LIMIT:  # refuse rather than overflow; the previous file stays in place

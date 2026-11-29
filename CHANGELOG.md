@@ -1,5 +1,12 @@
 # Iris Project Version Notes
 
+
+Light guard only: no per-turn time limit and no memory cap. The warm rolling-summary trace was left running and was not touched. Raw transcripts, identity-core files, and `core_gate.py` were not edited. No installs. No Grok transport built or connected.
+
+- **Where the flag shows up.** Same JSON shape and `alerts.log` line as an audio-pipe drop (`severity: RED`, `flag: red-flag-failure`, events `RED` / `RESOLVED`), but the file is named `alerts/active/shadow_pipeline_stale_<YYYYMMDD-HHMMSS>.json` with `kind: shadow_pipeline_stale`. It does **not** set `active_red` on `alerts/status.json`, and it does not use the `audio_pipe_*.json` filename, so it will not trip the five-minute audio-pipe routine or the llama `audio_guard`. `status.json` gets a separate `shadow_pipeline_red` list. `pipe_watchdog.py` was given a matching hook so that field survives the watchdog's regular rewrite of `status.json`. The running watchdog process still has the old code; the hook takes effect the next time that process starts. I did not restart it during the live call.
+- **OneDrive.** Mirrored to `GrokBot_Backup/<same relative path>` (sizes verified): `jobs/box-keepalive/ensure_daemons.py` (31,448 B), `jobs/box-keepalive/tests/test_ensure_daemons.py` (12,986 B), `jobs/audio-enrich/pipe_watchdog.py` (49,053 B), and `CHANGELOG.md`. New OneDrive folders: `GrokBot_Backup/jobs/box-keepalive`, `GrokBot_Backup/jobs/box-keepalive/tests`, `GrokBot_Backup/jobs/audio-enrich`. Recorded in `onedrive_mirror_ledger.json`.
+- **Backups.** `jobs/box-keepalive/ensure_daemons.py.backup-20261128-1703-pre-stale-guard`, `jobs/box-keepalive/tests/test_ensure_daemons.py.backup-20261128-1703-pre-stale-guard`, `jobs/audio-enrich/pipe_watchdog.py.backup-20261128-1703-pre-stale-guard`, and this changelog's pre-edit copy.
+
 ## 2026-11-28, about 5:08 PM MST: retire and delete ai-memory/warm/rolling_summary.md (Drayden, call 5221603d, 5:03 PM MST)
 
 Thorough order from the 4:59 PM MST trace, approved on this call. `archive_call.py warm` and `post_interaction_capture.py` were not deleted; the close-out driver no longer calls them. `ensure_daemons.py` was not touched. Identity-core files and `core_gate.py` were not touched. `warm/last_turns.md` was left in place.
