@@ -1,3 +1,7 @@
+## 2026-11-29, 12:56 AM MST: Stop Iris project processes and pause Iris scheduled tasks (Drayden, chat)
+
+- Backup: `jobs/box-keepalive/ensure_daemons.py.backup-20261129-0058-pre-drayden-stop-all`. Nothing deleted.
+
 ## 2026-11-29, 12:26 AM MST: Call-start read plan, ten-exchange replay retargeted to the dated 11:32:58 epicenter copy (Drayden, live call, request 12:26 AM MST)
 
 - **What changed.** `ai-memory/MEMORY_BOOTSTRAP.md`, Call-start read plan only. The call-start batch now names `ai-memory/hot/epicenter_closed/77659293_2026-11-28-233258.md` (call 77659293, 20/20 entries, 4,441 B, closed 11:32:58 PM MST Nov 28) instead of live `hot/epicenter.md`. Current phase only. It names that one file. It does not follow `LATEST` if the pointer later moves.
