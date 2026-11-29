@@ -1,3 +1,7 @@
+
+- Reference material only. No routine unpaused, no process restarted, no identity/HOT_START/bootstrap/daemon/structure file edited. Not mirrored to OneDrive. Iris work remains paused (12:56 AM MST).
+- Backup: `CHANGELOG.md.backup-20261129-1055-pre-grok-deficiencies-note`. Nothing deleted.
+
 ## 2026-11-29, 12:56 AM MST: Stop Iris project processes and pause Iris scheduled tasks (Drayden, chat)
 
 - Backup: `jobs/box-keepalive/ensure_daemons.py.backup-20261129-0058-pre-drayden-stop-all`. Nothing deleted.
