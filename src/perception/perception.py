@@ -423,7 +423,8 @@ def due():
 # ---------------- audit ----------------
 
 CONTEXT_FILES = ("ai-memory/hot/HOT_START.txt", "ai-memory/hot/where_we_are.md", "ai-memory/hot/present_shape.md",
-                 "ai-memory/hot/near_field_digest.pc.txt", "ai-memory/warm/last_turns.md", "ai-memory/warm/rolling_summary.md")
+                 "ai-memory/hot/near_field_digest.pc.txt", "ai-memory/warm/last_turns.md")
+# 2026-11-28 (call 5221603d): warm/rolling_summary.md retired from this list; the live summary is hot/rolling_summary.md.
 SIDECAR_SHAPES = re.compile(r'"(duration_s|samples|rate_hz|hold_start|held_s|mutual_silence_\w+|t_offset_s)"\s*:|silence_gate/1')
 OPUS = re.compile(r"[\w\\/.-]+\.opus\b", re.I)
 DIGEST_LINE = re.compile(rf"^({pf.STAMP_RE})(?: \w+)?\s+(Drayden|You):\s?(.*)$")

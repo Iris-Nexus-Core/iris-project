@@ -46,7 +46,8 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
                  '**Open question for next time.** ...'; the driver refuses otherwise, so the solo window has a
                  fresh seed.
   13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
-  14 warm        archive_call.py warm <log> (optional WARM section)
+  14 (retired 2026-11-28, call 5221603d) WARM / archive_call.py warm is no longer a close-out step.
+                 A leftover === WARM === block in a notes file is ignored (logged warning), not run.
   15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
   16 epicenter   epicenter.py close --call <call8>, just before the digest. If the live epicenter holds another
                  call's snapshot, that is recorded as a GAP and the run continues (close would refuse anyway).
@@ -146,7 +147,9 @@ GUARD_PATTERNS = [re.compile(x, re.I) for x in (
 RECAP_START, RECAP_END = "LAST_CALL_RECAP = ", "\n\n\ndef continuity()"
 PRESENT_SHAPE_CAP, START_LIMIT = 2048, 13000
 REQUIRED_SECTIONS = ("SUMMARY", "WINS", "WHERE_WE_ARE", "PRESENT_SHAPE", "LAST_CALL_RECAP", "JOURNAL")
-OPTIONAL_SECTIONS = ("SUMMARIES_ADDENDA", "OBSERVATIONS", "WARM")
+OPTIONAL_SECTIONS = ("SUMMARIES_ADDENDA", "OBSERVATIONS")
+# Retired 2026-11-28 (call 5221603d): a leftover === WARM === block is ignored, not refused, and never run.
+RETIRED_SECTIONS = ("WARM",)
 REQUIRED_FIELDS = ["Intent", "Decisions", "Open threads", "Feel of the call", "Side conversations", "Personal/contentious"]
 ID_RE = re.compile(r"^[0-9a-f]{8}$")
 EPI_RE = re.compile(r"^# EPICENTER \(call (\S+) \|.*?\| state (\w+)", re.M)
@@ -158,7 +161,7 @@ SCRATCH_ENTRIES = ("paths.py", "config", str(R_CORE), str(R_MEM), "perception",
                    str(R_JOBS / "closeout-buffer"), str(R_JOBS / "closeout-driver"),
                    "experiments/epicenter-snapshot-injection", "research/wins-misses")
 STEPS = ["preflight", "backups", "relay_dump", "addenda", "summary", "pointer", "close_flag", "wins", "overflow",
-         "where_we_are", "present_shape", "recap", "journal", "observations", "warm", "hot_start", "epicenter",
+         "where_we_are", "present_shape", "recap", "journal", "observations", "hot_start", "epicenter",
          "digest", "verify"]
 
 
@@ -337,10 +340,15 @@ def parse_notes(text: str):
         else:
             buf.append(line)
     flush()
+    ignored = []
+    for name in RETIRED_SECTIONS:
+        if name in sections:
+            ignored.append(name)
+            sections.pop(name)
     unknown = [s for s in sections if s not in REQUIRED_SECTIONS + OPTIONAL_SECTIONS]
     if unknown:
         raise Refused(f"REFUSED: unknown notes sections: {', '.join(unknown)}")
-    return head, sections, overflow
+    return head, sections, overflow, ignored
 
 
 def fill(text: str, ctx: dict) -> str:
@@ -705,7 +713,13 @@ class Run:
             self.gaps.append(f"no sealed close-out buffer for {self.call8} (ai-memory/closeout-buffer/sealed/{self.call8})")
         if not self.notes_path or not self.notes_path.is_file():
             raise Refused("REFUSED: --notes file missing")
-        head, secs, overflow = parse_notes(self.notes_path.read_text(encoding="utf-8"))
+        head, secs, overflow, ignored = parse_notes(self.notes_path.read_text(encoding="utf-8"))
+        if ignored:
+            note = ("retired notes section(s) " + ", ".join(ignored)
+                    + " ignored (2026-11-28, call 5221603d); close-out will not run archive_call.py warm "
+                      "or write ai-memory/warm/rolling_summary.md")
+            self.warnings.append(note)
+            print("NOTE: " + note)
         if head.get("call") and head["call"][:8] != self.call8:
             raise Refused(f"REFUSED: notes are for call {head['call']}, not {self.call8}")
         missing = [s for s in REQUIRED_SECTIONS if not secs.get(s, "").strip()]
@@ -984,17 +998,8 @@ class Run:
         self.results["recap"] = f"{len(value.encode())} B"
 
     def do_warm(self):
-        txt = self.secs.get("WARM", "").strip()
-        if not txt:
-            self.results["warm"] = "none"
-            return
-        if not self.log:
-            self.gaps.append("WARM note given but no official log; warm capture skipped")
-            return
-        f = self.run_dir / "warm.txt"
-        f.write_text(fill(txt, self.ctx) + "\n", encoding="utf-8")
-        rc, out = self.sh("archive_call", "warm", self.log, str(f))
-        self.results["warm"] = out.splitlines()[-1] if out else "ok"
+        """Retired 2026-11-28 (call 5221603d). Not in STEPS. Must not call archive_call.py warm."""
+        raise Refused("do_warm is retired; close-out no longer writes ai-memory/warm/rolling_summary.md")
 
     def do_hot_start(self):
         self.step_backup("hot_start", ["hot_start", "overflow"])
@@ -1131,7 +1136,7 @@ class Run:
                  ("present_shape", self.do_present_shape), ("recap", self.do_recap),
                  ("journal", self.do_journal),
                  ("observations", lambda: self.do_append_section("observations", "observations", "OBSERVATIONS", optional=True)),
-                 ("warm", self.do_warm), ("hot_start", self.do_hot_start), ("epicenter", self.do_epicenter),
+                 ("hot_start", self.do_hot_start), ("epicenter", self.do_epicenter),
                  ("digest", self.do_digest), ("verify", self.do_verify)]
         assert [n for n, _ in order] == STEPS
         self.event("start", mode="shadow" if self.shadow else "live", root=str(self.root), run_dir=str(self.run_dir))

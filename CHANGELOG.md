@@ -1,5 +1,18 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 8:33 PM MST: 11-call close-out backlog closed, oldest first (Drayden, chat 8:24 PM MST)
+
+Eleven hung-up calls from Nov 27, 9:13 PM, to Nov 28, 5:10 PM MST, closed through `core/closeout.py` (unchanged), one at a time, oldest first: 51648e7c, 7d6e45f6, fda8221e, cd4365c0, 4bca3e52, ed23df2e, 1b369bdd, efcc7d2b, bc8fb9dd, f509a432, 5221603d. Notes: `/workspace/closeout-backlog-1128/notes/` (copied into each run folder `reviews/closeout-<call8>-2026-11-28/driver-2032xx|2033xx/`). Summaries come only from the relay text and, for the first two calls, the secured PC logs.
+
+- **PC-log route.** 51648e7c was closed from `call-2026-11-27-10.txt` (PC 9:14:18–9:14:45 vs app 9:13:55–9:14:28 PM MST), and 7d6e45f6 from `call-2026-11-27-11.txt` (PC 9:16:11–9:31:44 vs app 9:15:47–9:31:01 PM MST). Both used `archive_call.py summary` plus the relay pointer block. The other nine are relay-only (PENDING until topped up).
+- **Fragments.** `call-2026-11-27-07/-08/-09.txt` are already listed as FRAGMENT by `unclosed_calls.py` (no speech, no overlapping app call). No summary was written and no waiver was needed. `unclosed_calls.json` was not changed.
+- **Verify.** Runs 1–10 finished 17 of 18 steps. Their verify failed only on items that later backlog calls would close: later calls still unclosed, and the digest naming the newest call (relay-5221603d). Run 11 (5221603d) is OK-WITH-GAPS with all verify checks passing. Final `unclosed_calls.py`: OK, exit 0.
+- **Hot files.** `where_we_are.md` was rewritten each run with the same live-items body as of 5221603d (header names each call). `present_shape.md` was rewritten the same way. LAST_CALL_RECAP ends on 5221603d. HOT_START is 12,682 B (13,305 rendered) through the merged builder. Epicenter close ran only for 5221603d; the live epicenter held that call, so runs 1–10 recorded it as a GAP.
+- **Timing (Drayden tracks close-out cost).** Driver wall time per call was 1.88–2.02 s (mean 1.93 s, total 21.3 s for 11), measured with an external timer wrapper (`/workspace/closeout-backlog-1128/timed_run.py`, no code edited). Verify averaged 1.23 s (`unclosed_calls.py` about 1.0 s), digest 0.42 s, and summary 0.10 s; everything else was under 0.05 s per step. Reading the transcripts and writing the notes took about 6 minutes of model time (8:25–8:30 PM MST). A scratch dry run of call 1 took 81 s, mostly the tree copy. SUMMARIES.md grew by 26,801 B.
+- **Corrections recorded.** On 5221603d, Iris said on the call that close-outs run in parallel. That was wrong (the steps run one at a time). It is recorded as an error in that block. In bc8fb9dd, a misheard "talk to my dad" started a contact attempt that bounced. No contact was made. This is recorded as a miss.
+- **Backups.** `*.backup-20261128-2032-pre-backlog-closeout` beside SUMMARIES.md, where_we_are.md, present_shape.md, HOT_START.txt, HOT_OVERFLOW.md, last_call_closed.json, near_field_digest.txt, epicenter.md, core/hot_tables.py, journal.md, Wins_and_Misses_Log.md, and CHANGELOG.md. The driver also kept per-run pre-edit copies.
+- Raw transcripts were not edited (the driver's raw-hash invariant passed). Nothing was deleted. Capture, audio pipes, tunnels, and CALL_OPEN were not touched.
+
 
 Light guard only: no per-turn time limit and no memory cap. The warm rolling-summary trace was left running and was not touched. Raw transcripts, identity-core files, and `core_gate.py` were not edited. No installs. No Grok transport built or connected.
 

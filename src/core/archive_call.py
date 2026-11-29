@@ -61,6 +61,37 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(f"{PROJECT_ROOT}/ai-memory/transcripts")
+
+def _hot_cache():
+    """Hot memory cache (2026-11-28): the tree's hot_cache/hot_cache.py when present; None in test/scratch trees. Never raises."""
+    try:
+        f = Path(PROJECT_ROOT) / "hot_cache" / "hot_cache.py"
+        if not f.is_file():
+            return None
+        sp = _ilu.spec_from_file_location("hot_cache_mod", f); m = _ilu.module_from_spec(sp); sp.loader.exec_module(m)
+        return m
+    except Exception:
+        return None
+
+
+def hot_cache_line(call8=None, log=None):
+    """'- Cache: <pointer>' line for a SUMMARIES block (appends the full transcript to the hot cache first); '' if unavailable."""
+    m = _hot_cache()
+    try:
+        return m.cache_line(call8, Path(log).name if log else None) if m else ""
+    except Exception:
+        return ""
+
+
+def hot_cache_sync():
+    m = _hot_cache()
+    try:
+        if m:
+            n = m.sync()
+            print(f"HOT CACHE: {n['new']} new, {n['have']} already cached (hot_cache/hc status)")
+    except Exception as e:  # best effort: the cache never blocks archiving
+        print(f"HOT CACHE: sync skipped ({type(e).__name__}: {e})")
+
 RAW = ROOT / "raw"
 PARTIAL = RAW / "partial"
 LEGACY = RAW / "legacy"
@@ -257,8 +288,11 @@ def summary(name, src):
     missing = [k for k in REQUIRED if k.lower() not in text.lower()]
     if missing:
         raise SystemExit(f"REFUSED: summary missing fields: {', '.join(missing)} (see: template)")
+    _m = re.search(r"\bcall ([0-9a-f]{8})\b", text)
+    cache = hot_cache_line(_m.group(1) if _m else None, r["filename"])
     block = (f"\n## {name} | {r['call_start']} to {r['call_end']}\n"
              f"- Source: transcripts/{r['filename']} | sha256 {r['sha256']} | {r['bytes']} bytes | {r['kind']}\n"
+             f"{cache}"
              f"- Summary appended: {now()}\n"
              f"{_write_stamp().block_stamp('core/archive_call.py summary', prefix='- ')}\n\n{text}\n\n---\n")
     SUMMARIES.parent.mkdir(parents=True, exist_ok=True)
@@ -508,7 +542,9 @@ def main():
     s.add_argument("name"); s.add_argument("--call-id", required=True); s.add_argument("--ended")
     a = ap.parse_args()
     if a.cmd == "sync":
-        return ingest(a.zip)
+        rc = ingest(a.zip)
+        hot_cache_sync()
+        return rc
     if a.cmd == "secure":
         return ingest(a.zip, only=a.name)
     if a.cmd == "adopt":
