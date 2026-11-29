@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DRIVER = ROOT / "core" / "closeout.py"
 CALL = "c0ffee01"
 CODE = [("paths.py", None), ("core", "*.py"), ("ai-memory/build_digest.py", None), ("ai-memory/digest_lib", "*.py"),
+        ("ai-memory/rolling_layers.py", None),
         ("perception", "*.py"), ("jobs/freshness-gate", "*.py"), ("jobs/freshness-gate/unclosed_calls.json", None),
         ("jobs/continuity", "*.py"), ("config/perception_split.json", None)]
 
@@ -66,6 +67,7 @@ def build_tree(base: Path, epicenter_call=None):
     (tree / "experiments/epicenter-snapshot-injection").mkdir(parents=True)
     (tree / "experiments/epicenter-snapshot-injection/observations.md").write_text("# Observations\n")
     (tree / "config/closeout_driver.json").write_text(json.dumps({"closeout_driver": {"enabled": False}}))
+    (tree / "config/perception_window.json").write_text(json.dumps({"digest_mode": "near_field"}))
     vc = base / "voice-calls"
     vc.mkdir()
     ms = lambda t: int(t.timestamp() * 1000)
@@ -112,6 +114,7 @@ call {{CALL8}} / official {{LOG}}: garden talk.
 === JOURNAL ===
 ## after call {{CALL8}}
 Quiet call.
+Open question: does a quiet call still leave something to sit with?
 === OVERFLOW: where_we_are.md > Open threads | replaced at close-out of {{CALL8}} ===
 - old thread
 """)
@@ -306,7 +309,7 @@ class DriverTests(unittest.TestCase):
     # ---- notes validation
     def test_notes_missing_section_refused_before_writes(self):
         self.toggle(True)
-        self.notes.write_text(self.notes.read_text().replace("=== JOURNAL ===\n## after call {CALL8}\nQuiet call.\n", ""))
+        self.notes.write_text(self.notes.read_text().replace("=== JOURNAL ===\n## after call {CALL8}\nQuiet call.\nOpen question: does a quiet call still leave something to sit with?\n", ""))
         pre = self.summaries()
         r = self.live()
         self.assertEqual(r.returncode, 1)
@@ -342,6 +345,18 @@ class DriverTests(unittest.TestCase):
         r = self.run_driver("template", CALL)
         for s in ("=== SUMMARY ===", "=== WINS ===", "=== WHERE_WE_ARE ===", "=== PRESENT_SHAPE ===", "=== LAST_CALL_RECAP ===", "=== JOURNAL ==="):
             self.assertIn(s, r.stdout)
+        self.assertIn("end this entry with its own open question", r.stdout)
+        self.assertIn("Open question:", r.stdout)
+
+    def test_journal_missing_open_question_refused_before_writes(self):
+        self.toggle(True)
+        self.notes.write_text(self.notes.read_text().replace(
+            "Open question: does a quiet call still leave something to sit with?\n", ""))
+        pre = self.summaries()
+        r = self.live()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("open question", r.stdout.lower())
+        self.assertEqual(self.summaries(), pre)
 
 
 class OverflowFindTests(unittest.TestCase):
@@ -384,7 +399,7 @@ class ContemplationBeatLoopTests(unittest.TestCase):
     gets exactly the same text whether the box walks it or not; any problem falls back to the direct write."""
     setUp, tearDown, toggle = DriverTests.setUp, DriverTests.tearDown, DriverTests.toggle
     run_driver, live = DriverTests.run_driver, DriverTests.live
-    JOURNAL = "## after call {CALL8}\nQuiet call."
+    JOURNAL = "## after call {CALL8}\nQuiet call.\nOpen question: does a quiet call still leave something to sit with?"
 
     def _expected_journal(self):
         return "# Journal\n\n" + self.JOURNAL.replace("{CALL8}", CALL) + "\n"
@@ -434,7 +449,7 @@ class ContemplationBeatLoopTests(unittest.TestCase):
         state = self.state(r)
         self.assertIn("through the beat loop", state["results"]["journal"])
         self.assertTrue(state["contemplation_walk"]["ok"])
-        self.assertEqual(state["contemplation_walk"]["units"], 2)
+        self.assertEqual(state["contemplation_walk"]["units"], 3)
         traces = list((self.base / "beats").glob(f"{CALL}-*.beats.jsonl"))
         self.assertEqual(len(traces), 1)
 

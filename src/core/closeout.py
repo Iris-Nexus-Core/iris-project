@@ -565,6 +565,8 @@ class Run:
     def sh(self, key, *argv, stdin=None, ok=(0,)):
         env = dict(os.environ, IRIS_PROJECT_ROOT=self.env_root(), PYTHONDONTWRITEBYTECODE="1")
         env.pop("XAI_API_KEY", None)
+        if self.shadow:
+            env["HOT_CACHE_DISABLE"] = "1"  # shadow/test runs never write the live hot cache (2026-11-28)
         cmd = [sys.executable, str(Path(env["IRIS_PROJECT_ROOT"]) / SCRIPTS[key]), *argv]
         cp = subprocess.run(cmd, cwd=str(self.root), env=env, input=stdin, capture_output=True, text=True, timeout=600)
         out = (cp.stdout + ("\n" + cp.stderr if cp.stderr.strip() else "")).strip()
@@ -801,6 +803,24 @@ class Run:
             rc, out = self.sh("relay_closeout", "summary", self.call8, str(f))
         self.check_append("summaries", before)
         self.results["summary"] = out.splitlines()[0] if out else "ok"
+        self.hot_cache_step()
+
+    def hot_cache_step(self):
+        """Hot memory cache (2026-11-28): the summary builders already appended the full transcript and wrote a '- Cache:' pointer
+        line; this records the pointer in the run results and warns (never fails the close-out) when no pointer exists."""
+        f = self.root / "hot_cache" / "hot_cache.py"
+        if self.shadow or not f.is_file():
+            self.results["hot_cache"] = "skipped (shadow run or no hot_cache in this tree)"
+            return
+        try:
+            cp = subprocess.run([sys.executable, str(f), "ensure", "--call", self.call8] + (["--log", Path(self.log).name] if self.log else []),
+                                capture_output=True, text=True, timeout=120)
+            out = (cp.stdout or cp.stderr).strip()
+            self.results["hot_cache"] = out.splitlines()[0] if out else "no output"
+            if cp.returncode != 0:
+                self.warnings.append(f"hot cache: no full-transcript pointer for {self.call8}: {out[:200]}")
+        except Exception as e:  # noqa: BLE001
+            self.warnings.append(f"hot cache step skipped: {type(e).__name__}: {e}")
 
     def do_pointer(self):
         if not (self.log and self.relay_start and self.relay_end):

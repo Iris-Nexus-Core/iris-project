@@ -32,6 +32,10 @@ Commands:
 Sources root: /workspace/iris (PERCEPTION_OPENTRAIN_ROOT overrides; tests use it).
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse, hashlib, json, os, re, sys
 from datetime import datetime, timedelta, timezone
@@ -68,7 +72,7 @@ def home():
 
 
 def ot():
-    return Path(os.environ.get("PERCEPTION_OPENTRAIN_ROOT", "/workspace/iris"))
+    return Path(os.environ.get("PERCEPTION_OPENTRAIN_ROOT", str(PROJECT_ROOT)))
 
 
 def now():
