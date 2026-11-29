@@ -1,5 +1,14 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 9:06 PM MST: legacy warm leftovers and stale perception-audit entries removed (Drayden, live call, approved 9:03 PM MST)
+
+Exactly the approved edits; no close-out step behavior changed (18 steps, same order). Backups: `*.backup-20261128-2104-pre-strip-legacy`. Diffs: `/workspace/strip-legacy-1128/*.diff`. Nothing deleted from disk.
+
+- **`perception/perception.py`.** `CONTEXT_FILES` no longer lists `ai-memory/hot/near_field_digest.pc.txt` or `ai-memory/warm/last_turns.md` (watch list only; both files stay on disk). The live layers were not added (suggestion only).
+- **`core/closeout.py`.** Removed the `do_warm` stub that raised Refused, and `warm` from the archive_call subcommands that `deps` requires. A leftover `=== WARM ===` notes block is still tolerated (ignored with a shorter warning) so old notes do not fail; the step-14 docstring now says so. The where_we_are scrub of "### Design decisions" / "### Philosophical threads" was kept: it enforces the 2026-11-27 rule (call 36357d6c) that those live in IDENTITY_CORE Layer 2/3, not the warm retirement.
+- **`core/archive_call.py`.** Removed the `warm` subcommand (usage lines, `warm()` function, parser, dispatch). `core/post_interaction_capture.py` is unchanged (still used by its tests).
+- **Tests.** test_closeout_driver 24 OK, test_perception_split 13 OK, test_digest_check 13 OK, test_paths_fallback 6 OK, test_epicenter 33 OK, test_close_and_snapshot 5 OK, freshness-gate 52 OK, epicenter-daemon 22 OK; same as before the edit. No test assertions changed. `closeout.py deps` ok; notes with a WARM block parse (ignored = WARM).
+
 ## 2026-11-28, about 8:33 PM MST: 11-call close-out backlog closed, oldest first (Drayden, chat 8:24 PM MST)
 
 Eleven hung-up calls from Nov 27, 9:13 PM, to Nov 28, 5:10 PM MST, closed through `core/closeout.py` (unchanged), one at a time, oldest first: 51648e7c, 7d6e45f6, fda8221e, cd4365c0, 4bca3e52, ed23df2e, 1b369bdd, efcc7d2b, bc8fb9dd, f509a432, 5221603d. Notes: `/workspace/closeout-backlog-1128/notes/` (copied into each run folder `reviews/closeout-<call8>-2026-11-28/driver-2032xx|2033xx/`). Summaries come only from the relay text and, for the first two calls, the secured PC logs.

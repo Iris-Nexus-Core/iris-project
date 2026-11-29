@@ -58,6 +58,7 @@ It refuses, and writes nothing, when:
 - the toggle is OFF (live mode)
 - the dependency check fails
 - a notes section is missing or too big
+- the JOURNAL section does not end with its own open question
 - the call is already in SUMMARIES
 - the close-out buffer watcher, or an app record with no end, shows a **live call for a different call**
 
@@ -76,7 +77,7 @@ The live event log (`jobs/closeout-driver/logs/events.jsonl`) is written only by
 ## Side-by-side close-out on the next call (toggle stays OFF)
 
 1. Run the hangup routine as today: stop and seal the buffer, `archive_stage.py` on the PC, CopyToBox, then `python3 /workspace/iris/core/archive_call.py sync`.
-2. Write the notes once: `python3 /workspace/iris/core/closeout.py template <call8> > /workspace/iris/reviews/closeout-<call8>-<date>/notes.md`, then fill in the sections.
+2. Write the notes once: `python3 /workspace/iris/core/closeout.py template <call8> > /workspace/iris/reviews/closeout-<call8>-<date>/notes.md`, then fill in the sections. The JOURNAL entry must end with its own open question that arose from that call (not a repeat), in the form `Open question: ...` or `**Open question for next time.** ...`. The driver refuses the run if that last line is missing.
 3. **Before any manual write**, run the shadow: `python3 /workspace/iris/core/closeout.py run <call8> --notes /workspace/iris/reviews/closeout-<call8>-<date>/notes.md --scratch`. It takes about 2 seconds. Note the `run_dir` it prints.
 4. Do the manual close-out exactly as today, with pre-edit copies in `reviews/closeout-<call8>-<date>/pre-edit-copies/`. Use the same notes text for the prose, so that the comparison tests the mechanics.
 5. Compare: `python3 /workspace/iris/core/closeout.py compare --driver <run_dir> --manual /workspace/iris/reviews/closeout-<call8>-<date>`. Read `<run_dir>/compare/COMPARE.md`.
@@ -96,4 +97,8 @@ The step result in `state.json` names the route, and `state.json` `contemplation
 
 ## Solo-window notices before the JOURNAL (2026-11-25, Drayden, call f73d47a4)
 
-Before writing the notes' `=== JOURNAL ===` section, read `python3 core/closeout.py solo-notices` (also printed to stderr by `closeout.py template`). It lists the latest model-free solo contemplation window sessions (jobs/thinking-box/solo_window.py) as mechanical records: seed, anchor terms, where attention drifted, returns, spikes and quiet stretches. Read-only; the driver's steps and the journal write are unchanged.
+Before writing the notes' `=== JOURNAL ===` section, read `python3 core/closeout.py solo-notices` (also printed to stderr by `closeout.py template`). It lists the latest model-free solo contemplation window sessions (jobs/thinking-box/solo_window.py) as mechanical records: seed, anchor terms, where attention drifted, returns, spikes and quiet stretches. Read-only; the driver's steps are unchanged. Every JOURNAL entry must still end with its own open question (see above).
+
+## Journal open question (2026-11-28, Drayden, t3005u)
+
+The solo window seeds itself from the latest "Open question" line in `contemplation/journal.md`. Close-out entries that ended without one left it stuck on the same seed. Every close-out JOURNAL section must now end with a genuine question that arose from that call, not a repeat of an earlier one. The notes template includes the reminder and a blank `Open question:` line; step 12 (and preflight) refuse the run if the last real line is not a filled open question.

@@ -197,7 +197,7 @@ class DriverTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(st["steps_done"], 19, st)
+        self.assertEqual(st["steps_done"], 18, st)  # 2026-11-28: WARM step retired (call 5221603d)
         self.assertTrue(all(st["verify"].values()), st)
         s = self.summaries()
         self.assertTrue(s.startswith(pre))

@@ -46,8 +46,8 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
                  '**Open question for next time.** ...'; the driver refuses otherwise, so the solo window has a
                  fresh seed.
   13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
-  14 (retired 2026-11-28, call 5221603d) WARM / archive_call.py warm is no longer a close-out step.
-                 A leftover === WARM === block in a notes file is ignored (logged warning), not run.
+  14 (retired 2026-11-28, call 5221603d; slot unused). A leftover === WARM === block in an old notes file
+                 is tolerated: ignored with a logged warning, never run.
   15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
   16 epicenter   epicenter.py close --call <call8>, just before the digest. If the live epicenter holds another
                  call's snapshot, that is recorded as a GAP and the run continues (close would refuse anyway).
@@ -118,7 +118,7 @@ SCRIPTS = {
 OPTIONAL_SCRIPTS = ("self_heal", "context_map")
 # Subcommands each script must offer (checked by `deps`, read from the script text, nothing is run).
 SUBCOMMANDS = {
-    "archive_call": ("summary", "close-flag", "digest-check", "core-check", "warm"),
+    "archive_call": ("summary", "close-flag", "digest-check", "core-check"),
     "relay_closeout": ("dump", "summary"),
     "hot_tables": ("build", "check", "overflow"),
     "epicenter": ("close",),
@@ -716,8 +716,7 @@ class Run:
         head, secs, overflow, ignored = parse_notes(self.notes_path.read_text(encoding="utf-8"))
         if ignored:
             note = ("retired notes section(s) " + ", ".join(ignored)
-                    + " ignored (2026-11-28, call 5221603d); close-out will not run archive_call.py warm "
-                      "or write ai-memory/warm/rolling_summary.md")
+                    + " ignored (retired 2026-11-28, call 5221603d); nothing is run for it")
             self.warnings.append(note)
             print("NOTE: " + note)
         if head.get("call") and head["call"][:8] != self.call8:
@@ -996,10 +995,6 @@ class Run:
             raise Refused("LAST_CALL_RECAP value check failed")
         p.write_text(new, encoding="utf-8")
         self.results["recap"] = f"{len(value.encode())} B"
-
-    def do_warm(self):
-        """Retired 2026-11-28 (call 5221603d). Not in STEPS. Must not call archive_call.py warm."""
-        raise Refused("do_warm is retired; close-out no longer writes ai-memory/warm/rolling_summary.md")
 
     def do_hot_start(self):
         self.step_backup("hot_start", ["hot_start", "overflow"])

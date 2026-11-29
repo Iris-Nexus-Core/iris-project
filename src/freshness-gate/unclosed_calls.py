@@ -25,6 +25,10 @@ What is listed but does not fail (unless --strict):
 Exit: 0 all closed; 1 something unclosed (or, with --strict, pending/fragment); 2 input/config error.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import json
@@ -39,7 +43,7 @@ MST = timezone(timedelta(hours=-7))
 DEFAULTS = {
     "config": HERE / "unclosed_calls.json",
     "relay_dir": Path("/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls"),
-    "transcripts": Path("/workspace/iris/ai-memory/transcripts"),
+    "transcripts": Path(f"{PROJECT_ROOT}/ai-memory/transcripts"),
 }
 CALL_LOG_RE = re.compile(r"^call-\d{4}-\d{2}-\d{2}-\d+\.txt$")
 BOT_LINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} (?:AM|PM) MST\s+Bot:", re.M)
