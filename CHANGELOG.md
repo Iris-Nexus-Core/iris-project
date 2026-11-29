@@ -1,5 +1,18 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 5:08 PM MST: retire and delete ai-memory/warm/rolling_summary.md (Drayden, call 5221603d, 5:03 PM MST)
+
+Thorough order from the 4:59 PM MST trace, approved on this call. `archive_call.py warm` and `post_interaction_capture.py` were not deleted; the close-out driver no longer calls them. `ensure_daemons.py` was not touched. Identity-core files and `core_gate.py` were not touched. `warm/last_turns.md` was left in place.
+
+- **1) Backups, checksums match.** `ai-memory/warm/rolling_summary.md` (3,988 B, sha256 e9dd9de482ddf7eb7e22890196e8dffc068d77725b07f968afd4a5543272bc85) and `rolling_summary.md.prev` (3,156 B, sha256 0c16230996900071593ee359f214dc33b2e4daec53da51c7b4ebf4ebd290b6e5) copied to `*.backup-20261128-1704-pre-delete`. Live text is the six Iris-authored notes from 3:22:03 PM MST November 15.
+- **2) Perception audit.** Removed `ai-memory/warm/rolling_summary.md` from `CONTEXT_FILES` in `perception/perception.py`. `warm/last_turns.md` stays. Backup: `perception/perception.py.backup-20261128-1704-pre-retire-warm`.
+- **3) Close-out step 14 removed.** `WARM` dropped from `OPTIONAL_SECTIONS`. `RETIRED_SECTIONS = ("WARM",)`. `parse_notes` ignores a leftover `=== WARM ===` block, logs a warning, and does not refuse. `warm` removed from `STEPS` and from `go()`. `do_warm` remains as a stub that raises `Refused` and does not call `archive_call.py warm`. `freshness()` advice now points at `ai-memory/hot/rolling_summary.md` and `transcripts/summaries/SUMMARIES.md`. Backups: `core/closeout.py.backup-20261128-1704-pre-retire-warm`, `core/post_interaction_capture.py.backup-20261128-1704-pre-retire-warm`.
+- **4) Live file deleted.** `ai-memory/warm/rolling_summary.md` and its live `.prev` are gone. The dated backups from step 1 remain.
+- **Tests.** `tests/test_closeout_driver.py`: `steps_done` assertion 19 → 18 (the retired step). Backup: `tests/test_closeout_driver.py.backup-20261128-1704-pre-retire-warm`. After that: test_closeout_driver 24 OK, test_perception_split 13 OK, continuity tests 12 OK.
+- **Checks after delete.** `perception.py audit-context` exit 0; it no longer lists the warm rolling summary (`last_turns.md` still audited). `closeout.py deps` ok (toggle enabled). A notes file with `=== WARM ===` is ignored; `do_warm` raises; `archive_call.py warm` still exists. The live file was not recreated.
+- **OneDrive.** Edited files, the two content backups, and this changelog mirrored to `GrokBot_Backup/<same relative path>` and recorded in `onedrive_mirror_ledger.json`.
+
+
 ## 2026-11-28, about 4:10 PM MST: four queued cleanups (Drayden, call f509a432, 3:55 PM MST), plus the unlogged 3:49–3:54 PM memory_search edits
 
 Done in order on the box. Raw transcripts untouched. Nothing deleted. No installs. No Grok transport built or connected. Identity-core files and `core_gate.py` untouched (`core_gate.py check`: PASS, 9 box hashes match). `core/hot_tables.py` is not in the core-gate manifest, so no gate proposal was needed.
