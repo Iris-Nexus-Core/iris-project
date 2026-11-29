@@ -1,3 +1,10 @@
+## 2026-11-29, 12:19 AM MST: One-time repoint of epicenter_closed/LATEST to the 11:32:58 closed copy (Drayden, live call, request 12:18 AM MST)
+
+- **Once only.** `ai-memory/hot/epicenter_closed/LATEST` now points at `ai-memory/hot/epicenter_closed/77659293_2026-11-28-233258.md` (call 77659293, 20/20 entries, 4,441 B, sha256 e75f34bd766428ad342a2420b21d3538b03ceb32b4e55f3b9546891be5504c78, closed_at 2026-11-28 11:32:58 PM MST). It previously pointed at the 614 B stub `p0009761_2026-11-28-233946.md`.
+- **Not automated.** Daemon code, close-out, and HOT_START/MEMORY_BOOTSTRAP were not edited. The next ordinary close will still rewrite LATEST the way it does now. This was not made a recurring restore.
+- **Unchanged.** The dated 20-entry copy was not edited. The stub copy was not deleted. `latest.md` still holds the stub text (pointer only was asked). Live `hot/epicenter.md` was not touched.
+- **Backups.** `epicenter_closed/LATEST.backup-20261129-0019-pre-repoint-to-77659293`, `epicenter_closed/latest.md.backup-20261129-0019-pre-repoint-to-77659293` (content unchanged), `CHANGELOG.md.backup-20261129-0019-pre-epicenter-latest-repoint`.
+
 ## 2026-11-28 11:57 PM MST — contemplation journal, post-call honesty on the 60 Hz window
 
 - Appended to `ai-memory/contemplation/journal.md` only. Backup: `ai-memory/contemplation/journal.md.backup-20261128-2356-pre-77659293-chat-honesty`.
