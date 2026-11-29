@@ -71,6 +71,12 @@ DEFAULTS = {
     "control_enabled": True,
     "control_min_interval_seconds": 20.0,
     "call_end_debounce_seconds": 30.0,  # 2026-11-27 11:41 PM: do not send call_end on a brief call_live flap
+    # 2026-11-28 10:47 AM (IRI-91, Drayden 10:39 AM): system notices, inbound notices and call-end records are NOT
+    # live-call evidence. 00:51 AM the "A background task was stopped after 50 minutes" notice (entry notice-254d...)
+    # made call_live true with no call, which opened a RED and took the pipe into active mode.
+    "non_call_entry_prefixes": ["notice-", "notice_", "inbound-", "inbound_", "callend", "call-end", "call_end", "system-"],
+    "non_call_kinds": ["end", "notice", "inbound", "system", "call_end", "call-end"],
+    "non_call_text_prefixes": ["a background task was stopped", "[inbound]", "inbound message", "call ended", "the call has ended"],
     "supervisor_recycle_skip_s": 15.0,
     "supervisor_recycle_path": "/dev/shm/iris-audio/supervisor_recycled.json",
 
@@ -314,6 +320,43 @@ def _speech_expected(cfg, now) -> bool:
     return False
 
 
+def is_call_notice(cfg, entry_id=None, kind=None, text=None, thread=None) -> bool:
+    """True for system/inbound notices and call-end records. They are never evidence that a call is live."""
+    for v in (entry_id, thread):
+        v = str(v or "").lower()
+        if v and any(v.startswith(pfx) for pfx in cfg.get("non_call_entry_prefixes") or ()):
+            return True
+    if str(kind or "").lower() in (cfg.get("non_call_kinds") or ()):
+        return True
+    t = str(text or "").strip().lower()
+    return bool(t) and any(t.startswith(pfx) for pfx in cfg.get("non_call_text_prefixes") or ())
+
+
+def _recent_capture_end(cfg, now, since=None) -> dict | None:
+    """Newest live-capture call-end record (kind 'end'). Counts only as a hangup, never as live evidence."""
+    d = Path(cfg["live_capture_dir"])
+    if not d.is_dir():
+        return None
+    window_start = since if since is not None else (now - 15 * 60)
+    best = None
+    for path in sorted(d.glob("day-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[::-1][:400]:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if str(rec.get("kind") or "").lower() not in ("end", "call_end", "call-end"):
+                continue
+            ts = _parse_capture_time(rec, path)
+            if ts is not None and ts >= window_start and (best is None or ts > best["at"]):
+                best = {"source": "capture-end", "at": ts, "detail": f"{path.name} {rec.get('entry_id') or rec.get('kind')} (call end)"}
+    return best
+
+
 def _recent_live_capture(cfg, now) -> dict | None:
     d = Path(cfg["live_capture_dir"])
     if not d.is_dir():
@@ -336,6 +379,8 @@ def _recent_live_capture(cfg, now) -> dict | None:
             try:
                 rec = json.loads(line)
             except ValueError:
+                continue
+            if is_call_notice(cfg, rec.get("entry_id"), rec.get("kind"), rec.get("text"), rec.get("thread")):
                 continue
             if rec.get("kind") not in ("relay", "item") and "voice call" not in str(rec.get("speaker") or "").lower():
                 # still accept captured_at/time if source looks like a voice relay
@@ -385,16 +430,17 @@ def _recent_search_index(cfg, now) -> dict | None:
     try:
         con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
         try:
-            row = con.execute(
-                "SELECT timestamp_ms, entry_id, role FROM messages "
+            rows = con.execute(
+                "SELECT timestamp_ms, entry_id, role, substr(body, 1, 160) FROM messages "
                 "WHERE in_main_chat=0 AND timestamp_ms >= ? "
-                "ORDER BY timestamp_ms DESC LIMIT 1",
+                "ORDER BY timestamp_ms DESC LIMIT 60",
                 (cutoff_ms,),
-            ).fetchone()
+            ).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
         return None
+    row = next((r for r in rows if not is_call_notice(cfg, entry_id=r[1], text=r[3])), None)
     if not row:
         return None
     return {"source": "search-index", "at": row[0] / 1000.0, "detail": f"{row[2]} {row[1]}"}
@@ -503,6 +549,9 @@ def detect_live_call(cfg, now) -> dict:
     if ev:
         evidence.append(ev)
     hangup = _recent_hangup(cfg, now)
+    cend = _recent_capture_end(cfg, now)
+    if cend and (hangup is None or cend["at"] > hangup["at"]):
+        hangup = cend
     live = bool(evidence)
     # A hangup newer than all live evidence means the call has ended.
     if hangup and evidence:

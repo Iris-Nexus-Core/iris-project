@@ -4,7 +4,7 @@
 Stdlib only, no model, no network, no audio pull or recognizer. Safe to run often: each start
 path is idempotent, stop/off files are never removed here, and a throttle keeps hooks quiet.
 
-Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27), epicenter_standard_watch, shadow_watch (2026-11-28).
+Targets: voice_monitor, epicenter_daemon, rolling_follower, call_start_watcher, beats_from_fan, audio_supervisor (2026-11-27), epicenter_standard_watch, shadow_watch (2026-11-28), voice_shadow_pipeline (2026-11-28 3:18 PM MST).
 Hosts (call this, are not started by it): thinking_box, pipe_watchdog, ~/.bashrc / login.
 
 Usage:
@@ -70,6 +70,7 @@ def stop_files_for(p):
             p["memory_map"] / "shadow" / "epicenter_standard" / "STOP"
         ],
         "shadow_watch": [p["memory_map"] / "shadow" / "WATCHER_STOP"],
+        "voice_shadow_pipeline": [p["iris"] / "jobs" / "voice-ownership" / "logs" / "shadow_pipeline" / "WATCHER_STOP"],
     }
 
 
@@ -306,6 +307,15 @@ def start_shadow_watch(p):
     )
 
 
+def start_voice_shadow_pipeline(p):
+    """Voice-ownership shadow pipeline (2026-11-28, call bc8fb9dd): shadow packets only, never sent anywhere."""
+    d = p["iris"] / "jobs" / "voice-ownership"
+    return subprocess.run(
+        [sys.executable, "-B", str(d / "shadow_pipeline" / "shadow_watcher.py"), "start"],
+        cwd=str(d), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+    )
+
+
 def specs(p=None):
     p = p or paths()
     stops = stop_files_for(p)
@@ -337,6 +347,11 @@ def specs(p=None):
          "cmdline": "run6/scripts/shadow_watch.py",
          "stop_files": stops["shadow_watch"],
          "start": lambda: start_shadow_watch(p)},
+        {"name": "voice_shadow_pipeline",
+         "pid_files": [p["iris"] / "jobs" / "voice-ownership" / "logs" / "shadow_pipeline" / "watcher.pid"],
+         "cmdline": "shadow_pipeline/shadow_watcher.py run",
+         "stop_files": stops["voice_shadow_pipeline"],
+         "start": lambda: start_voice_shadow_pipeline(p)},
     ]
 
 
