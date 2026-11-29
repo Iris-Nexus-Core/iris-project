@@ -1,3 +1,9 @@
+## 2026-11-28 11:57 PM MST — contemplation journal, post-call honesty on the 60 Hz window
+
+- Appended to `ai-memory/contemplation/journal.md` only. Backup: `ai-memory/contemplation/journal.md.backup-20261128-2356-pre-77659293-chat-honesty`.
+- Corrects the close-out journal's frame that Iris "had no perception into" the window. Nov 24 record: turn-loop light snapshot read was approved ("Reading it is") and never built. "Second pulse" / "more continuous" overstated looking at a running box.
+- No code, timeline, HOT_START, values file, or thinking-box process changed. CG-20261128-003 still proposed, not applied.
+
 # Iris Project Version Notes
 
 ## 2026-11-28, about 11:53 PM MST: Close-out of 77659293; grow/wire stopped; empty 800 B slot kept
