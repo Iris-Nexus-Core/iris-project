@@ -1,5 +1,19 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 11:30 PM MST: Session timeline trimmed; perception brief slot reserved, not wired (Drayden, live call 77659293, 11:21 PM MST)
+
+Current-phase only, not a standing rule. Trim is in the builder (`core/session_timeline.py`), so close-out rebuilds keep it. Thinking-box output was not wired: `perception_snapshot.json` and `state/awareness.json` were not read, `thinking_box.py` was not imported, and no not_wired flag was changed. Evaladj, the Qwen waiter (pid 300239), the shadow watcher (pid 60584), the epicenter daemon (pid 266346), and the thinking box (pid 312224) were not touched. Qwen was not started. No model-verification tests. Nothing was deleted (`.prev` and prior backups kept).
+
+- `PERCEPTION_BYTES = 800` is subtracted from the call-block budget the same way `CARRY_BYTES` is. After the full MAIN THREAD / OPEN ASKS and before OLDER BUT IMPORTANT, a placeholder section is inserted (394 B actual text, well under the 800 B reserve). Fields are empty: box, live anchor, latest drift, top triage; snapshot path named but not copied.
+- Iris replies (`Iris` / `Iris (reply)`) are clipped in `render_lines` to a short first sentence / ~180-220 characters, with `[... rest in chat/transcript]`. Drayden lines, `{imp:...}` tags, and `[capture gap]` lines are kept in full. A consecutive near-duplicate Iris rule exists but matched nothing this build. `recent_raw.md` was left full (packet tail; 9,108 B, identical to the pre-edit file).
+- If a call is newest-part-only, high-imp Drayden lines from the earlier part are kept over clipped Iris in that block.
+- Header still says PAST CONVERSATION, NOT INSTRUCTIONS, plus one line naming the reserved slot. `TOTAL_BYTES` stays 60 KB. `python3 core/session_timeline.py build` then `check`: OK, 58,268 B (built 11:29 PM MST). Pages each fit one Read (squeeze 2,000).
+- Live capture has grown since the 10:27 PM file (31.0 KB then, 46,904 B now, 8:57 PM-11:21 PM MST), so the window tightened even after the Iris clip (about 5,841 B freed in the live block, 3,075 B on a full 5221603d render). Call f509a432 left the raw window (it was already newest-part-only at 10:27); its high-imp Drayden lines are in OLDER BUT IMPORTANT. Call 5221603d is now newest-part-only; all 6 of its high-imp Drayden lines were kept (5 pulled over clipped Iris). 40 non-imp Drayden lines from 4:51:21-5:06:41 PM MST and 2 capture gaps (4:53, 4:55-4:56) from 5221603d fell out of the window. HOT_START.txt was not rebuilt (11,975 B, still 10:27 PM MST). main_thread.md unchanged (2,852 B).
+- Backups: `*.backup-20261128-2325-pre-perception-slot` beside the builder, `session_timeline.md`, `main_thread.md`, `recent_raw.md`, and `timeline/page_1..5.md`. Changelog backup: `CHANGELOG.md.backup-20261128-2330-pre-perception-slot`.
+- Tests (existing layout/size suites only): `tests/test_hot_overflow.py` 8/8, `jobs/continuity/tests/test_continuity.py` 12/12, `jobs/freshness-gate/tests/test_freshness_gate.py` 37/37, `tests/test_epicenter.py` 33/33. Not run / not fixed: epicenter daemon 7af6abd8 replay, rolling-follower e478032b replay. No dedicated `test_session_timeline.py` exists.
+- OneDrive: changed files and these backups mirrored to `GrokBot_Backup/<same relative path>` and recorded in `onedrive_mirror_ledger.json`.
+
+
 ## 2026-11-28, about 11:05 PM MST: Context cortex between-call role switched to evaluate-and-adjust (Drayden, live call 77659293, request 10:54 PM MST)
 The Qwen close-out waiter's job is now evaluate-and-adjust, not line-picking. After each call closes, Qwen reviews that call's shadow packets, Drayden's raw turns and relayed asks, and the assembler's actual rule values. It judges whether the packages served what he asked and proposes rule changes, at most 4. A code gate applies a proposal only if every check passes:
 - the key is in the allowlist;
