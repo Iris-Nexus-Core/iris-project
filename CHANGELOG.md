@@ -1,3 +1,9 @@
+## 2026-11-29, 12:26 AM MST: Call-start read plan, ten-exchange replay retargeted to the dated 11:32:58 epicenter copy (Drayden, live call, request 12:26 AM MST)
+
+- **What changed.** `ai-memory/MEMORY_BOOTSTRAP.md`, Call-start read plan only. The call-start batch now names `ai-memory/hot/epicenter_closed/77659293_2026-11-28-233258.md` (call 77659293, 20/20 entries, 4,441 B, closed 11:32:58 PM MST Nov 28) instead of live `hot/epicenter.md`. Current phase only. It names that one file. It does not follow `LATEST` if the pointer later moves.
+- **Untouched, as asked.** Identity files, `ai-memory/hot/HOT_START.txt` (short briefing), the epicenter daemon, close-out, and `hot/epicenter_closed/LATEST`. `core/hot_tables.py` READ_PLAN and `jobs/freshness-gate/freshness_gate.py` CALL_START_FILES still name live `hot/epicenter.md`. HOT_START's read_plan line still says the live file, because the briefing was not to be edited. A later HOT_START rebuild would still print the old live-file line.
+- **Backups.** `ai-memory/MEMORY_BOOTSTRAP.md.backup-20261129-0026-pre-callstart-epicenter-dated-copy`, `CHANGELOG.md.backup-20261129-0026-pre-callstart-epicenter-dated-copy`. Nothing deleted.
+
 ## 2026-11-29, 12:19 AM MST: One-time repoint of epicenter_closed/LATEST to the 11:32:58 closed copy (Drayden, live call, request 12:18 AM MST)
 
 - **Once only.** `ai-memory/hot/epicenter_closed/LATEST` now points at `ai-memory/hot/epicenter_closed/77659293_2026-11-28-233258.md` (call 77659293, 20/20 entries, 4,441 B, sha256 e75f34bd766428ad342a2420b21d3538b03ceb32b4e55f3b9546891be5504c78, closed_at 2026-11-28 11:32:58 PM MST). It previously pointed at the 614 B stub `p0009761_2026-11-28-233946.md`.
