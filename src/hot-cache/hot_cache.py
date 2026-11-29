@@ -557,11 +557,60 @@ def _collect_and(terms: list[str], call=None, kind=None, cap=200, since: str = "
     return keep
 
 
+# Opt-in process-level DF index (2026-11-28 ~10:55 PM MST, context cortex live build, call 77659293). Measured
+# first: corpus_df was ~55% of a fast-lane search (0.93 of 1.64 s under cProfile) because it re-tokenized every
+# segment line on every query. A long-running process (the live context assembler) calls enable_df_cache() once;
+# the full line-level DF table is then built once and reused until any segment's name/size/mtime changes (segments
+# are append-only and change only at close-out). Results are identical to the scan below. One-shot CLI runs do not
+# enable it, so their behaviour and cost are unchanged.
+_DF_CACHE = {"enabled": False, "sig": None, "df": None, "n": 0, "built_ms": None}
+
+
+def enable_df_cache(on: bool = True) -> None:
+    _DF_CACHE["enabled"] = bool(on)
+
+
+def _seg_signature() -> tuple:
+    out = []
+    for path in sorted(SEGDIR.glob("seg-*.log")):
+        try:
+            st = path.stat()
+            out.append((path.name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def _df_index() -> tuple[dict[str, int], int]:
+    sig = _seg_signature()
+    if _DF_CACHE["df"] is not None and _DF_CACHE["sig"] == sig:
+        return _DF_CACHE["df"], _DF_CACHE["n"]
+    import time as _t
+    t0 = _t.perf_counter()
+    df: dict[str, int] = {}
+    n_lines = 0
+    for path in sorted(SEGDIR.glob("seg-*.log")):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    n_lines += 1
+                    for tok in set(tokenize(line)):
+                        df[tok] = df.get(tok, 0) + 1
+        except OSError:
+            continue
+    _DF_CACHE.update(sig=sig, df=df, n=n_lines, built_ms=round((_t.perf_counter() - t0) * 1000, 1))
+    return df, n_lines
+
+
 def corpus_df(terms: list[str]) -> tuple[dict[str, int], int]:
     """Line-level document frequency of each term across all segments, plus total line count.
 
     Tokenizes each line once and does set lookups, so a live cache (~10 MB) stays well under a second.
+    With enable_df_cache() (long-running processes only) the counts come from the cached index instead.
     """
+    if _DF_CACHE["enabled"] and terms:
+        df, n = _df_index()
+        return {t: df.get(t, 0) for t in terms}, n
     counts = {t: 0 for t in terms}
     n_lines = 0
     if not terms:

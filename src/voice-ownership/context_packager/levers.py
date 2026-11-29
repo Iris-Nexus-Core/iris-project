@@ -12,6 +12,15 @@ identity_core is never dropped (its richness lever still applies as before). tot
 packet but only per-turn sections are ever dropped or trimmed to meet it; if the load-time block alone exceeds the cap it is
 still kept whole. where_we_are, when included, is always kept in source order (head, up to WHERE_WE_ARE_RESERVED_TOKENS);
 other per-turn sections are trimmed first if needed (TRIM_FOR_WWA, never locked slices).
+
+Load-in redesign (2026-11-28 10:20 PM MST, Drayden, live call 77659293): a second lever profile, layout "v2"
+(config "packet_levers_v2"; chosen by "packet_profile"; read with active_levers()). v2 per-turn order:
+main_thread (MAIN THREAD + OPEN ASKS, hot/main_thread.md), pinned, epicenter (now 10 exchanges; the old
+recent_turns section is folded into it), recent_raw (newest raw lines of the last closed calls, hot/recent_raw.md;
+the flexible filler that takes whatever the cap leaves), main_thread_end (the MAIN THREAD + Next lines again, at the
+bottom). where_we_are, recent_turns, present_shape and rolling_summary are not in v2 (files stay on disk).
+baseline() still returns the legacy "packet_levers" so the Qwen cortex and its close-out shadow keep comparing
+against the same code packet they started with.
 """
 from __future__ import annotations
 
@@ -34,11 +43,17 @@ FILES = {
     "where_we_are": "ai-memory/hot/where_we_are.md",
     "present_shape": "ai-memory/hot/present_shape.md",
     "rolling_summary": "ai-memory/hot/rolling_summary.md",
+    "main_thread": "ai-memory/hot/main_thread.md",          # v2 (2026-11-28 load-in redesign)
+    "recent_raw": "ai-memory/hot/recent_raw.md",            # v2
 }
 LOAD_TIME = ["identity_core", "guardrails"]
 PER_TURN = ["pinned", "epicenter", "recent_turns", "where_we_are", "present_shape", "rolling_summary"]
 ORDER = LOAD_TIME + PER_TURN
 ROLE = {"identity_core": "system", "guardrails": "system", "pinned": "system"}
+# v2 layout (load-in redesign, 2026-11-28): per-turn order and the trim order when the cap is tight
+PER_TURN_V2 = ["main_thread", "pinned", "epicenter", "recent_raw", "main_thread_end"]
+ORDER_V2 = LOAD_TIME + PER_TURN_V2
+TRIM_V2 = ("recent_raw", "pinned", "epicenter", "main_thread_end", "main_thread")
 IDENTITY_MODES = ("full", "condensed", "minimal")
 CUT = "[...trimmed...]"
 
@@ -57,7 +72,21 @@ ALERTS_LOG = ROOT / "alerts/alerts.log"
 
 
 def baseline() -> dict:
+    """Legacy lever set (config "packet_levers"). The Qwen cortex/close-out shadow compare against this."""
     return copy.deepcopy(json.loads(CONFIG.read_text())["packet_levers"])
+
+
+def active_levers() -> dict:
+    """The lever set the per-turn shadow packet uses: config "packet_profile" ("v2" -> "packet_levers_v2",
+    anything else -> legacy baseline())."""
+    c = json.loads(CONFIG.read_text())
+    if c.get("packet_profile") == "v2" and c.get("packet_levers_v2"):
+        return copy.deepcopy(c["packet_levers_v2"])
+    return copy.deepcopy(c["packet_levers"])
+
+
+def _is_v2(levers: dict) -> bool:
+    return (levers or {}).get("layout") == "v2"
 
 
 def set_lever(levers: dict, path: str, value) -> dict:
@@ -188,7 +217,81 @@ def load_time_artifacts(levers: dict, sources: dict[str, str]) -> list[Piece]:
     return out
 
 
+def _src_or_disk(sources: dict, key: str) -> str:
+    """v2 sources may be missing from an older loader (e.g. a running process with the old briefing_builder):
+    fall back to reading the file (read-only)."""
+    t = sources.get(key) or ""
+    if not t.strip() and key in FILES:
+        p = ROOT / FILES[key]
+        t = p.read_text(errors="replace").strip() if p.is_file() else ""
+        sources[key] = t
+    return t
+
+
+def main_thread_end_text(main_text: str) -> str:
+    keep = [l for l in (main_text or "").splitlines() if l.startswith(("Main thread:", "Next:"))]
+    return (">>> MAIN THREAD (repeat; carried-forward state)\n" + "\n".join(keep)) if keep else ""
+
+
+def per_turn_sections_v2(levers: dict, sources: dict[str, str]) -> list[Piece]:
+    ex = levers["active_turn_extras"]
+    texts: dict[str, str] = {}
+    mt = _src_or_disk(sources, "main_thread")
+    if ex.get("main_thread", {}).get("include", True) and mt.strip():
+        texts["main_thread"] = _head_lines(mt, ex.get("main_thread", {}).get("cap_tokens"))
+    if levers["pinned_notes"]["include"]:
+        texts["pinned"] = _tail_lines(sources.get("pinned", ""), levers["pinned_notes"]["cap_tokens"])
+    if ex["epicenter"]["include"]:
+        texts["epicenter"] = _tail_lines(sources.get("epicenter", ""), ex["epicenter"]["cap_tokens"])
+    rr = _src_or_disk(sources, "recent_raw")
+    if ex.get("recent_raw", {}).get("include", True) and rr.strip():
+        texts["recent_raw"] = _tail_lines(rr, ex.get("recent_raw", {}).get("cap_tokens"))
+    if ex.get("main_thread", {}).get("include", True) and mt.strip():
+        sources["main_thread_end"] = main_thread_end_text(mt)
+        texts["main_thread_end"] = sources["main_thread_end"]
+    pieces = []
+    for name in PER_TURN_V2:
+        t = texts.get(name, "")
+        if t.strip():
+            pieces.append(Piece(name, t, ORDER_V2.index(name), ROLE.get(name, "context"), est_tokens(t),
+                                truncated=CUT in t or len(t) < len(sources.get(name, t)) - 5))
+    return pieces
+
+
+def _fit_v2(lt: list[Piece], per: list[Piece], cap: int, sources: dict) -> tuple[list[Piece], dict]:
+    """v2: shrink in TRIM_V2 order (recent_raw is the filler, newest lines kept); locked load-time never touched."""
+    report = {"trimmed_to_fit": [], "dropped_for_cap": []}
+    room = max(0, cap - sum(p.tokens for p in lt))
+    per = list(per)
+    for name in TRIM_V2:
+        over = sum(p.tokens for p in per) - room
+        if over <= 0:
+            break
+        idx = next((i for i, p in enumerate(per) if p.name == name), None)
+        if idx is None:
+            continue
+        piece = per[idx]
+        target = piece.tokens - over
+        new = None
+        c = target
+        while c >= 20:
+            new = _retrim_piece(piece, c, sources)
+            if new.tokens <= target:
+                break
+            c -= max(1, new.tokens - target)
+            new = None
+        if new is None or not new.text.strip():
+            report["dropped_for_cap"].append(name)
+            per.pop(idx)
+        else:
+            per[idx] = new
+            report["trimmed_to_fit"].append({"name": name, "tokens_before": piece.tokens, "tokens_after": new.tokens})
+    return per, report
+
+
 def per_turn_sections(levers: dict, sources: dict[str, str]) -> list[Piece]:
+    if _is_v2(levers):
+        return per_turn_sections_v2(levers, sources)
     ex = levers["active_turn_extras"]
     texts: dict[str, str] = {}
     if levers["pinned_notes"]["include"]:
@@ -221,7 +324,7 @@ def _retrim_piece(piece: Piece, cap_tok: int, sources: dict) -> Piece:
         text = ""
     elif piece.name == "recent_turns":
         text = recent_text(raw, cap_tok)
-    elif piece.name in ("pinned", "epicenter"):
+    elif piece.name in ("pinned", "epicenter", "recent_raw"):
         text = _tail_lines(raw, cap_tok)
     else:
         text = _head_lines(raw, cap_tok)
@@ -339,7 +442,9 @@ def apply_levers(levers: dict, sources: dict[str, str], report: dict | None = No
     cap = levers.get("total_cap_tokens")
     cap_report = {"trimmed_to_fit": [], "dropped_for_cap": []}
     if cap:
-        if any(p.name == "where_we_are" for p in per):
+        if _is_v2(levers):
+            per, cap_report = _fit_v2(lt, per, cap, sources)
+        elif any(p.name == "where_we_are" for p in per):
             per, cap_report = _fit_total_cap(lt, per, cap, sources)
         else:
             room = max(0, cap - sum(p.tokens for p in lt))
@@ -429,7 +534,7 @@ def build_packet(user_text: str, levers: dict | None = None, sources: dict | Non
     cap_report: dict = {}
     pieces = apply_levers(levers, sources, report=cap_report)
     total = est_tokens(user_text) + sum(p.tokens for p in pieces)
-    dropped = [n for n in ORDER if n not in [p.name for p in pieces]]
+    dropped = [n for n in (ORDER_V2 if _is_v2(levers) else ORDER) if n not in [p.name for p in pieces]]
     gp = next(p for p in pieces if p.name == "guardrails")
     cap = levers.get("total_cap_tokens")
     meta = {"levers": levers, "guardrails_sha256": sha256_text(gp.text),

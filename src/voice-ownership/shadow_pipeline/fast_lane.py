@@ -12,6 +12,11 @@ fallback a line must still carry at least min(2, number of key words) key words 
 Order is the helper's order; identical lines (time stamp ignored) are shown once; "#### HC" headers never.
 A turn with a single key word shorter than SINGLE_KEYWORD_MIN_LEN is a miss (too noisy).
 A miss (no key words, no hits, timeout, error) is logged and costs nothing else.
+Seven-day first pass (load-in redesign, Drayden, call 77659293, 2026-11-28 10:08 PM MST): the search runs over
+records from the last 7 days first (hot_cache.recent_days / since_key) and widens to the whole cache only when that
+pass yields no line that clears the noise floor. Among kept hits, Drayden lines that core/importance.py rates
+(decision / open ask / correction / personal; Iris's inference) rank above the helper's age order (decay = ranking,
+not deletion). Section cap stays SECTION_CAP_TOKENS (600), inside the 400-800 token per-pull budget.
 """
 from __future__ import annotations
 
@@ -104,15 +109,23 @@ def _locator():
 _SEG_LOCK = threading.Lock()
 
 
-def _two_pass(hc, words: list[str], n: int, segdir: Path | None) -> dict:
-    """hc.two_pass_search; segdir (tests) repoints the helper's SEGDIR/PTR for this call only."""
-    if segdir is None or Path(segdir) == Path(hc.SEGDIR):
+def _two_pass(hc, words: list[str], n: int, segdir: Path | None, since: str = "") -> dict:
+    """hc.two_pass_search; segdir (tests) repoints the helper's SEGDIR/PTR for this call only.
+    since: 7-day tkey cutoff ('' = whole cache); ignored by an older helper without the parameter."""
+    def run():
+        if since:
+            try:
+                return hc.two_pass_search(words, n=n, since=since)
+            except TypeError:
+                return {"hits": [], "old_helper": True}
         return hc.two_pass_search(words, n=n)
+    if segdir is None or Path(segdir) == Path(hc.SEGDIR):
+        return run()
     with _SEG_LOCK:
         old = hc.SEGDIR, hc.PTR
         hc.SEGDIR, hc.PTR = Path(segdir), Path(segdir) / "pointers.jsonl"
         try:
-            return hc.two_pass_search(words, n=n)
+            return run()
         finally:
             hc.SEGDIR, hc.PTR = old
 
@@ -126,6 +139,7 @@ class FastLaneResult:
     raw_rows: int = 0          # since 2026-11-28: pass-1 line count from the two-pass helper
     pass2_query: list = field(default_factory=list)
     fallback: bool = False
+    tier: str = ""             # since 2026-11-28: "recent:7d" or "all"
 
     def summary(self) -> dict:
         d = asdict(self)
@@ -144,12 +158,40 @@ def search(text: str, segdir: Path | None = None, max_hits: int = MAX_HITS) -> F
             r.miss_reason = "single_short_keyword"      # one short common word matches noise across the cache
             return r
         hc = _hc()
-        res = _two_pass(hc, r.keywords, max_hits * 8, segdir)
+        days = hc.recent_days() if hasattr(hc, "recent_days") else 0
+        tiers = ([(f"recent:{days}d", hc.since_key(days))] if days and hasattr(hc, "since_key") else []) + [("all", "")]
+        for tier, since in tiers:
+            res = _two_pass(hc, r.keywords, max_hits * 8, segdir, since)
+            r.hits = []
+            _keep_hits(r, res, hc, max_hits)
+            r.tier = tier
+            if r.hits:
+                break
+        if not r.hits:
+            r.miss_reason = "no_hits"
+    except Exception as e:  # a miss is a cheap miss
+        r.miss_reason = f"error:{type(e).__name__}"
+    finally:
+        r.search_ms = round((time.perf_counter() - t0) * 1000, 2)
+    return r
+
+
+def _imp(text: str) -> int:
+    """Importance weight of a hit line (core/importance.py via the hot-cache helper; 0 if unavailable)."""
+    try:
+        return _hc().importance_weight(text)
+    except Exception:
+        return 0
+
+
+def _keep_hits(r: FastLaneResult, res: dict, hc, max_hits: int) -> None:
+    if True:
         r.raw_rows = int(res.get("pass1_count") or 0)
         r.pass2_query = list(res.get("pass2_query") or [])
         r.fallback = bool(res.get("fallback"))
         need = min(2, len(r.keywords)) if r.fallback else 1
         seen = set()
+        cand = []
         for h in res.get("hits") or []:
             body = (h.get("text") or "").strip()
             if not body or body.startswith("#### HC"):
@@ -164,18 +206,14 @@ def search(text: str, segdir: Path | None = None, max_hits: int = MAX_HITS) -> F
             seen.add(key)
             p = h.get("p")
             st = _STAMP.match(body)
-            r.hits.append({"call": p["id"] if p else "?", "kind": p["kind"] if p else "?",
-                           "time_mst": st.group(1) if st else ((p or {}).get("start") or "?"),
-                           "seg": h.get("seg"), "line": int(h.get("ln") or 0), "matched": matched, "text": body})
-            if len(r.hits) >= max_hits:
+            cand.append({"call": p["id"] if p else "?", "kind": p["kind"] if p else "?",
+                         "time_mst": st.group(1) if st else ((p or {}).get("start") or "?"),
+                         "seg": h.get("seg"), "line": int(h.get("ln") or 0), "matched": matched, "text": body})
+            if len(cand) >= max_hits * 3:
                 break
-        if not r.hits:
-            r.miss_reason = "no_hits"
-    except Exception as e:  # a miss is a cheap miss
-        r.miss_reason = f"error:{type(e).__name__}"
-    finally:
-        r.search_ms = round((time.perf_counter() - t0) * 1000, 2)
-    return r
+        # decay = ranking: importance (Iris's rule-based inference) first, then the helper's order (stable sort)
+        cand = sorted(cand, key=lambda c: -_imp(c["text"]))
+        r.hits = cand[:max_hits]
 
 
 def _neg(tkey: str) -> str:

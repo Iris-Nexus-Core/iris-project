@@ -1,5 +1,8 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 10:53 PM MST: Context cortex live shadow loop, evaluation only (Drayden, live call 77659293, request 10:52 PM MST)
+Per-turn shadow watcher (pid 60584) already writing packets; transport stays `mock`; live flags stay false. Qwen close-out waiter restored: QWEN_SHADOW_STOP removed (copy kept aside), waiter restarted pid 288721, state waiting while the call is live; queue f509a432, 5221603d, then this call; line-picking prompt kept on purpose so its output can be observed. No verification tests, no triage, no chat or voice posting. Notes: `jobs/voice-ownership/shadow_eval/README.md` and `observations.jsonl`. The 10:50 PM chat-side retarget remains cancelled.
+
 ## 2026-11-28, about 10:35 PM MST: IDENTITY_CORE section added through core gate CG-20261128-002 (Drayden, live call 77659293, request 10:32 PM MST)
 
 ## 2026-11-28, about 10:33 PM MST: Note that the profile description is inadequate (Drayden, live call 77659293, request 10:31 PM MST)
