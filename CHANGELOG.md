@@ -1,5 +1,40 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 11:05 PM MST: Context cortex between-call role switched to evaluate-and-adjust (Drayden, live call 77659293, request 10:54 PM MST)
+The Qwen close-out waiter's job is now evaluate-and-adjust, not line-picking. After each call closes, Qwen reviews that call's shadow packets, Drayden's raw turns and relayed asks, and the assembler's actual rule values. It judges whether the packages served what he asked and proposes rule changes, at most 4. A code gate applies a proposal only if every check passes:
+- the key is in the allowlist;
+- the value is within bounds and a 50% step;
+- the evidence is valid;
+- confidence is at least 0.5;
+- at most 3 have been applied this close-out;
+- no call is live and audio is not RED;
+- the candidate parses and reads back;
+- the packet builds within 8,000 tokens with guardrails present;
+- the assembler suites pass with the candidate in place.
+
+Anything that fails goes to needs_review. Auto-apply is ON (`cortex_config.json` `evaladj_auto_apply` true). The next call reads `jobs/voice-ownership/live_cortex/adjustments/active_rules.json` at call open. Rollback: `python3 jobs/voice-ownership/live_cortex/evaladj.py rollback`.
+
+New files:
+- `live_cortex/active_rules.py`: the allowlist and a reader that re-checks bounds at read time.
+- `live_cortex/evaladj.py`: collect, prompt, gate, commit and rollback.
+- `live_cortex/tests/test_evaladj.py`: 17 tests.
+- `live_cortex/EVALADJ_README.md`
+- `adjustments/active_rules.json`: v0, empty, meaning code defaults.
+
+Readers were added to `context_packager/levers.py` (v2 caps), `shadow_pipeline/fast_lane.py` (`_knob`), `hot_cache/hot_cache.py` (`RETURN_BUDGET_BYTES`) and `core/importance.py` (weights and extra literal phrases; built-ins never removed). Any error in a reader falls back to the code defaults.
+
+Other changes:
+- The waiter dispatches on `between_call_role`, and mock or test runs are isolated from the live adjustments directory.
+- The waiter was restarted at 11:03 PM MST: old pid 288721 was stopped through the stop file, and the new pid is 300239. It is waiting while the call is live, with f509a432 and 5221603d queued, then this call at close.
+- The test `test_waiter_once_on_temp_copy_with_mock` now forces the legacy role, and a new evaluate-and-adjust isolation test was added.
+- The old selector `SYSTEM` prompt is kept, unused.
+
+Review-only, never auto-applied: total cap 8,000, hc 7-day window, timeline 60 KB, epicenter 10 exchanges, and v2 section order. No model-verification tests. Transport stays mock and live flags stay false.
+
+Incident: at 11:02 PM MST the existing waiter unit test ran the new role with the mock model before isolation was added. It wrote mock records and a mock active-rules v2 (fast-lane `MAX_HITS` 6, phrase "walk me through") to the live adjustments directory for about 1 minute. These were moved to `adjustments/_quarantine_test_pollution_20261128-2302/`, not deleted, and the active rules were reset to v0 empty. A guard now refuses mock writes to the live directory.
+
+Backups: `*.backup-20261128-2257-pre-qwen-evaladj` beside every edited file.
+
 ## 2026-11-28, about 10:53 PM MST: Context cortex live shadow loop, evaluation only (Drayden, live call 77659293, request 10:52 PM MST)
 Per-turn shadow watcher (pid 60584) already writing packets; transport stays `mock`; live flags stay false. Qwen close-out waiter restored: QWEN_SHADOW_STOP removed (copy kept aside), waiter restarted pid 288721, state waiting while the call is live; queue f509a432, 5221603d, then this call; line-picking prompt kept on purpose so its output can be observed. No verification tests, no triage, no chat or voice posting. Notes: `jobs/voice-ownership/shadow_eval/README.md` and `observations.jsonl`. The 10:50 PM chat-side retarget remains cancelled.
 
