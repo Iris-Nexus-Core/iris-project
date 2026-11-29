@@ -3,19 +3,23 @@ verbatim raw lines with call id and MST time. No model, no llama-server, read-on
 
 Key words: a closed, no-model rule. Lower-case word tokens of 4+ characters, minus a stop list and fillers,
 de-duplicated, longest first (length is the rarity proxy), at most MAX_KEYWORDS.
-Search: one `rg -F -i` over hot_cache/segments with every key word as a pattern (OR), capped per file.
-Rank: number of distinct key words on the line (exactness), then newest record, then kind preference
-(raw-final / raw-variant ahead of relay ahead of app-render). A line must carry at least
-min(2, number of key words) key words. Identical lines are shown once. At most MAX_HITS hits.
+Search (2026-11-28, call f509a432): the fast lane no longer runs its own `rg` over the raw transcripts. All
+exact-word lookups go through the hot cache helper's two-pass search (hot_cache.two_pass_search, the function
+behind `hc find2`): pass 1 = OR of the topic words (loaded words stripped), pass 2 = AND of the distinctive words
+the pass-1 hits share; if pass 2 is empty the helper falls back to pass 1 (its own ranking). The fast lane keeps
+its closed key-word rule, its caps (MAX_HITS hits, SECTION_CAP_TOKENS tokens) and its miss rules. On a pass-1
+fallback a line must still carry at least min(2, number of key words) key words (the old noise floor).
+Order is the helper's order; identical lines (time stamp ignored) are shown once; "#### HC" headers never.
 A turn with a single key word shorter than SINGLE_KEYWORD_MIN_LEN is a miss (too noisy).
 A miss (no key words, no hits, timeout, error) is logged and costs nothing else.
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 import re
-import subprocess
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -26,8 +30,6 @@ MAX_HITS = 5
 SINGLE_KEYWORD_MIN_LEN = 7
 HIT_CHARS = 320
 SECTION_CAP_TOKENS = 600
-RG_TIMEOUT_S = 1.5
-RG_MAX_PER_FILE = 400
 KIND_PREF = {"raw-final": 0, "raw-variant": 0, "raw-pc": 1, "relay": 1, "app-render": 2, "epicenter-closed": 3}
 
 STOP = set("""the and for that this with have from your about what when where were was are you not but all can will
@@ -57,6 +59,9 @@ def keywords(text: str, k: int = MAX_KEYWORDS) -> list[str]:
     return out[:k]
 
 
+_LOC = {"mtime": None, "loc": None, "hc": None, "hc_mtime": None}
+
+
 def _load_hc():
     spec = importlib.util.spec_from_file_location("iris_hot_cache_ro", HOT_CACHE / "hot_cache.py")
     m = importlib.util.module_from_spec(spec)
@@ -64,18 +69,52 @@ def _load_hc():
     return m
 
 
-_LOC = {"mtime": None, "loc": None, "hc": None}
+def _hc():
+    """hot_cache module, reloaded only when hot_cache.py changes (other workers may edit the helper)."""
+    f = HOT_CACHE / "hot_cache.py"
+    mt = f.stat().st_mtime if f.exists() else 0
+    if _LOC["hc"] is None or _LOC["hc_mtime"] != mt:
+        _LOC["hc"], _LOC["hc_mtime"], _LOC["mtime"] = _memo_tkey(_load_hc()), mt, None
+    return _LOC["hc"]
+
+
+def _memo_tkey(hc):
+    """Measured 2026-11-28: hc.tkey (one strptime per hit line, ~68k per turn) was ~40% of a two-pass call.
+    tkey depends only on the record's start string, so this private module copy memoizes it. Same results;
+    hot_cache.py itself is not changed."""
+    orig = hc.tkey
+
+    @functools.lru_cache(maxsize=8192)
+    def by_start(start):
+        return orig({"start": start})
+
+    hc.tkey = lambda p: by_start(p.get("start") or "") if p else ""
+    return hc
 
 
 def _locator():
     """hot_cache.Locator over pointers.jsonl, rebuilt only when pointers.jsonl changes (read-only)."""
-    if _LOC["hc"] is None:
-        _LOC["hc"] = _load_hc()
-    hc = _LOC["hc"]
+    hc = _hc()
     mt = hc.PTR.stat().st_mtime if hc.PTR.exists() else 0
     if _LOC["mtime"] != mt:
         _LOC["loc"], _LOC["mtime"] = hc.Locator(hc.load_ptrs()), mt
     return hc, _LOC["loc"]
+
+
+_SEG_LOCK = threading.Lock()
+
+
+def _two_pass(hc, words: list[str], n: int, segdir: Path | None) -> dict:
+    """hc.two_pass_search; segdir (tests) repoints the helper's SEGDIR/PTR for this call only."""
+    if segdir is None or Path(segdir) == Path(hc.SEGDIR):
+        return hc.two_pass_search(words, n=n)
+    with _SEG_LOCK:
+        old = hc.SEGDIR, hc.PTR
+        hc.SEGDIR, hc.PTR = Path(segdir), Path(segdir) / "pointers.jsonl"
+        try:
+            return hc.two_pass_search(words, n=n)
+        finally:
+            hc.SEGDIR, hc.PTR = old
 
 
 @dataclass
@@ -84,7 +123,9 @@ class FastLaneResult:
     hits: list = field(default_factory=list)       # dicts: call, kind, time_mst, seg, line, matched, text
     miss_reason: str | None = None
     search_ms: float = 0.0
-    raw_rows: int = 0
+    raw_rows: int = 0          # since 2026-11-28: pass-1 line count from the two-pass helper
+    pass2_query: list = field(default_factory=list)
+    fallback: bool = False
 
     def summary(self) -> dict:
         d = asdict(self)
@@ -102,47 +143,34 @@ def search(text: str, segdir: Path | None = None, max_hits: int = MAX_HITS) -> F
         if len(r.keywords) == 1 and len(r.keywords[0]) < SINGLE_KEYWORD_MIN_LEN:
             r.miss_reason = "single_short_keyword"      # one short common word matches noise across the cache
             return r
-        hc, loc = _locator()
-        seg = Path(segdir or hc.SEGDIR)
-        cmd = ["rg", "-n", "-b", "--no-heading", "-i", "-F", "--no-messages", "-m", str(RG_MAX_PER_FILE),
-               "-g", "seg-*.log"]
-        for w in r.keywords:
-            cmd += ["-e", w]
-        out = subprocess.run(cmd, cwd=seg, capture_output=True, text=True, errors="replace",
-                             timeout=RG_TIMEOUT_S).stdout
-        need = min(2, len(r.keywords))
-        cands = []
-        for ln in out.splitlines():
-            m = _SEG.match(ln)
-            if not m:
-                continue
-            r.raw_rows += 1
-            body = m.group(4).strip()
-            low = body.lower()
-            matched = [w for w in r.keywords if w in low]
-            if len(matched) < need or body.startswith("#### HC"):
-                continue
-            p, _ = loc.find(m.group(1), int(m.group(3)))
-            st = _STAMP.match(body)
-            cands.append({"call": p["id"] if p else "?", "kind": p["kind"] if p else "?",
-                          "time_mst": st.group(1) if st else ((p or {}).get("start") or "?"),
-                          "seg": m.group(1), "line": int(m.group(2)), "matched": matched,
-                          "_tkey": hc.tkey(p) if p else "", "text": body})
-        cands.sort(key=lambda c: (-len(c["matched"]), _neg(c["_tkey"]), KIND_PREF.get(c["kind"], 4)))
+        hc = _hc()
+        res = _two_pass(hc, r.keywords, max_hits * 8, segdir)
+        r.raw_rows = int(res.get("pass1_count") or 0)
+        r.pass2_query = list(res.get("pass2_query") or [])
+        r.fallback = bool(res.get("fallback"))
+        need = min(2, len(r.keywords)) if r.fallback else 1
         seen = set()
-        for c in cands:
-            key = re.sub(r"\W+", " ", _STAMP.sub("", c["text"]).lower()).strip()[:160]
+        for h in res.get("hits") or []:
+            body = (h.get("text") or "").strip()
+            if not body or body.startswith("#### HC"):
+                continue
+            low = body.lower()
+            matched = [w for w in r.keywords if hc.term_in(low, w)]
+            if len(matched) < need:
+                continue
+            key = re.sub(r"\W+", " ", _STAMP.sub("", body).lower()).strip()[:160]
             if key in seen:
                 continue
             seen.add(key)
-            c.pop("_tkey", None)
-            r.hits.append(c)
+            p = h.get("p")
+            st = _STAMP.match(body)
+            r.hits.append({"call": p["id"] if p else "?", "kind": p["kind"] if p else "?",
+                           "time_mst": st.group(1) if st else ((p or {}).get("start") or "?"),
+                           "seg": h.get("seg"), "line": int(h.get("ln") or 0), "matched": matched, "text": body})
             if len(r.hits) >= max_hits:
                 break
         if not r.hits:
             r.miss_reason = "no_hits"
-    except subprocess.TimeoutExpired:
-        r.miss_reason = "timeout"
     except Exception as e:  # a miss is a cheap miss
         r.miss_reason = f"error:{type(e).__name__}"
     finally:

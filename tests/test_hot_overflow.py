@@ -5,7 +5,11 @@ Run: python3 /workspace/iris/tests/test_hot_overflow.py -v"""
 import json, os, sys, tempfile, unittest
 from pathlib import Path
 
-sys.path.insert(0, "/workspace/iris")
+import importlib.util as _ilu  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+sys.path.insert(0, str(PROJECT_ROOT)); sys.path.insert(0, str(PROJECT_ROOT / "core"))  # Stage 7: trunk scripts live in core/
 import hot_tables as h
 
 PHIL = "### Philosophical threads\n" + "".join(f"- thought {i}: \"words can mean something\" ({i})\n" for i in range(8))

@@ -44,6 +44,8 @@ import context_packager                      # noqa: E402
 from context_packager import levers as LV    # noqa: E402
 from context_packager import Piece, est_tokens, FORMATTERS, sha256_text  # noqa: E402
 from shadow_pipeline import fast_lane         # noqa: E402
+sys.path.insert(0, str(VO.parent.parent / "core"))
+import briefing_builder as BB                 # noqa: E402  one builder, full mode (2026-11-28, call f509a432)
 
 TZ = ZoneInfo("America/Phoenix")
 ROOT = Path("/workspace/iris")
@@ -226,13 +228,13 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
     cap = base.get("total_cap_tokens") or 8000
     fl = fast_lane.search(query_text if query_text is not None else user_text, segdir=segdir)
     t1 = time.perf_counter()
-    sources = sources if sources is not None else lv.load_sources()
+    sources = sources if sources is not None else BB.load_sources()
     fl_text = fast_lane.render(fl)
     fl_tok = est_tokens(fl_text) if fl_text else 0
     lev2 = copy.deepcopy(base)
     # reserve the fast lane and the message itself, so the whole packet (message included) stays within the cap
     lev2["total_cap_tokens"] = max(0, cap - fl_tok - est_tokens(user_text))
-    pkt = lv.build_packet(user_text, levers=lev2, sources=sources, monitor=False)
+    pkt = BB.build("full", user_text, levers=lev2, sources=sources, monitor=False)
     pieces = list(pkt.pieces)
     if fl_text:
         n_lt = sum(1 for p in pieces if p.load_time)

@@ -384,7 +384,17 @@ def render_entry(e):
     return s
 
 
+def _write_stamp():
+    """core/write_stamp.py, next to this file (stamps: real MST time at write, never backdated)."""
+    import importlib.util as _u
+    _f = Path(__file__).resolve().parent / "write_stamp.py"
+    _s = _u.spec_from_file_location("iris_write_stamp", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+    return _m
+
+
 def render(b):
+    stamp = _write_stamp().file_stamp("core/epicenter.py", prefix="# ")
+
     def build(nbytes):
         head = (f"# EPICENTER (call {b['call']} | updated {b['updated'] or '-'} | "
                 f"{len(b['entries'])}/{MAX_ENTRIES} entries | {nbytes:,} B | src {b['src']} | "
@@ -394,7 +404,7 @@ def render(b):
             focus = "FOCUS " + " | ".join(f"{k}: {f.get(k, '')}" for k, _ in FOCUS_LIMITS)
         else:
             focus = "FOCUS (not set)"
-        out = [head, focus]
+        out = [head, stamp, focus]  # stamp: real MST time of this render; save() writes it at once
         if b.get("tail"):
             out.append("TAIL " + b["tail"])
         out += [render_entry(e) for e in b["entries"]]

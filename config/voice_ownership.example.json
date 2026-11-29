@@ -24,7 +24,7 @@
     "max_output_tokens": 600
   },
   "packet_levers": {
-    "_doc": "Briefing-packet levers (added 2026-11-27, call 36357d6c, Drayden's direction). Each lever is independent. All caps are estimated tokens (4 chars/token). 'include' false removes the section. Baseline was chosen from measured sizes of the real files on 2026-11-27 (identity ~2,974, pinned ~2,206, where_we_are ~3,605, recent ~835, epicenter ~263 tokens) so that nothing is cut at baseline, with headroom for live growth. null cap = no cap. Trims keep the head (identity, where_we_are) or the newest lines (pinned, recent turns, epicenter).",
+    "_doc": "Briefing-packet levers (added 2026-11-27, call 36357d6c, Drayden's direction). Each lever is independent. All caps are estimated tokens (4 chars/token). 'include' false removes the section. Baseline was chosen from measured sizes of the real files on 2026-11-27 (identity ~2,974, pinned ~2,206, where_we_are ~3,605, recent ~835, epicenter ~263 tokens) so that nothing is cut at baseline, with headroom for live growth. total_cap_tokens set to 8,000 on 2026-11-27 11:09 PM MST (call 36357d6c) at his request (recommended range ~7,000\u20138,000); null previously meant no total cap. Trims keep the head (identity, where_we_are) or the newest lines (pinned, recent turns, epicenter). A non-null total_cap_tokens drops lowest-priority whole sections until the packet fits (identity_core is never dropped).",
     "recent_words_tokens": 1000,
     "pinned_notes": {
       "include": true,
@@ -52,6 +52,6 @@
       "include": false,
       "cap_tokens": 2600
     },
-    "total_cap_tokens": null
+    "total_cap_tokens": 8000
   }
 }

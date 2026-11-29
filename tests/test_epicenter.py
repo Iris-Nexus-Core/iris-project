@@ -6,8 +6,12 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-OT = Path("/workspace/iris")
-sys.path.insert(0, str(OT))
+import importlib.util as _ilu  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+OT = PROJECT_ROOT
+sys.path.insert(0, str(OT)); sys.path.insert(0, str(OT / "core"))  # Stage 7: trunk scripts live in core/
 import epicenter as ep  # noqa: E402
 import post_interaction_capture as pic  # noqa: E402
 
@@ -338,6 +342,53 @@ class TestRealRelayDryRun(Base):
         self.assertEqual(len(es), 6)
         self.assertLessEqual(len(self.buf.read_bytes()), ep.MAX_BYTES)
         self.assertTrue(all(e["anchor"].startswith("relay-437dc851#L") for e in es))
+
+
+
+class TestOpen(Base):
+    def test_open_starts_live_buffer_without_a_turn(self):
+        rc, out = self.run_ep("open", "--call", "abcdef12")
+        self.assertEqual(rc, 0)
+        b = ep.parse_buffer(self.buf.read_text())
+        self.assertEqual(b["call"], "abcdef12")
+        self.assertEqual(b["state"], "live")
+        self.assertEqual(b["entries"], [])
+        self.assertIn("abcdef12", out)
+
+    def test_open_from_other_closed_call_ledger_points_old_entries(self):
+        self.turn("first call words", call="11111111")
+        self.run_ep("close", "--call", "11111111", "--quiet")
+        self.assertEqual(ep.parse_buffer(self.buf.read_text())["state"], "closed")
+        self.run_ep("open", "--call", "22222222", "--quiet")
+        b = ep.parse_buffer(self.buf.read_text())
+        self.assertEqual(b["call"], "22222222")
+        self.assertEqual(b["state"], "live")
+        self.assertEqual(b["entries"], [])
+        rows = [json.loads(l) for l in self.ledger.read_text().splitlines()]
+        self.assertEqual(rows[-1]["reason"], "new-call")
+        self.assertNotIn("text", rows[-1])
+
+    def test_open_is_idempotent_when_already_live(self):
+        self.run_ep("open", "--call", "abcdef12", "--quiet")
+        first = self.buf.read_text()
+        mtime = self.buf.stat().st_mtime_ns
+        self.run_ep("open", "--call", "abcdef12", "--quiet")
+        self.assertEqual(self.buf.read_text(), first)
+        self.assertEqual(self.buf.stat().st_mtime_ns, mtime)
+
+    def test_open_reopens_same_call_if_closed(self):
+        self.turn("stay in the buffer", call="abcdef12")
+        self.run_ep("close", "--call", "abcdef12", "--quiet")
+        self.run_ep("open", "--call", "abcdef12", "--quiet")
+        b = ep.parse_buffer(self.buf.read_text())
+        self.assertEqual(b["call"], "abcdef12")
+        self.assertEqual(b["state"], "live")
+        self.assertEqual(len(b["entries"]), 1)
+        self.assertIn("stay in the buffer", b["entries"][0]["text"])
+
+    def test_open_requires_call(self):
+        with self.assertRaises(SystemExit):
+            self.run_ep("open")
 
 
 if __name__ == "__main__":

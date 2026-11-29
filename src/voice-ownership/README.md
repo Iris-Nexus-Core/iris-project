@@ -32,6 +32,7 @@ Solid lines run today against fixtures. Dashed lines are stubs or design only.
 | 3 | Chat window mechanics | `PHASE_B_PLAN.md`, `adapter/` stub docstring | Plan only |
 | 4 | Triage: rule-based span tags, filler and hedge stripping, contractions, long-sentence splits, `<pause>` markers; `rewrite_hook` for a later model-assisted pass | `triage/` | Built, tested on 3 fixture replies; no model call |
 | 6 | Interrupt control: `decide_yield()` returns none / finish thought / finish clause / yield now from speech onset, speech duration, position in clause and thought, importance, and an urgent cue | `interrupt/` | Pure logic, tested; not wired into any live loop (Stage 8 parked) |
+| 8 | Qwen close-out shadow test (2026-11-28, call 77659293): Qwen3-4B after-processor runs beside the code packet on each closed call's real turns. Logs IDs, reason codes, latency, valid/fallback, and a per-call overlap summary. Never used live. Triggered by last_call_closed / SUMMARIES / `enqueue_closed_call`. | `context_cortex/qwen_closeout_shadow.py`, logs in `context_cortex/shadow_logs/qwen_closeout/` | Waiting/running as box-keepalive target `qwen_closeout_shadow`. Live flags stay false. `closeout.py` is not edited |
 | 7 | Shadow pipeline (2026-11-28, call bc8fb9dd): fast-lane hot-cache search (no model) plus the levers packager, run on every live call turn and logged for review. Triggers: raw box ASR of the PC mic (`/dev/shm/iris-audio/words.jsonl`, turn closed after 5 s without a new final, or when Iris's channel speaks) and each relayed request in the voice-monitor live capture. Per-turn monitor: `where_we_are` presence, packet size against the 8,000-token cap, dropped and trimmed sections, guardrails hash. Review: `shadow_pipeline/review.py` | `shadow_pipeline/`, logs in `logs/shadow_pipeline/` | Running on the box in shadow only (box-keepalive target `voice_shadow_pipeline`). No transport is imported or called; packets are never placed in the live view |
 
 ## Tests
@@ -42,6 +43,10 @@ Result on 2026-11-27: 26 tests, 26 passed, 0 failed (0.005 s). Fixtures only; no
 Shadow pipeline: `python3 -m unittest -v tests.test_shadow_pipeline` (12 tests, fixtures plus one read-only search of the real hot cache).
 
 ## Shadow pipeline (2026-11-28)
+
+
+## Qwen close-out shadow test (2026-11-28)
+Approved by Drayden on live call 77659293 at 9:16 PM MST. An independent waiter watches for a new close-out and queues the call; Qwen3-4B then builds a shadow packet from the same sources as the code packager, for comparison only. Guards: no live call, audio not RED, nice 19. Hook for a later close-out worker: `from context_cortex.qwen_closeout_shadow import enqueue_closed_call`.
 
 ## Rules kept in Phase A
 Nothing on the PC was touched. Live audio jobs, the audio supervisor and call capture were not touched. No secrets are in any file: the config names the environment variable `XAI_API_KEY` but never reads it. No audio was written.

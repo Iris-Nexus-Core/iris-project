@@ -272,7 +272,21 @@ def _fit_total_cap(lt: list[Piece], per: list[Piece], cap: int, sources: dict) -
             report["dropped_for_cap"].append(name)
             others.pop(idx)
             return True
-        others[idx] = _retrim_piece(piece, new_cap, sources)
+        # 2026-11-28 (call f509a432): a trim rule can overshoot its cap (pinned/epicenter always keep their
+        # header lines). The old code then retried the same cap forever and grew the report until the shadow
+        # watcher ran out of memory. Step the cap down by the overshoot; drop the section once under 20.
+        c, new = new_cap, None
+        while c >= 20:
+            new = _retrim_piece(piece, c, sources)
+            if new.tokens <= new_cap:
+                break
+            c -= max(1, new.tokens - new_cap)
+            new = None
+        if new is None:
+            report["dropped_for_cap"].append(name)
+            others.pop(idx)
+            return True
+        others[idx] = new
         report["trimmed_to_fit"].append(
             {"name": name, "tokens_before": piece.tokens, "tokens_after": others[idx].tokens})
         return True

@@ -164,10 +164,15 @@ class Weights(Base):
         self.assertEqual(r.stdout.split("\n")[2], "0.4")  # 90 days = one half-life: 0.8 -> 0.4
 
     def test_add_bump_render_and_caps(self):
+        # Stage 1, 2026-11-24: the memory's time is set one hour before the run, not the fixed
+        # 2026-11-16 11:57 PM MST. render has no --at, so a fixed date drifted out of focus
+        # (D >= 1 after about 2026-11-21 5:00 PM MST) and the verbatim check failed by date alone.
+        from datetime import datetime, timedelta
+        recent = (datetime.now().astimezone() - timedelta(hours=1)).isoformat(timespec="seconds")
         self.run_tool("memory_weight.py", "add", "replay_rule", "--topic", "Replay rule", "--text", "Restate the last full turn.",
-                      "--gist", "restate", "--at", "2026-11-16T23:57:00-07:00", "--importance", "0.85")
+                      "--gist", "restate", "--at", recent, "--importance", "0.85")
         r = self.run_tool("memory_weight.py", "add", "big", "--topic", "t", "--text", "x" * 700, "--gist", "g",
-                          "--at", "2026-11-16T23:57:00-07:00", ok=False)
+                          "--at", recent, ok=False)
         self.assertIn("REFUSED", r.stdout + r.stderr)
         r = self.run_tool("memory_weight.py", "bump", "replay_rule", "1.5", ok=False); self.assertIn("between 0 and 1", r.stdout + r.stderr)
         self.run_tool("memory_weight.py", "bump", "replay_rule", "0.95", "--note", "Drayden test")

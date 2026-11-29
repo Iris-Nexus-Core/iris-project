@@ -29,7 +29,11 @@ Env: HOT_CACHE_DISABLE=1 turns every write into a no-op (used by tests/shadow ru
      HOT_CACHE_TWO_PASS=0/1 overrides two_pass.json enabled (reversible toggle; default on).
 Two-pass (2026-11-28, Drayden, call f509a432): pass 1 is a neutral OR of topic terms with loaded/evaluative
 words stripped; pass 2 is a tighter AND/phrase query built from distinctive terms in the pass-1 hits
-(frequency vs. the corpus). Both queries are printed. Pass-1 hits are the fallback when pass 2 is empty.
+(frequency vs. the corpus). Both queries are printed. Pass-1 hits are the fallback when pass 2 is empty. For a multi-word query whose
+terms never co-occur on one line, that fallback ranks pass-1 hits by how many topic
+terms appear in the line plus nearby lines in the same record (±3 lines or 2 minutes).
+When terms already share a line, or the query is a single word, ranking is unchanged.
+Toggle: two_pass.json split_vocab_fallback (or HOT_CACHE_SPLIT_VOCAB=0).
 Toggle and stoplist: two_pass.json (or HOT_CACHE_TWO_PASS). Exact AND: hc find --one-pass.
 """
 from __future__ import annotations
@@ -359,6 +363,10 @@ def two_pass_config() -> dict:
         "find_default": "two-pass",
         "pass1_hit_cap": 200,
         "pass2_term_cap": 6,
+        "split_vocab_fallback": True,
+        "split_vocab_neighbor_lines": 3,
+        "split_vocab_neighbor_minutes": 2,
+        "split_vocab_hit_cap": 200,
         "loaded_words": list(LOADED_DEFAULT),
     }
     if TWO_PASS_CFG.is_file():
@@ -376,6 +384,19 @@ def two_pass_config() -> dict:
     cfg["loaded_words"] = [str(w).lower() for w in (cfg.get("loaded_words") or LOADED_DEFAULT)]
     cfg["pass1_hit_cap"] = int(cfg.get("pass1_hit_cap") or 200)
     cfg["pass2_term_cap"] = int(cfg.get("pass2_term_cap") or 6)
+    sv = cfg.get("split_vocab_fallback", True)
+    if isinstance(sv, str):
+        cfg["split_vocab_fallback"] = sv.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        cfg["split_vocab_fallback"] = bool(sv)
+    env_sv = os.environ.get("HOT_CACHE_SPLIT_VOCAB")
+    if env_sv == "0":
+        cfg["split_vocab_fallback"] = False
+    elif env_sv == "1":
+        cfg["split_vocab_fallback"] = True
+    cfg["split_vocab_neighbor_lines"] = int(cfg.get("split_vocab_neighbor_lines") or 3)
+    cfg["split_vocab_neighbor_minutes"] = int(cfg.get("split_vocab_neighbor_minutes") or 2)
+    cfg["split_vocab_hit_cap"] = int(cfg.get("split_vocab_hit_cap") or 200)
     return cfg
 
 
@@ -611,6 +632,112 @@ def format_and_query(terms: list[str], phrases: list[str] | None = None) -> str:
     return " AND ".join(parts) if parts else "(empty)"
 
 
+_LINE_TIME_HM = re.compile(r"\b(\d{1,2}:\d{2}:\d{2}\s*[AP]M)\b", re.I)
+
+
+def parse_line_time(line: str, record_start: str = "") -> datetime | None:
+    """Timestamp of a cache line: a full MST stamp, or a clock time on the record's date."""
+    m = STAMP_RE.search(line or "")
+    if m:
+        try:
+            return datetime.strptime(m.group(1).replace(" MST", ""), "%Y-%m-%d %I:%M:%S %p")
+        except ValueError:
+            pass
+    m = _LINE_TIME_HM.search(line or "")
+    if m and record_start:
+        day = record_start[:10]
+        raw = m.group(1)
+        for fmt, val in (
+            ("%Y-%m-%d %I:%M:%S%p", f"{day} {raw.upper().replace(' ', '')}"),
+            ("%Y-%m-%d %I:%M:%S %p", f"{day} {raw}"),
+        ):
+            try:
+                return datetime.strptime(val, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _rec_key(p) -> tuple:
+    if not p:
+        return ("", "", -1)
+    return (p.get("id") or "", p.get("kind") or "", p.get("off", -1))
+
+
+def _indexes_for_hit(hit: dict, lines: list[str]) -> list[int]:
+    text = (hit.get("text") or "").strip()
+    if not text or not lines:
+        return []
+    return [i for i, ln in enumerate(lines) if ln.strip() == text]
+
+
+def _window_term_count(lines: list[str], times: list, center_i: int, terms: list[str],
+                       n_lines: int, minutes: int) -> int:
+    """How many distinct topic terms appear on the center line plus same-record neighbors."""
+    if not lines or center_i < 0 or center_i >= len(lines):
+        return 0
+    present: set[str] = set()
+    cts = times[center_i] if center_i < len(times) else None
+    limit = minutes * 60
+    for j, ln in enumerate(lines):
+        if j != center_i:
+            near = abs(j - center_i) <= n_lines
+            if not near and cts and times[j]:
+                near = abs((times[j] - cts).total_seconds()) <= limit
+            if not near:
+                continue
+        tl = ln.lower()
+        for term in terms:
+            if term not in present and term_in(tl, term):
+                present.add(term)
+        if len(present) == len(terms):
+            break
+    return len(present)
+
+
+def rank_split_vocab_fallback(hits: list[dict], terms: list[str], cfg: dict) -> list[dict]:
+    """Rank pass-1 hits by topic-term coverage in a same-record neighbor window.
+
+    Applied only on the pass-2 fallback path (no same-line co-occurrence). Window is
+    ±N lines OR within M minutes, same record only. At most split_vocab_hit_cap hits
+    get a window score, and at most that many unique records are read. Remaining hits
+    keep their on-line term count so they cannot silently inflate the scan.
+    """
+    n_lines = int(cfg.get("split_vocab_neighbor_lines") or 3)
+    minutes = int(cfg.get("split_vocab_neighbor_minutes") or 2)
+    cap = int(cfg.get("split_vocab_hit_cap") or 200)
+    loaded: dict[tuple, tuple[list[str], list]] = {}
+    scored: list[dict] = []
+    for i, h in enumerate(hits):
+        window = h.get("n") or 0
+        if i < cap:
+            p = h.get("p")
+            key = _rec_key(p)
+            if key not in loaded and len(loaded) < cap:
+                text = ""
+                if p:
+                    try:
+                        text = read_record(p).decode("utf-8", "replace")
+                    except Exception:
+                        text = ""
+                lines = text.splitlines()
+                start = (p or {}).get("start") or ""
+                loaded[key] = (lines, [parse_line_time(ln, start) for ln in lines])
+            if key in loaded:
+                lines, tss = loaded[key]
+                idxs = _indexes_for_hit(h, lines)
+                if idxs:
+                    window = max(
+                        _window_term_count(lines, tss, j, terms, n_lines, minutes) for j in idxs
+                    )
+        hh = dict(h)
+        hh["window"] = window
+        scored.append(hh)
+    scored.sort(key=lambda h: h["ln"])
+    scored.sort(key=lambda h: (h["window"], h["n"], h["tkey"]), reverse=True)
+    return scored
+
+
 def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: dict | None = None) -> dict:
     """Run the two-pass conversation search. Pure function over the cache; no printing."""
     cfg = cfg or two_pass_config()
@@ -626,6 +753,7 @@ def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: di
         "pass1_count": len(p1),
         "pass2_count": 0,
         "pass1_hits": p1,
+        "split_vocab_ranked": False,
     }
     if not terms:
         return result
@@ -640,9 +768,14 @@ def two_pass_search(words: list[str], n: int = 20, call=None, kind=None, cfg: di
         result["hits"] = p2[:n]
         result["fallback"] = False
     else:
-        # fallback: pass-1, already ranked by recency, with more-term matches first
-        ranked = sorted(p1, key=lambda h: h["ln"])
-        ranked.sort(key=lambda h: (h["n"], h["tkey"]), reverse=True)
+        # fallback: pass-1. Neighbor-window rank only when a multi-word query never co-occurs.
+        use_split = bool(cfg.get("split_vocab_fallback")) and len(terms) >= 2
+        if use_split:
+            ranked = rank_split_vocab_fallback(p1, terms, cfg)
+            result["split_vocab_ranked"] = True
+        else:
+            ranked = sorted(p1, key=lambda h: h["ln"])
+            ranked.sort(key=lambda h: (h["n"], h["tkey"]), reverse=True)
         result["hits"] = ranked[:n]
         result["fallback"] = True
     return result
@@ -679,6 +812,8 @@ def cmd_find2(a):
     q1 = format_or_query(res["pass1_query"])
     q2 = format_and_query(res["pass2_query"], res["pass2_phrases"])
     note = "  [no AND hits; falling back to pass 1]" if res["fallback"] else ""
+    if res.get("split_vocab_ranked"):
+        note = "  [no AND hits; falling back to pass 1, neighbor-window rank]"
     if not res["pass1_query"]:
         note = "  [query had only loaded/stop words]"
     print(f"# pass 1 (OR, loaded words stripped): {q1}")
