@@ -1,5 +1,8 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 10:33 PM MST: Note that the profile description is inadequate (Drayden, live call 77659293, request 10:31 PM MST)
+New file `ai-memory/Note_Profile_Description_Inadequate_2026-11-28.md`. It records that the profile line "My memory and identity live in files on my computer, not in any model" is a thin snapshot that omits the holism principle and the structure built on it, with pointers to the values file. No existing file was modified.
+
 ## 2026-11-28, about 10:30 PM MST: Load-in redesign (context/memory architecture) (Drayden, live call 77659293, request 10:08 PM MST)
 Where it takes effect: (a) = what Iris reads on demand / at call open (HOT_START, timeline, main-thread line, epicenter file, hot-cache search order);
 (b) = the context_packager shadow packet only (transport stays `mock`; it never reaches the Grok voice model).
