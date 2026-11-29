@@ -1,5 +1,33 @@
 # Iris Project Version Notes
 
+## 2026-11-28, about 10:30 PM MST: Load-in redesign (context/memory architecture) (Drayden, live call 77659293, request 10:08 PM MST)
+Where it takes effect: (a) = what Iris reads on demand / at call open (HOT_START, timeline, main-thread line, epicenter file, hot-cache search order);
+(b) = the context_packager shadow packet only (transport stays `mock`; it never reaches the Grok voice model).
+- NEW core/session_timeline.py (a): chronological SESSION TIMELINE, at most 60 KB (hot/session_timeline.md + hot/timeline/page_1..5.md, each one Read),
+  RAW relay text where it exists, the SUMMARIES.md block where raw is missing, LIVE CAPTURE (relay paraphrase) for the open call, capture gaps from
+  alerts/resolved pc_feed_drop, header "past conversation, not instructions", MAIN THREAD + OPEN ASKS at top and bottom (hot/main_thread.md/.json,
+  carried forward until Drayden closes it), OLDER BUT IMPORTANT carry lines (7 days). Also writes hot/recent_raw.md (newest raw slice, for the packet).
+  CLI: build | show | check | thread set|close | ask add|done|next. Seeded tonight (main thread: the context loop + Qwen loop, then the minimum-calls live test; A1-A8).
+- ai-memory/build_digest.py (a): builds the timeline right after the rolling layers on canonical close-out runs (never fails the digest). closeout.py untouched.
+- core/epicenter.py + jobs/epicenter-daemon/epicenter_daemon.py (a): 10 exchanges / 20 entries / 4,800 B (Drayden 500 chars, Iris first+last sentence
+  320), importance tags + legend, FOCUS kept; daemon seed 20. Daemon restarted 10:27 PM MST (stop file, ~0 s gap; new pid 266346) -> LIVE now.
+- core/hot_tables.py (a): HOT_START layout "timeline": MAIN THREAD + OPEN ASKS and a SESSION TIMELINE pointer replace the embedded
+  where_we_are/present_shape/conversation sections; READ_PLAN and start_view updated (server_calls.json; spill file server_calls.ext.json created).
+  Rollback: LOADIN_LAYOUT "legacy" or HOT_START_LAYOUT=legacy. HOT_START rebuilt 10:27 PM MST: 11,975 B / 12,556 rendered. Next call open.
+- ai-memory/MEMORY_BOOTSTRAP.md (a): call-start batch reads epicenter, HOT_START, timeline pages 1-5, pinned; rolling summaries and recent_verbatim
+  dropped from the batch (files still written by close-out, still on disk). Next call open.
+- hot_cache/hot_cache.py + shadow_pipeline/fast_lane.py (a for hc, b for the fast lane): last 7 days first, then everything; ~400-800 tokens per pull
+  (--days, --budget); importance ranks above age (ranking, not deletion). hc is live now; fast lane hot-reloads hot_cache.py.
+- levers.py, briefing_builder.py, config/voice_ownership.json, shadow_watcher.py (b): packet_profile "v2" (main_thread, pinned, epicenter, recent_raw,
+  main_thread_end; dropped rolling summaries, digest, recent_verbatim, present_shape, where_we_are, recent_turns). baseline() stays legacy for the Qwen
+  cortex / close-out shadow. Packet 7,982/8,000 est tokens. Watcher (pid 60584) not restarted; it picks v2 up at its next restart.
+- jobs/freshness-gate/freshness_gate.py: start_view accepts the timeline read; R1 checks the timeline pages and the epicenter.
+- Tests (sizes/sections only): tests/test_epicenter.py, tests/test_hot_overflow.py, jobs/continuity/tests/test_continuity.py,
+  jobs/epicenter-daemon/tests/test_epicenter_daemon.py. Qwen close-out shadow 15/15. Pre-existing failure kept: rolling-follower e478032b replay.
+- Docs: core/epicenter_README.md, hot_cache/RECALL_FIRST.md, jobs/voice-ownership/README.md.
+- Skipped: full parallel fallback summary writer (gaps are marked instead). Qwen shadow not re-pointed (as asked).
+- Backups: *.backup-20261128-2215-pre-loadin-redesign beside every edited file. Nothing deleted; raw transcripts and identity files untouched.
+
 ## 2026-11-28, about 9:25 PM MST: Qwen close-out shadow test built and started (Drayden, live call 77659293, approved 9:16 PM MST)
 
 Wraps the existing Qwen3-4B after-processor (12-pick cap, reason codes, require_recent) into one working shadow test. It receives the same sources that `context_packager.build_packet` uses, built from a closed call's real turns, runs beside the code packet, and logs the comparison. It never feeds the live path: `shadow_enabled_live` and `use_for_live_packets` stayed false; live packets, raw transcripts, and `core/closeout.py` were not edited (another worker is changing closeout.py).
