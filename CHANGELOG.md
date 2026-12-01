@@ -1,3 +1,5 @@
+- 2026-12-01 1:31 PM MST: First live launch crashed at opener paste (xclip hang with captured pipes, 20 s timeout). Fixed paste_send in launcher/grokbot_window.py to send xclip output to DEVNULL; backup grokbot_window.py.backup-20261201-1330-pre-xclip.
+
 ## 2026-12-01, about 1:26 PM MST: pc_host restarted on <PC_HOSTNAME> with /play live; Iris Call shortcut created (Drayden, t3335u)
 
 ## 2026-12-01, about 1:20 PM MST: Staged voice-loop files copied to <PC_HOSTNAME>; Iris Call shortcut not created (PC dropped after the copy) (Drayden, t3330s10267 / t3331u / t3332u)

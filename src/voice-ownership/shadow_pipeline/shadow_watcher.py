@@ -103,7 +103,16 @@ def guest_here() -> bool:
     return bool(c.get("guest_here")) or (ROOT / "jobs/audio-enrich/GUEST_HERE").is_file()
 
 
+def _loop_running() -> bool:
+    import subprocess as _sp
+    r = _sp.run(["pgrep", "-f", "voice-ownership/launcher/voice_loop.py run"], capture_output=True, text=True)
+    return bool(r.stdout.strip())
+
+
 def call_live(now: float) -> tuple[bool, str]:
+    # 2026-12-01 (t3339u): our own box loop is the call now; there is no Grok Bot voice call to detect
+    if _loop_running():
+        return True, "iris box loop running"
     s = _json(SUP_STATUS)
     if not s:
         return False, "no supervisor status"
