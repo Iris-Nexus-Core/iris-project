@@ -11,8 +11,8 @@ hover tooltip OCR reads "Start voice chat".
 
 Limits: OCR misreads some characters; only the visible part of the chat is read (the app scrolls to the newest message,
 so the top of a very long reply can be lost); coordinates assume the fixed 1440x960 window this module sets; an app
-update that moves the layout breaks the points (re-measure with `shot`). read_new returns only the newest left-aligned
-assistant bubble (user packets are right-aligned) and drops packet-like or over-long text. Reading replies from the
+update that moves the layout breaks the points (re-measure with `shot`). read_new OCRs only the lower-left assistant
+column, returns the newest bubble once it is stable across two fast polls, and drops packet-like or over-long text. Reading replies from the
 bot transcript or the app's own copy button would be more exact; see launcher/README.md.
 
 CLI: status | shot | targets | open-target NAME | send-dry FILE | send FILE | read | read-assistant | call-check | call-start | relaunch
@@ -202,6 +202,13 @@ ASSISTANT_X_FRAC = 0.40
 MAX_REPLY_CHARS = 2000
 OCR_WORD_MIN_CONF = 30
 LINE_Y_TOL = 24  # tesseract y on the 2x crop
+# Fast read (2026-12-01 4:16 PM MST test: full-chat OCR of a 26k-char packet screen was ~2 s/poll
+# plus a 1 s sleep and a 2.5 s wall-clock settle, ~29 s for a 91-char reply). Crop to the lower-left
+# assistant column, poll quickly, and return after 2 identical polls (~1-1.5 s settle).
+READ_POLL_S = 0.35
+READ_STABLE_POLLS = 2
+ASSISTANT_CROP_X_FRAC = 0.42   # left column; user bubble starts ~0.43 of the chat width
+ASSISTANT_CROP_Y0_FRAC = 0.30  # skip the top 30% (newest bubble sits at the bottom)
 
 PACKET_MARKERS = (
     "[Iris context",
@@ -292,6 +299,41 @@ def ocr_words(region_name="chat", img=None):
     return words_from_tsv(r.stdout), crop.width, crop.height
 
 
+def assistant_crop_box():
+    """Screen box for the lower-left assistant column inside the chat region. Even width/height for x11grab."""
+    x0, y0, x1, y1 = _abs(CFG["regions_rel"]["chat"])
+    w, h = x1 - x0, y1 - y0
+    cx0, cy0 = x0, y0 + int(h * ASSISTANT_CROP_Y0_FRAC)
+    cx1, cy1 = x0 + int(w * ASSISTANT_CROP_X_FRAC), y1
+    if (cx1 - cx0) % 2:
+        cx1 += 1
+    if (cy1 - cy0) % 2:
+        cy1 += 1
+    return [cx0, cy0, cx1, cy1]
+
+
+def shot_region(box, name="ocr_assistant") -> Path:
+    """Grab only the given screen box (not the full 1920x1200). Writes shots/<name>.png."""
+    SHOTS.mkdir(exist_ok=True)
+    pth = SHOTS / f"{name}.png"
+    w, h = box[2] - box[0], box[3] - box[1]
+    sh(["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab", "-video_size", f"{w}x{h}",
+        "-i", f"{CFG['display']}+{box[0]},{box[1]}", "-frames:v", "1", str(pth)])
+    return pth
+
+
+def ocr_assistant_words():
+    """OCR the lower-left assistant column only, so a dense user-packet bubble is never tesseracted."""
+    from PIL import Image
+    box = assistant_crop_box()
+    path = shot_region(box, "ocr_assistant")
+    crop = Image.open(path)
+    crop2 = crop.resize((crop.width * 2, crop.height * 2))
+    crop2.save(path)
+    r = sh(["tesseract", str(path), "-", "--psm", "6", "tsv"], timeout=60)
+    return words_from_tsv(r.stdout), crop2.width, crop2.height
+
+
 def cluster_lines(words, y_tol=LINE_Y_TOL):
     lines = []
     for l, t, w, h, txt, conf in sorted(words, key=lambda z: (z[1], z[0])):
@@ -320,9 +362,14 @@ def assistant_text_from_words(words, width, x_frac=ASSISTANT_X_FRAC) -> str:
 
 
 def read_assistant(img=None) -> str:
-    """Visible assistant (left-aligned) chat text only. User/packet bubbles are ignored."""
-    words, width, _ = ocr_words("chat", img=img)
-    return assistant_text_from_words(words, width)
+    """Visible assistant text in the lower-left chat column only. User/packet bubbles are ignored."""
+    if img is not None:
+        words, width, _ = words_from_image(img)
+        # Full 2x chat crops are ~1960 px wide and still need the x filter; a left-column crop does not.
+        x_frac = ASSISTANT_X_FRAC if width >= 1200 else 1.0
+        return assistant_text_from_words(words, width, x_frac=x_frac)
+    words, width, _ = ocr_assistant_words()
+    return assistant_text_from_words(words, width, x_frac=1.0)
 
 
 def _fuzzy_sent_line(line: str, sent_text: str) -> bool:
@@ -364,30 +411,32 @@ def parse_assistant_reply(words, width, before: str = "", sent_text: str = "") -
 
 
 def read_new(before: str, sent_text: str = "", timeout=None) -> str:
-    """Poll until a new left-aligned assistant bubble is stable; never return user-packet text.
+    """Poll the lower-left assistant column until a new bubble is stable across READ_STABLE_POLLS
+    consecutive OCR reads (~1-1.5 s settle at READ_POLL_S). Never return user-packet text.
 
     `before` should be the assistant-only snapshot from read_assistant() taken just before paste_send.
     Window changes that are only the user packet do not count as a reply; the wait continues until a
     new assistant bubble appears or the timeout is reached. Packet-like or over-long text is dropped.
     """
     timeout = timeout or CFG["reply_timeout_s"]
-    t0, last, still = time.time(), before or "", time.time()
+    t0, last, stable = time.time(), before or "", 0
     while time.time() - t0 < timeout:
-        time.sleep(1.0)
+        time.sleep(READ_POLL_S)
         try:
             cur = read_assistant()
         except Exception as e:
             log(f"read_new ocr error: {e!r}")
             continue
         if cur != last:
-            last, still = cur, time.time()
+            last, stable = cur, 1
             continue
-        if cur != before and time.time() - still >= CFG["reply_stable_s"] and "Making progress" not in cur:
+        stable += 1
+        if cur != before and stable >= READ_STABLE_POLLS and "Making progress" not in cur:
             cand = guard_reply(new_assistant_text(before, last, sent_text))
             if cand:
                 return cand
             # New text was packet-like (or empty after the guard). Wait for a later assistant bubble.
-            before, still = last, time.time()
+            before, stable = last, 0
     return guard_reply(new_assistant_text(before, last, sent_text))
 
 
