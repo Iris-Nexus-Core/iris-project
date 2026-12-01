@@ -1,3 +1,10 @@
+## 2026-12-01, about 11:30 AM MST: Shadow watcher restarted, first packet review done, post-call review script built (Drayden, chat t3293u/t3294u)
+
+- **First review.** 651 of the 978 packets reviewed: all 581 of call 77659293 and 70 sampled from the five other calls; 58 were hand-read, the rest rule-scored (rule calibrated against the hand reads). One line per packet appended to `jobs/voice-ownership/shadow_eval/observations.jsonl` (review_id `initial-2026-12-01`). Findings and proposals (none applied): `shadow_eval/review_2026-12-01.md`. Hand-read judgments: `judged_reads_2026-12-01.jsonl`.
+- **New in `shadow_eval/`:** `review_lib.py` (shared readers and scoring; `build_timeline` now takes an optional day list), `initial_review.py`, `select_sample.py`, `show_cards.py`, `pk.py`, `add_judged.py`, `post_call_review.py` (mechanical pass, hand-review queue, drift check, call-end detection), `baseline.json` (pinned identity and guardrails hashes, profile settings, score and size baselines), `drift_flags.jsonl`, `review_queue.jsonl` (empty), `post_call_state.json`, `post_call_reviews/<call>/`, `ROUTINE_PROMPT.md` (routine text and recommended trigger).
+- **Not changed:** no lever, config, builder, fast-lane, identity, guardrails or HOT_START file; no routine created or unpaused; no other paused process restarted (thinking box, epicenter, audio pipe, Qwen waiter); PC not touched; nothing sent.
+- Backup: `CHANGELOG.md.backup-20261201-1128-pre-shadow-review`. Nothing deleted.
+
 
 - Pointer `ai-memory/notes/X_Post_Grok_Deficiencies_and_Farzad_Video_2026-11-29.md`: one status sentence updated to mention 2.6.
 - Reference only. No routine unpaused, no process restarted, no identity/HOT_START/bootstrap/daemon/structure file edited. Not mirrored to OneDrive. Iris work remains paused.
