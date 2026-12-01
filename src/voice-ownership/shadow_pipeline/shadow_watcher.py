@@ -43,6 +43,7 @@ sys.path.insert(0, str(VO))
 import context_packager                      # noqa: E402
 from context_packager import levers as LV    # noqa: E402
 from context_packager import Piece, est_tokens, FORMATTERS, sha256_text  # noqa: E402
+from context_packager import live_context as LC   # noqa: E402  live tail / current-call turns / epicenter freshness (2026-12-01)
 from shadow_pipeline import fast_lane         # noqa: E402
 sys.path.insert(0, str(VO.parent.parent / "core"))
 import briefing_builder as BB                 # noqa: E402  one builder, full mode (2026-11-28, call f509a432)
@@ -216,7 +217,8 @@ def _levers_module():
 
 
 def build_shadow_packet(user_text: str, query_text: str | None = None, sources: dict | None = None,
-                        levers: dict | None = None, segdir: Path | None = None) -> tuple[object, dict]:
+                        levers: dict | None = None, segdir: Path | None = None,
+                        live: dict | None = None) -> tuple[object, dict]:
     """Deterministic packet + fast-lane section. The fast lane is reserved off the total cap first, so the
     packet stays within total_cap_tokens. The levers packager always keeps where_we_are (source-order head)
     and trims TRIM_FOR_WWA (pinned first) if needed; locked load-time slices are never touched.
@@ -226,9 +228,11 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
     lv = _levers_module()
     base = levers or getattr(lv, "active_levers", lv.baseline)()   # v2 profile (load-in redesign, 2026-11-28)
     cap = base.get("total_cap_tokens") or 8000
-    fl = fast_lane.search(query_text if query_text is not None else user_text, segdir=segdir)
+    fl = fast_lane.search(query_text if query_text is not None else user_text, segdir=segdir,
+                          before_unix=(live or {}).get("fast_before"), now_unix=(live or {}).get("ask_t"))
     t1 = time.perf_counter()
-    sources = sources if sources is not None else BB.load_sources()
+    sources = dict(sources) if sources is not None else BB.load_sources()
+    lc_rep = _apply_live_context(base, sources, live)
     fl_text = fast_lane.render(fl)
     fl_tok = est_tokens(fl_text) if fl_text else 0
     lev2 = copy.deepcopy(base)
@@ -278,7 +282,34 @@ def build_shadow_packet(user_text: str, query_text: str | None = None, sources: 
                       "total": round((t2 - t0) * 1000, 2)},
         "levers_mtime": _LEV["mtime"],
     }
+    if lc_rep:
+        report["live_context"] = lc_rep
     return pkt, report
+
+
+def _apply_live_context(base: dict, sources: dict, live: dict | None) -> dict | None:
+    """v2 only (2026-12-01, Drayden t3307s). Mutates `sources` (a copy): live_tail, recent_raw (this call's own raw
+    turns), epicenter (stubs resolved, newer relays/replies appended). Returns a small report for the log."""
+    if base.get("layout") != "v2" or live is None:
+        return None
+    cfg = base.get("live_context") or {}
+    if not cfg.get("enabled", True):
+        return {"enabled": False}
+    sp, ask_t, cs = live.get("speech") or [], live["ask_t"], live.get("call_start")
+    rep = {"enabled": True, "ask_t": round(ask_t, 1), "speech_lines": len(sp), "call_start": cs}
+    if base.get("active_turn_extras", {}).get("live_tail", {}).get("include", False):
+        sources["live_tail"] = LC.live_tail_text(sp, ask_t, cfg)
+        rep["live_tail_tokens"] = est_tokens(sources["live_tail"]) if sources["live_tail"] else 0
+    prev = sources.get("recent_raw", "")
+    cur = LC.current_call_text(sp, ask_t, cs, prev, cfg)
+    if cur.strip():
+        sources["recent_raw"] = cur
+    rep["recent_raw_source"] = "current_call" if cur.strip() else "previous_call_file"
+    epi0 = sources.get("epicenter", "")
+    sources["epicenter"] = LC.resolve_epicenter(epi0, live.get("items") or [], ask_t, cs, exclude_from=ask_t, cfg=cfg)
+    rep["stubs_resolved"] = epi0.count('"[see anchor]"') - sources["epicenter"].count('"[see anchor]"')
+    rep["epicenter_live_entries"] = sources["epicenter"].count("\nEp-live-")
+    return rep
 
 
 def iris_context_snapshot() -> dict:
@@ -305,6 +336,16 @@ class Watcher:
         self.st.setdefault("turns", 0)
         self.health = {"pid": os.getpid(), "started": now_mst(), "shadow_only": SHADOW_ONLY,
                        "transport_used": None, "turns_logged": 0, "skipped_short": 0, "errors": 0}
+        self.raw = LC.RawSpeechLog(LOGDIR / "raw_speech.jsonl")       # verbatim ASR finals, whole call (2026-12-01)
+        self._raw_trim_at = 0.0
+
+    def live_ctx(self, source: str, extra: dict) -> dict:
+        ask_t = extra.get("first_box_s") or _mst_to_unix(extra.get("relay_time")) or time.time()
+        cs = self.st.get("call_started")
+        days = sorted({datetime.fromtimestamp(t, TZ).strftime("%Y-%m-%d") for t in (ask_t - 86400, ask_t, time.time())})
+        lo = max(cs or 0, ask_t - 3 * 3600)
+        return {"ask_t": ask_t, "call_start": cs, "speech": self.raw.lines(lo, ask_t),
+                "items": LC.load_live_items(days)}
 
     def save(self):
         tmp = STATE.with_suffix(".tmp")
@@ -319,7 +360,12 @@ class Watcher:
 
     def log_turn(self, source: str, user_text: str, query_text: str, extra: dict, backfill: bool):
         t_start = time.time()
-        pkt, rep = build_shadow_packet(user_text, query_text)
+        try:
+            live = self.live_ctx(source, extra)
+        except Exception as e:      # live context must never fail a packet
+            live = None
+            self.health["live_ctx_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        pkt, rep = build_shadow_packet(user_text, query_text, live=live)
         self.st["turns"] += 1
         ids = call_ids()
         tag = ids.get("call8") or ids.get("epicenter_call") or "nocall"
@@ -346,6 +392,13 @@ class Watcher:
 
     def step(self, now: float, backfill: bool = False, flush: bool = False) -> int:
         n = 0
+        try:
+            self.raw.ingest(WORDS, WORDS_IRIS)
+            if now - self._raw_trim_at > 600:
+                self._raw_trim_at = now
+                self.raw.trim(now)
+        except Exception as e:
+            self.health["raw_log_error"] = f"{type(e).__name__}: {str(e)[:120]}"
         finals = read_finals(WORDS)
         iris = read_finals(WORDS_IRIS)
         for t in segment_turns(finals, iris, self.st["asr_after"], now, flush=flush):
@@ -394,6 +447,9 @@ class Watcher:
                     time.sleep(IDLE_POLL_S)
                     continue
                 if live:
+                    if not live_prev:       # call just started: remember when (live context uses it as the call's start)
+                        self.st["call_started"] = now
+                        self.save()
                     n = self.step(now, backfill=first)
                     first = False
                     self.write_health(state="live", call_live=True, live_reason=why, new_turns=n)
