@@ -37,6 +37,30 @@ HIT_CHARS = 320
 SECTION_CAP_TOKENS = 600
 KIND_PREF = {"raw-final": 0, "raw-variant": 0, "raw-pc": 1, "relay": 1, "app-render": 2, "epicenter-closed": 3}
 
+# Active-rules overlay (context cortex evaluate-and-adjust loop; Drayden, live call 77659293, 2026-11-28 10:54 PM MST):
+# the constants above are the defaults; live_cortex/adjustments/active_rules.json may override them, allowlisted and
+# bounds-checked at read time. Any error -> the constants above.
+_ARM = {"m": None, "tried": False}
+
+
+def _knob(name: str, default: int) -> int:
+    if not _ARM["tried"]:
+        _ARM["tried"] = True
+        try:
+            import importlib.util as _u
+            import os as _os
+            f = _os.environ.get("IRIS_ACTIVE_RULES_MODULE") or str(Path(__file__).resolve().parent.parent
+                                                                    / "live_cortex" / "active_rules.py")
+            sp = _u.spec_from_file_location("iris_active_rules_fl", f)
+            m = _u.module_from_spec(sp); sp.loader.exec_module(m)
+            _ARM["m"] = m
+        except Exception:
+            _ARM["m"] = None
+    try:
+        return _ARM["m"].get(f"fast_lane.{name}", default) if _ARM["m"] else default
+    except Exception:
+        return default
+
 STOP = set("""the and for that this with have from your about what when where were was are you not but all can will
 just they them then than there their these those into also because been being could would should which while who whom
 whose does doing done did dont don't its it's i'm im ive i've youre you're we're were weve we've going gonna wanna
@@ -52,7 +76,8 @@ _STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} [AP]M MST)")
 _SEG = re.compile(r"^(seg-\d{4}\.log):(\d+):(\d+):(.*)$")
 
 
-def keywords(text: str, k: int = MAX_KEYWORDS) -> list[str]:
+def keywords(text: str, k: int | None = None) -> list[str]:
+    k = _knob("MAX_KEYWORDS", MAX_KEYWORDS) if k is None else k
     seen, out = set(), []
     for w in _WORD.findall((text or "").lower()):
         w = w.strip("'-")
@@ -147,14 +172,15 @@ class FastLaneResult:
         return d
 
 
-def search(text: str, segdir: Path | None = None, max_hits: int = MAX_HITS) -> FastLaneResult:
+def search(text: str, segdir: Path | None = None, max_hits: int | None = None) -> FastLaneResult:
     t0 = time.perf_counter()
+    max_hits = _knob("MAX_HITS", MAX_HITS) if max_hits is None else max_hits
     r = FastLaneResult(keywords=keywords(text))
     try:
         if not r.keywords:
             r.miss_reason = "no_keywords"
             return r
-        if len(r.keywords) == 1 and len(r.keywords[0]) < SINGLE_KEYWORD_MIN_LEN:
+        if len(r.keywords) == 1 and len(r.keywords[0]) < _knob("SINGLE_KEYWORD_MIN_LEN", SINGLE_KEYWORD_MIN_LEN):
             r.miss_reason = "single_short_keyword"      # one short common word matches noise across the cache
             return r
         hc = _hc()
@@ -221,8 +247,10 @@ def _neg(tkey: str) -> str:
     return "".join(chr(ord("9") - ord(ch) + ord("0")) if ch.isdigit() else ch for ch in tkey) or "~"
 
 
-def render(res: FastLaneResult, cap_tokens: int = SECTION_CAP_TOKENS, cpt: int = 4) -> str:
+def render(res: FastLaneResult, cap_tokens: int | None = None, cpt: int = 4) -> str:
     """Section text: verbatim raw lines (clipped), each with call id, kind and MST time. '' on a miss."""
+    cap_tokens = _knob("SECTION_CAP_TOKENS", SECTION_CAP_TOKENS) if cap_tokens is None else cap_tokens
+    hit_chars = _knob("HIT_CHARS", HIT_CHARS)
     if not res.hits:
         return ""
     head = ("[fast lane: past raw lines from the hot cache matching words in Drayden's turn; verbatim; "
@@ -230,8 +258,8 @@ def render(res: FastLaneResult, cap_tokens: int = SECTION_CAP_TOKENS, cpt: int =
     lines, used = [head], len(head) // cpt + 1
     for h in res.hits:
         body = _STAMP.sub("", h["text"]).strip()
-        if len(body) > HIT_CHARS:
-            body = body[:HIT_CHARS] + " [...]"
+        if len(body) > hit_chars:
+            body = body[:hit_chars] + " [...]"
         ln = f"- {h['call']} {h['kind']} {h['time_mst']} | {body}"
         t = len(ln) // cpt + 1
         if used + t > cap_tokens:

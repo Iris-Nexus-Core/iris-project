@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 from pathlib import Path
 
@@ -81,8 +82,31 @@ def active_levers() -> dict:
     anything else -> legacy baseline())."""
     c = json.loads(CONFIG.read_text())
     if c.get("packet_profile") == "v2" and c.get("packet_levers_v2"):
-        return copy.deepcopy(c["packet_levers_v2"])
+        return _apply_active_rules(copy.deepcopy(c["packet_levers_v2"]))
     return copy.deepcopy(c["packet_levers"])
+
+
+def _apply_active_rules(lev: dict) -> dict:
+    """Overlay the v2 caps adopted between calls (live_cortex/adjustments/active_rules.json, allowlisted and
+    bounds-checked at read time; Drayden, live call 77659293, 2026-11-28 10:54 PM MST). Any error -> config values.
+    total_cap_tokens is never overridden here (Drayden set 8,000)."""
+    try:
+        import importlib.util as _u
+        f = os.environ.get("IRIS_ACTIVE_RULES_MODULE") or str(Path(__file__).resolve().parent.parent
+                                                              / "live_cortex" / "active_rules.py")
+        sp = _u.spec_from_file_location("iris_active_rules_lv", f)
+        m = _u.module_from_spec(sp); sp.loader.exec_module(m)
+        out = lev
+        for k, v in m.overrides("levers_v2.").items():
+            if k == "total_cap_tokens":
+                continue
+            try:
+                out = set_lever(out, k, v)
+            except (KeyError, TypeError):
+                continue
+        return out
+    except Exception:
+        return lev
 
 
 def _is_v2(levers: dict) -> bool:
