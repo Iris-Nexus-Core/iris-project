@@ -1,3 +1,5 @@
+## 2026-12-01, about 1:26 PM MST: pc_host restarted on <PC_HOSTNAME> with /play live; Iris Call shortcut created (Drayden, t3335u)
+
 ## 2026-12-01, about 1:20 PM MST: Staged voice-loop files copied to <PC_HOSTNAME>; Iris Call shortcut not created (PC dropped after the copy) (Drayden, t3330s10267 / t3331u / t3332u)
 
 ## 2026-12-01, about 1:25 PM MST: Iris voice loop built end to end on the box, smoke-tested with a stand-in reply; live sends still off (Drayden t3322u-t3328u)
