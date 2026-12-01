@@ -46,15 +46,17 @@ FILES = {
     "rolling_summary": "ai-memory/hot/rolling_summary.md",
     "main_thread": "ai-memory/hot/main_thread.md",          # v2 (2026-11-28 load-in redesign)
     "recent_raw": "ai-memory/hot/recent_raw.md",            # v2
+    "live_tail": "ai-memory/hot/live_tail.md",              # v2, 2026-12-01: never a file; the shadow watcher fills it (live_context.py)
 }
 LOAD_TIME = ["identity_core", "guardrails"]
 PER_TURN = ["pinned", "epicenter", "recent_turns", "where_we_are", "present_shape", "rolling_summary"]
 ORDER = LOAD_TIME + PER_TURN
 ROLE = {"identity_core": "system", "guardrails": "system", "pinned": "system"}
 # v2 layout (load-in redesign, 2026-11-28): per-turn order and the trim order when the cap is tight
-PER_TURN_V2 = ["main_thread", "pinned", "epicenter", "recent_raw", "main_thread_end"]
+PER_TURN_V2 = ["main_thread", "pinned", "epicenter", "live_tail", "recent_raw", "main_thread_end"]
 ORDER_V2 = LOAD_TIME + PER_TURN_V2
-TRIM_V2 = ("recent_raw", "pinned", "epicenter", "main_thread_end", "main_thread")
+TRIM_V2 = ("recent_raw", "pinned", "epicenter", "main_thread_end", "live_tail", "main_thread")
+_HDR = ("#", "[")        # header lines kept when a live section is trimmed (file headers start with #, built ones with [)
 IDENTITY_MODES = ("full", "condensed", "minimal")
 CUT = "[...trimmed...]"
 
@@ -267,9 +269,12 @@ def per_turn_sections_v2(levers: dict, sources: dict[str, str]) -> list[Piece]:
         texts["pinned"] = _tail_lines(sources.get("pinned", ""), levers["pinned_notes"]["cap_tokens"])
     if ex["epicenter"]["include"]:
         texts["epicenter"] = _tail_lines(sources.get("epicenter", ""), ex["epicenter"]["cap_tokens"])
+    lt = sources.get("live_tail") or ""      # 2026-12-01: built by shadow_watcher from raw speech (live_context.py); never read from disk
+    if ex.get("live_tail", {}).get("include", False) and lt.strip():
+        texts["live_tail"] = _tail_lines(lt, ex["live_tail"].get("cap_tokens"), header_prefix=_HDR)
     rr = _src_or_disk(sources, "recent_raw")
     if ex.get("recent_raw", {}).get("include", True) and rr.strip():
-        texts["recent_raw"] = _tail_lines(rr, ex.get("recent_raw", {}).get("cap_tokens"))
+        texts["recent_raw"] = _tail_lines(rr, ex.get("recent_raw", {}).get("cap_tokens"), header_prefix=_HDR)
     if ex.get("main_thread", {}).get("include", True) and mt.strip():
         sources["main_thread_end"] = main_thread_end_text(mt)
         texts["main_thread_end"] = sources["main_thread_end"]
@@ -348,7 +353,9 @@ def _retrim_piece(piece: Piece, cap_tok: int, sources: dict) -> Piece:
         text = ""
     elif piece.name == "recent_turns":
         text = recent_text(raw, cap_tok)
-    elif piece.name in ("pinned", "epicenter", "recent_raw"):
+    elif piece.name in ("live_tail", "recent_raw"):
+        text = _tail_lines(raw, cap_tok, header_prefix=_HDR)
+    elif piece.name in ("pinned", "epicenter"):
         text = _tail_lines(raw, cap_tok)
     else:
         text = _head_lines(raw, cap_tok)
