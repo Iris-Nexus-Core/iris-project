@@ -122,11 +122,19 @@ def drop_echo(lines: list[Speech], window_s: float = 6.0, overlap: float = 0.7) 
     """Drayden's mic also hears Iris. Drop a Drayden final whose content words are mostly inside an Iris final within
     window_s (speaker-channel bleed)."""
     iris = [(s.t, _cw(s.text)) for s in lines if s.who == "Iris"]
+    iris_txt = [(s.t, s.text) for s in lines if s.who == "Iris"]
+    try:
+        from . import echo_guard as EG          # 2026-12-01: playback windows + fuzzy match (echo suppression)
+        wins = EG.playback_windows()
+    except Exception:
+        EG, wins = None, []
     out = []
     for s in lines:
         if s.who == "Drayden":
             cw = _cw(s.text)
             if len(cw) >= 3 and any(abs(t - s.t) <= window_s and len(cw & c) / len(cw) >= overlap for t, c in iris):
+                continue
+            if EG is not None and EG.is_echo(s.t, s.text, iris_txt, wins):
                 continue
         out.append(s)
     return out
@@ -301,3 +309,101 @@ def resolve_epicenter(epi_text: str, items: list[dict], now_t: float, call_start
     if any(l.startswith("Ep-live-") for l in out_body):
         note = ["# Ep-live entries: relayed requests and replies newer than the epicenter file, added by the packet builder from the live capture."]
     return "\n".join(hdr + note + out_body)
+
+
+# ----------------------------------------------------------------- voice-loop call (2026-12-01, Drayden t3361u)
+TURNS_LOG = Path("/workspace/iris/jobs/voice-ownership/logs/shadow_pipeline/shadow_turns.jsonl")
+REPLY_INBOX = Path("/workspace/iris/jobs/voice-ownership/launcher/reply_inbox")
+HOT_DIR = Path("/workspace/iris/ai-memory/hot")
+EPI_UPDATED = re.compile(r"updated (\d{4}-\d\d-\d\d \d{1,2}:\d\d:\d\d [AP]M)")
+LAST_CARRIED = re.compile(r"last carried (\d{4}-\d\d-\d\d \d{1,2}:\d\d [AP]M MST)(?: at close-out of (\w+))?")
+
+
+def loop_exchanges(since: float, until: float, turns_log: Path = TURNS_LOG, inbox: Path = REPLY_INBOX,
+                   max_bytes: int = 600_000) -> list[dict]:
+    """This call's own exchanges on the voice loop: Drayden's closed ASR turns (echo-filtered by the watcher) from
+    shadow_turns.jsonl and Iris's replies from reply_inbox/<id>.txt. [{t, who, text, turn}] oldest first. Turns whose
+    speech started at/after `until` (the turn being built) are excluded."""
+    out = []
+    try:
+        size = turns_log.stat().st_size
+        with turns_log.open("rb") as fh:
+            fh.seek(max(0, size - max_bytes))
+            rows = fh.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return out
+    for ln in rows:
+        try:
+            r = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if r.get("input_source") != "raw_asr" or r.get("backfill"):
+            continue
+        t0 = float(r.get("first_box_s") or r.get("unix") or 0)
+        if t0 < since or t0 >= until - 0.5:
+            continue
+        tid = str(r.get("turn_id") or "")
+        num = tid.rsplit("#", 1)[-1]
+        out.append({"t": t0, "who": "Drayden", "text": (r.get("turn_text") or "").strip(), "turn": num})
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tid)
+        try:
+            for f in sorted(Path(inbox).glob(f"*-{safe}-*.txt")):
+                txt = f.read_text(encoding="utf-8", errors="replace").strip()
+                if txt:
+                    out.append({"t": f.stat().st_mtime, "who": "Iris", "text": txt, "turn": num})
+        except OSError:
+            pass
+    out.sort(key=lambda x: x["t"])
+    return out
+
+
+def epicenter_from_loop(epi_text: str, ex: list[dict], call_start: float | None, cfg: dict | None = None) -> str | None:
+    """Epicenter for a voice-loop call: the saved epicenter file is only trusted when it was updated during this call
+    (the epicenter daemon is running). Otherwise it is replaced by this call's own exchanges (newest 10), or, before
+    the first exchange, kept but labelled stale. Returns None when the normal path applies."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if not call_start:
+        return None
+    m = EPI_UPDATED.search(epi_text or "")
+    upd = None
+    if m:
+        try:
+            upd = datetime.strptime(m.group(1), "%Y-%m-%d %I:%M:%S %p").replace(tzinfo=TZ).timestamp()
+        except ValueError:
+            pass
+    if upd is not None and upd >= call_start - 60:
+        return None                                   # epicenter file is current for this call
+    when = m.group(1) + " MST" if m else "an unknown time"
+    call = re.search(r"EPICENTER \(call (\w+)", epi_text or "")
+    if not ex:
+        return ("# EPICENTER: STALE, NOT FROM THIS CALL. The saved epicenter below is from call "
+                + (call.group(1) if call else "?") + f" (updated {when}); nothing from the current call yet.\n" + (epi_text or ""))
+    ents = ex[-c["epicenter_max_entries"]:]
+    hdr = [f"# EPICENTER (current voice-loop call, started {fmt_clock(call_start)}; rebuilt each turn by the packet builder from "
+           "this call's ASR turns and Iris's replies; newest last)",
+           f"# The saved epicenter file (call {call.group(1) if call else '?'}, updated {when}) is stale and left out."]
+    body = []
+    for e in ents:
+        txt = _clip(e["text"], c["epicenter_text_chars"])
+        body.append(f'Ep-loop-{e["turn"]} {e["who"]} {fmt_clock(e["t"])} [' + ("asr" if e["who"] == "Drayden" else "reply")
+                    + f' t{e["turn"]}] ' + ('"' + txt + '"' if e["who"] == "Drayden" else 'spoken "' + txt + '"'))
+    return "\n".join(hdr + body)
+
+
+def label_main_thread(mt: str, ask_t: float) -> str:
+    """Prefix the carried-forward MAIN THREAD with a notice giving the date of the last close-out, so it never reads as
+    current."""
+    if not (mt or "").strip() or "CARRIED FORWARD" in mt[:200]:
+        return mt
+    m = LAST_CARRIED.search(mt)
+    if m:
+        try:
+            t = datetime.strptime(m.group(1).replace(" MST", ""), "%Y-%m-%d %I:%M %p").replace(tzinfo=TZ).timestamp()
+            age = f" ({max(0, int((ask_t - t) // 86400))} day(s) before this turn)"
+        except ValueError:
+            age = ""
+        when = f"last carried {m.group(1)}" + (f" at close-out of call {m.group(2)}" if m.group(2) else "") + age
+    else:
+        when = "date of last carry unknown"
+    return (f"[CARRIED FORWARD from the last close-out ({when}); NOT current. Saved state, background only; "
+            "this call's own turns are in epicenter, live_tail and recent_raw.]\n" + mt)

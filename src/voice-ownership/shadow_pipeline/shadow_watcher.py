@@ -71,7 +71,8 @@ LOCKF = LOGDIR / "watcher.lock"
 STOPF = LOGDIR / "WATCHER_STOP"
 CALL_OVERRIDE = LOGDIR / "call_override.json"
 
-TURN_GAP_S = 5.0
+TURN_GAP_S = 2.0          # default end-of-turn silence (s). Live value: launcher/config.json "turn_end_silence_s" (2026-12-01, t3385u)
+LAUNCHER_CFG = VO / "launcher" / "config.json"
 MAX_TURN_S = 60.0
 MIN_TURN_WORDS = 3
 POLL_S = 0.5
@@ -98,6 +99,45 @@ def _sha_file(p: Path) -> tuple[str | None, int]:
         return hashlib.sha256(b).hexdigest(), len(b)
     except OSError:
         return None, 0
+
+
+def turn_gap_s() -> float:
+    """End-of-turn silence knob, re-read each call so tuning needs no restart: launcher/config.json turn_end_silence_s."""
+    try:
+        v = float((_json(LAUNCHER_CFG, {}) or {}).get("turn_end_silence_s"))
+        return v if 0.5 <= v <= 15 else TURN_GAP_S
+    except (TypeError, ValueError):
+        return TURN_GAP_S
+
+
+def last_user_activity(now: float | None = None, lookback_s: float = 30.0, near_iris_s: float = 1.5) -> float:
+    """Unix time of the newest sign that Drayden is still talking: any non-empty mic partial or final, ignoring
+    ones that fall within near_iris_s of any Iris-channel (speaker) record, which is TTS echo. 0.0 if none."""
+    now = time.time() if now is None else now
+
+    def times(path: Path) -> list[tuple[str, float, str]]:
+        out = []
+        try:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return out
+        for ln in txt.splitlines()[-400:]:
+            try:
+                r = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            t = float(r.get("box_unix_s") or 0)
+            if t >= now - lookback_s and (r.get("text") or "").strip():
+                out.append((r.get("kind"), t, r["text"]))
+        return out
+
+    iris_t = [t for _, t, _ in times(WORDS_IRIS)]
+    best = 0.0
+    for _, t, _txt in times(WORDS):
+        if any(abs(t - it) <= near_iris_s for it in iris_t):
+            continue
+        best = max(best, t)
+    return best
 
 
 def guest_here() -> bool:
@@ -155,10 +195,14 @@ def read_finals(path: Path) -> list[dict]:
 
 
 def segment_turns(finals: list[dict], iris_finals: list[dict], after: float, now: float,
-                  gap: float = TURN_GAP_S, max_len: float = MAX_TURN_S, flush: bool = False) -> list[dict]:
+                  gap: float | None = None, max_len: float = MAX_TURN_S, flush: bool = False,
+                  activity_t: float = 0.0) -> list[dict]:
     """Group non-empty mic finals newer than `after` into closed turns. Returns turns in order, each
     {text, first_box_s, last_box_s, word_end, words, closed_by}. The open (still-speaking) tail is not returned
-    unless flush=True."""
+    unless flush=True. 2026-12-01 (t3385u): `gap` is the end-of-turn silence knob (turn_gap_s()); Iris speaking no
+    longer closes a turn by itself (it cut Drayden's sentences into fragments), and a turn stays open while
+    `activity_t` (newest non-echo mic partial/final) is newer than gap ago."""
+    gap = turn_gap_s() if gap is None else gap
     rows = sorted((f for f in finals if f.get("box_unix_s", 0) > after), key=lambda f: f["box_unix_s"])
     iris_t = sorted(f["box_unix_s"] for f in iris_finals if (f.get("text") or "").strip())
     turns, cur = [], []
@@ -176,9 +220,8 @@ def segment_turns(finals: list[dict], iris_finals: list[dict], after: float, now
         if nonempty:
             if cur:
                 last = cur[-1]["box_unix_s"]
-                iris_between = any(last < t < f["box_unix_s"] for t in iris_t)
-                if f["box_unix_s"] - last >= gap or iris_between or f["box_unix_s"] - cur[0]["box_unix_s"] > max_len:
-                    close("iris_spoke" if iris_between else ("gap" if f["box_unix_s"] - last >= gap else "max_len"))
+                if f["box_unix_s"] - last >= gap or f["box_unix_s"] - cur[0]["box_unix_s"] > max_len:
+                    close("gap" if f["box_unix_s"] - last >= gap else "max_len")
                     cur = []
             cur.append(f)
             empties_after = 0
@@ -186,9 +229,8 @@ def segment_turns(finals: list[dict], iris_finals: list[dict], after: float, now
             empties_after += 1
     if cur:
         last = cur[-1]["box_unix_s"]
-        if any(t > last for t in iris_t):
-            close("iris_spoke")
-        elif now - last >= gap and empties_after >= 1:
+        quiet_since = max(last, activity_t)
+        if now - quiet_since >= gap and (empties_after >= 1 or now - quiet_since >= gap + 1.5):
             close("gap")
         elif flush:
             close("flush")
@@ -429,7 +471,8 @@ class Watcher:
         finals = read_finals(WORDS)
         iris = read_finals(WORDS_IRIS)
         finals = EG.filter_finals(finals, iris)      # 2026-12-01: drop TTS echo (mic hearing Iris) before turn segmentation
-        for t in segment_turns(finals, iris, self.st["asr_after"], now, flush=flush):
+        for t in segment_turns(finals, iris, self.st["asr_after"], now, flush=flush,
+                               activity_t=last_user_activity(now)):
             self.st["asr_after"] = t["last_box_s"]
             if t["n_words"] < MIN_TURN_WORDS:
                 self.health["skipped_short"] += 1

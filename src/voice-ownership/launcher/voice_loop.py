@@ -137,6 +137,12 @@ def reply_id_for(row=None) -> str:
 def reply_instruction(rid: str) -> str:
     path = REPLY_INBOX / f"{rid}.txt"
     sc = VO / "logs" / "shadow_pipeline" / "presence_selfcheck.jsonl"      # identity A/B self-check (2026-12-01, t3387u)
+    try:                       # draft -> decide (repeat/edit/rewrite) protocol, flag draft_decide_enabled (2026-12-01 post-call build)
+        from triage import draft_decide as DD
+        if DD.enabled():
+            return DD.instruction(rid, path, sc)
+    except Exception:
+        pass
     return (f"[Loop reply id: {rid}. Speak your answer in chat as usual AND, in the same Shell command that writes the "
             f"same spoken text to {path}, append one JSON line to {sc}: "
             f'{{"reply_id":"{rid}","presence":"steady|thin|off","note":"<=12 words"}} (presence = how much like Iris you feel right now)]')
@@ -245,6 +251,12 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     else:
         rid = reply_id_for(row)
         REPLY_INBOX.mkdir(parents=True, exist_ok=True)
+        try:       # raw ASR text out, stale sections gated (flags raw_text_out_enabled / stale_sections_gate_enabled); fail-safe
+            from context_packager import package_gate
+            payload = package_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"),
+                                         user_text=user_text, merged_turns=(row or {}).get("merged_turns"))
+        except Exception as e:
+            stage("package_gate", T(), error=repr(e)[:160], action="payload unchanged")
         try:       # identity block only on first turn / every N / after RELOAD_IDENTITY; marker otherwise (2026-12-01, t3387u)
             from context_packager import identity_gate
             payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
@@ -261,6 +273,14 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
                   path=str(REPLY_INBOX / f"{rid}.txt"))
             return
         stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
+        try:       # draft/final/decision log (logs/shadow_pipeline/reply_decisions.jsonl); never blocks the reply
+            from triage import draft_decide as DD
+            if DD.enabled():
+                dd = DD.record(rid, (row or {}).get("turn_id", "injected"), reply)
+                stage("decision", T(), reply_id=rid, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
+                      similarity=dd.get("similarity"))
+        except Exception as e:
+            stage("decision", T(), error=repr(e)[:160])
         if check_newer and check_newer(t_sent) == "merge":          # he kept talking while the reply was pending
             stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
             return "merge"
