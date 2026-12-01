@@ -134,6 +134,33 @@ def reply_id_for(row=None) -> str:
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}-{uuid.uuid4().hex[:8]}"
 
 
+def reply_instruction_enabled() -> bool:
+    return bool(knob("reply_instruction_enabled", False))
+
+
+def reply_source() -> str:
+    v = str(knob("reply_source", "window")).strip().lower()
+    return v if v in ("window", "inbox") else "window"
+
+
+PLAYED_LOG = VO / "logs" / "shadow_pipeline" / "played_replies.jsonl"
+
+
+def record_played(spoken: str, rid: str | None, t_start: float, audio_s: float) -> None:
+    """Log the exact text TTS played, for the raw conversation log (Iris lines). Never raises."""
+    try:
+        spoken = (spoken or "").strip()
+        if not spoken:
+            return
+        PLAYED_LOG.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"t": round(time.time(), 3), "t_start": round(t_start, 3), "reply_id": rid,
+               "text": spoken, "audio_s": round(audio_s or 0, 3)}
+        with PLAYED_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def reply_instruction(rid: str) -> str:
     path = REPLY_INBOX / f"{rid}.txt"
     sc = VO / "logs" / "shadow_pipeline" / "presence_selfcheck.jsonl"      # identity A/B self-check (2026-12-01, t3387u)
@@ -218,6 +245,7 @@ def play_url(override=None):
 
 def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     T = time.perf_counter
+    rid = None
     t = T()
     stage("asr", t, text=user_text[:120], source=(row or {}).get("input_source", "injected"),
           closed_by=(row or {}).get("closed_by", "injected"), turn_id=(row or {}).get("turn_id"))
@@ -262,25 +290,36 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
             payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
         except Exception as e:
             stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
-        payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
-        # OCR path (G.read_chat, G.read_new) is left in grokbot_window.py, unused as the reply source
+        if reply_instruction_enabled():
+            payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
+        src_mode = reply_source()
+        before = G.read_chat() if src_mode == "window" else ""
         G.paste_send(payload)
         t_sent = time.time()
-        stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"), reply_id=rid)
-        t = T(); reply = wait_reply(rid)
-        if not reply:
-            stage("read", t, mode="reply_inbox", error="timeout, no reply file", reply_id=rid,
-                  path=str(REPLY_INBOX / f"{rid}.txt"))
-            return
-        stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
-        try:       # draft/final/decision log (logs/shadow_pipeline/reply_decisions.jsonl); never blocks the reply
-            from triage import draft_decide as DD
-            if DD.enabled():
-                dd = DD.record(rid, (row or {}).get("turn_id", "injected"), reply)
-                stage("decision", T(), reply_id=rid, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
-                      similarity=dd.get("similarity"))
-        except Exception as e:
-            stage("decision", T(), error=repr(e)[:160])
+        stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"),
+              reply_id=rid, reply_source=src_mode, instruction=reply_instruction_enabled())
+        t = T()
+        if src_mode == "window":
+            reply = (G.read_new(before, payload) or "").strip()
+            if not reply:
+                stage("read", t, mode="window", error="timeout or no new chat text", reply_id=rid)
+                return
+            stage("read", t, mode="window", chars=len(reply), reply_id=rid)
+        else:
+            reply = wait_reply(rid)
+            if not reply:
+                stage("read", t, mode="reply_inbox", error="timeout, no reply file", reply_id=rid,
+                      path=str(REPLY_INBOX / f"{rid}.txt"))
+                return
+            stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
+            try:       # legacy: Grok Bot self-reported draft/decision (only when the instruction is on)
+                from triage import draft_decide as DD
+                if reply_instruction_enabled() and DD.enabled():
+                    dd = DD.record(rid, (row or {}).get("turn_id", "injected"), reply)
+                    stage("decision", T(), reply_id=rid, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
+                          similarity=dd.get("similarity"), source="model")
+            except Exception as e:
+                stage("decision", T(), error=repr(e)[:160])
         if check_newer and check_newer(t_sent) == "merge":          # he kept talking while the reply was pending
             stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
             return "merge"
@@ -288,14 +327,28 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     stage("triage1", t, kind=item["kind"], rank=item["rank"], ledger=str(sorter.LEDGER))
     t = T(); cp = conscious_pass.review(reply, payload, (row or {}).get("turn_id", "injected"))
     stage("triage2", t, decision=cp["decision"], reasons=cp["reasons"], log=str(conscious_pass.LOG))
+    try:       # box-side pass/edit/rewrite log (reply_decisions.jsonl); never blocks the reply
+        if reply_source() == "window" or not reply_instruction_enabled():
+            from triage import draft_decide as DD
+            rid_log = rid or reply_id_for(row)
+            dd = DD.record_box(rid_log, (row or {}).get("turn_id", "injected"), reply, cp["output"],
+                               cp["decision"], cp.get("reasons") or [], sorter_kind=item.get("kind"))
+            stage("decision", T(), reply_id=rid_log, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
+                  similarity=dd.get("similarity"), source="box")
+    except Exception as e:
+        stage("decision", T(), error=repr(e)[:160])
     spoken = speak_text(cp["output"])
     t = T(); pcm, sr = tts(spoken)
-    stage("tts", t, bytes=len(pcm), sr=sr, audio_s=round(len(pcm) / 2 / sr, 2),
+    audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
+    stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s,
           chars=len(spoken), truncated=len((cp["output"] or "").strip()) > SPEAK_MAX)
     t = T()
+    play_t0 = time.time()
     try:
         res = asyncio.run(_play(pcm, sr, play_url(url)))
         stage("return", t, url=play_url(url).split("//")[1].split(".")[0][:12] + "...", result=res)
+        if isinstance(res, dict) and res.get("type") == "played":
+            record_played(spoken, rid, play_t0, audio_s)
     except Exception as e:
         stage("return", t, error=repr(e)[:200])
 

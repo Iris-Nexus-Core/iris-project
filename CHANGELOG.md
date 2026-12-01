@@ -1627,3 +1627,15 @@ At Drayden's request, on the box only. Backup: `config/voice_ownership.json.back
 
 ## 2026-12-01 3:27 PM MST echo guard threshold
 - Echo "I'm here, Drake. I can't marry you." (my "I'm here, Drayden. I can hear you." misheard by the Parakeet second pass) matched 0.57 inside the playback window and passed as his turn. context_packager/echo_guard.py: inside a playback window and >=4 words, need 0.5 (was 0.6). Backup echo_guard.py.backup-20261201-1526-echo-threshold. Shadow watcher restarted.
+
+## 2026-12-01 ~3:47 PM MST: Voice loop — single raw conversation log; box-side triage; no reply-file instruction (Drayden t3445 / 3:43–3:47 PM)
+
+**1. Single raw log** (`single_raw_log_enabled`, default true). The packet's conversation context is one chronological back-and-forth: Drayden = mic ASR, Iris = the text actually played through the speakers (`played_replies.jsonl`, else `voice_loop.log` playback windows; speaker-channel ASR is fallback only and stays for echo filtering). Epicenter is kept, rebuilt as a condensed view of that same log (not reply-file / processed reply text). `his turn` unchanged. package_gate no longer drops his lines from live_tail/recent_raw when the flag is on.
+
+**2. No reply-file protocol on the packet** (`reply_instruction_enabled`, default false). Packets are not appended with the draft-decide / reply-inbox / "chat must match spoken text" instruction (including the voice_loop fallback). Grok Bot just answers in the chat.
+
+**3. Box reads the chat and decides** (`reply_source`, default `window`). voice_loop waits on `grokbot_window.read_new`, then `sorter.ingest` (answer/update/file) and `conscious_pass.review` (pass/edit/rewrite) on the box, logs `logs/shadow_pipeline/reply_decisions.jsonl` (`source: box`), and speaks the output. Revert of 2+3: `reply_instruction_enabled` true and `reply_source` `inbox`.
+
+**Files.** `context_packager/live_context.py`, `package_gate.py`, `shadow_pipeline/shadow_watcher.py`, `launcher/voice_loop.py`, `launcher/config.json`, `triage/draft_decide.py` (new `record_box`). Backups: `*.backup-20261201-1545-single-log`. Shadow watcher restarted. LOOP_STOP left in place (voice_loop reloads on the next call). Nothing on the PC.
+
+**Revert.** `single_raw_log_enabled` false; `reply_instruction_enabled` true; `reply_source` `inbox` (hot-read; restart the shadow watcher for change 1). Or restore the backups and restart the watcher.

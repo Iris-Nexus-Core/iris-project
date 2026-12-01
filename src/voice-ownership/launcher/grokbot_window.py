@@ -121,7 +121,8 @@ def same_title(seen: str, want: str) -> bool:
 
 
 def header_title() -> str:
-    txt, _ = ocr("header")
+    # the header pill floats over chat text; the selected-bot label under the big sidebar avatar is stable
+    txt, _ = ocr("selected") if "selected" in CFG["regions_rel"] else ocr("header")
     words = [w for w in re.findall(r"[A-Za-z0-9][\w' -]*", txt) if w.strip() and w.strip().lower() != "share"]
     return " ".join(w.strip() for w in words).strip()
 

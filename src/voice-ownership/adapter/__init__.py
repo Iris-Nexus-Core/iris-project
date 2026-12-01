@@ -82,11 +82,40 @@ class GrokBotWindowTransport:
     def __init__(self, cfg: dict | None = None):
         self.cfg = cfg or {}
 
+    # 2026-12-01 (Drayden t3317s10209): implemented against the Grok Bot app on the BOX (DISPLAY=:2), not the PC.
+    # Mechanics live in jobs/voice-ownership/launcher/grokbot_window.py (xdotool + xclip paste + OCR read). Sends are
+    # refused unless launcher/config.json has live_sends_enabled and a confirmed send_target (never the main Iris chat).
+    # Each reply then goes through triage stage 1 (silent sorter, ledger only) and stage 2 (conscious pass, logged).
+
+    def _win(self):
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "launcher"))
+        import grokbot_window
+        return grokbot_window
+
     def send(self, packaged) -> TransportResponse:
-        raise NotImplementedError("GrokBotWindowTransport is Phase B; needs Drayden's OK before touching the PC.")
+        from triage import conscious_pass, sorter   # voice-ownership dir is on sys.path for every runner
+        G = self._win()
+        text = getattr(packaged, "text", None) or str(packaged)
+        before = G.read_chat()
+        t0 = time.monotonic()
+        G.paste_send(text)
+        reply = G.read_new(before, text)
+        lat = time.monotonic() - t0
+        sorter.ingest(reply, source="grokbot_window")
+        cp = conscious_pass.review(reply, text, getattr(packaged, "turn_id", ""))
+        return TransportResponse(text=cp["output"], transport=self.name, latency_s=lat,
+                                 meta={"raw_reply": reply, "conscious_pass": cp["decision"], "reasons": cp["reasons"]})
 
     def health(self) -> dict[str, Any]:
-        return {"ok": False, "transport": self.name, "detail": "Phase B stub, not implemented"}
+        try:
+            G = self._win()
+            w = G.window_id()
+            return {"ok": bool(w) and bool(G.CFG.get("live_sends_enabled")) and bool(G.CFG.get("send_target")),
+                    "transport": self.name, "window": w, "send_target": G.CFG.get("send_target"),
+                    "live_sends_enabled": G.CFG.get("live_sends_enabled")}
+        except Exception as e:
+            return {"ok": False, "transport": self.name, "detail": repr(e)}
 
 
 class XaiApiTransport:
