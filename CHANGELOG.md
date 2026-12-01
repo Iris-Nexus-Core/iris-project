@@ -1,3 +1,6 @@
+## 2026-12-01, 2:47 PM MST: Session-start bound — don't expand auto-loaded facts into related notes while idle (Drayden t3422u)
+
+
 ## 2026-12-01, 2:50 PM MST: Post-call build: raw ASR out of the package, draft-then-decide log, stale sections gated (Drayden t3404-t3418)
 
 Box only; nothing on the PC; the loop was not started (LOOP_STOP still in place). New: `jobs/voice-ownership/context_packager/package_gate.py`, `jobs/voice-ownership/triage/draft_decide.py`. Edited: `launcher/voice_loop.py` (`reply_instruction`, `handle_turn`), `launcher/config.json` (6 new keys, all default on). Backups: `launcher/voice_loop.py.backup-20261201-1443-post-call-build`, `launcher/config.json.backup-20261201-1443-post-call-build`, `CHANGELOG.md.backup-20261201-1443-post-call-build`. The watcher, levers and live_context are untouched; the watcher's logged packet files still hold the full original packet.
