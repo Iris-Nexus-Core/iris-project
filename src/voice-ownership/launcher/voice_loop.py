@@ -23,7 +23,7 @@ Smoke:           ../tts/venv-keep/bin/python -B voice_loop.py inject "text" --st
 Stop: touch launcher/LOOP_STOP"""
 from __future__ import annotations
 
-import asyncio, json, sys, time, uuid
+import asyncio, json, re, sys, time, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +46,14 @@ SPEECH_SLACK_S = 5
 PLAY_TAIL_S = 20
 REPLY_WAIT_S = 120
 _voice = None
+
+
+def knob(name, default):
+    """Live-read tuning knob from launcher/config.json (no restart needed)."""
+    try:
+        return type(default)(json.loads((HERE / "config.json").read_text()).get(name, default))
+    except Exception:
+        return default
 
 
 def stage(name, t0, **kw):
@@ -86,6 +94,31 @@ def select_fresh_turns(rows, loop_start, slack_s=SPEECH_SLACK_S):
             continue
         (kept if speech_time(r) >= cutoff else stale).append(r)
     return kept, stale
+
+
+_PAUSE_RE = re.compile(r"<\s*pause(\s+long)?\s*>", re.I)
+
+
+def sanitize_for_tts(text: str) -> str:
+    """Turn the triage pause markers into a neutral token (\x00 short, \x01 long) and strip or normalize everything
+    else that Piper reads aloud or stumbles on: other <tags>, [..]/(..) stage text, ellipses, dashes, colons,
+    semicolons, quotes, asterisks/underscores/backticks/hashes, URLs-ish slashes. (2026-12-01 t3385u: '<pause>' was
+    being spoken as the word 'pause'.)"""
+    t = (text or "")
+    t = _PAUSE_RE.sub(lambda m: "\x01" if m.group(1) else "\x00", t)
+    t = re.sub(r"<[^>]*>", " ", t)
+    t = re.sub(r"\[[^\]]*\]", " ", t)
+    t = t.replace("\u2026", ",").replace("...", ",")
+    t = re.sub(r"\s*[\u2014\u2013]\s*|\s+-{1,2}\s+", ", ", t)
+    t = t.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", "").replace("\u201d", "").replace('"', "")
+    t = re.sub(r"[*_`#~|^=<>{}\\]", " ", t)
+    t = re.sub(r"[:;]", ",", t)
+    t = re.sub(r"\(([^)]*)\)", r", \1,", t)
+    t = re.sub(r"\s+([,.!?])", r"\1", t)
+    t = re.sub(r"([,.!?])(?:\s*[,.!?])+", lambda m: m.group(0)[0], t)
+    t = re.sub(r"[ \t\r\n]+", " ", t)
+    t = re.sub(r"\s*([\x00\x01])\s*", r"\1", t)
+    return t.strip(" ,")
 
 
 def speak_text(text: str) -> str:
@@ -130,11 +163,24 @@ def wait_reply(rid: str, timeout_s=REPLY_WAIT_S) -> str | None:
 
 
 def tts(text: str) -> tuple[bytes, int]:
+    """Sanitize, synthesize per phrase (pause markers become real silence), and prepend tts_lead_silence_ms of
+    silence so the PC output device waking up does not eat the first word or two."""
     global _voice
     from piper import PiperVoice
     if _voice is None:
         _voice = PiperVoice.load(str(VOICE))
-    return b"".join(c.audio_int16_bytes for c in _voice.synthesize(text)), _voice.config.sample_rate
+    sr = _voice.config.sample_rate
+    sil = lambda ms: b"\x00\x00" * int(sr * ms / 1000)
+    out = [sil(knob("tts_lead_silence_ms", 300))]
+    for piece in re.split(r"([\x00\x01])", sanitize_for_tts(text)):
+        if piece == "\x00":
+            out.append(sil(knob("tts_pause_ms", 350)))
+        elif piece == "\x01":
+            out.append(sil(knob("tts_pause_long_ms", 750)))
+        elif re.search(r"\w", piece):
+            out.append(b"".join(c.audio_int16_bytes for c in _voice.synthesize(piece.strip())))
+    out.append(sil(150))
+    return b"".join(out), sr
 
 
 async def _play(pcm: bytes, sr: int, url: str) -> dict:
@@ -161,7 +207,7 @@ def play_url(override=None):
     return base.replace("https://", "wss://").rstrip("/") + "/play"     # an old pc_host refuses /play (safe: never touches /pull)
 
 
-def handle_turn(user_text, row=None, standin=False, url=None):
+def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     T = time.perf_counter
     t = T()
     stage("asr", t, text=user_text[:120], source=(row or {}).get("input_source", "injected"),
@@ -199,6 +245,7 @@ def handle_turn(user_text, row=None, standin=False, url=None):
         payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
         # OCR path (G.read_chat, G.read_new) is left in grokbot_window.py, unused as the reply source
         G.paste_send(payload)
+        t_sent = time.time()
         stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"), reply_id=rid)
         t = T(); reply = wait_reply(rid)
         if not reply:
@@ -206,6 +253,9 @@ def handle_turn(user_text, row=None, standin=False, url=None):
                   path=str(REPLY_INBOX / f"{rid}.txt"))
             return
         stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
+        if check_newer and check_newer(t_sent) == "merge":          # he kept talking while the reply was pending
+            stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
+            return "merge"
     t = T(); item = sorter.ingest(reply, source="voice_loop")
     stage("triage1", t, kind=item["kind"], rank=item["rank"], ledger=str(sorter.LEDGER))
     t = T(); cp = conscious_pass.review(reply, payload, (row or {}).get("turn_id", "injected"))
@@ -232,17 +282,46 @@ def send_opener(standin):
     stage("opener", t, mode="window", chars=len(text), ack="logged only, no reply file")
 
 
+def read_new_rows(pos):
+    """Fresh-parse raw TURNS rows from byte offset pos. Returns (rows, new_pos). Does not touch the caller's pos."""
+    if not TURNS.exists() or TURNS.stat().st_size <= pos:
+        return [], pos
+    with TURNS.open() as fh:
+        fh.seek(pos); lines = fh.readlines(); newpos = fh.tell()
+    return [json.loads(l) for l in lines if l.strip()], newpos
+
+
+def wait_until_quiet(max_wait_s):
+    """Hold while Drayden is still talking (a non-echo mic partial/final newer than turn_end_silence_s ago)."""
+    t0 = time.time()
+    while time.time() - t0 < max_wait_s and not STOP.exists():
+        gap = knob("turn_end_silence_s", 2.0)
+        if time.time() - W.last_user_activity() >= gap:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def merge_turns(rows, carry=""):
+    parts = ([carry] if carry else []) + [(r.get("turn_text") or "").strip() for r in rows]
+    text = " ".join(p for p in parts if p).strip()
+    base = dict(rows[-1]) if rows else {}
+    base.pop("packet_file", None)                 # merged text needs a fresh packet
+    base["merged_turns"] = len(rows) + (1 if carry else 0)
+    return text, base
+
+
 def run(standin=False, url=None):
     loop_start = time.time()
     send_opener(standin)                        # once per session (this process)
     pos = TURNS.stat().st_size if TURNS.exists() else 0
+    carry = ""                                  # text of a turn whose reply was held back because he kept talking
     while not STOP.exists():
         time.sleep(0.25)
-        if not TURNS.exists() or TURNS.stat().st_size <= pos:
+        rows, newpos = read_new_rows(pos)
+        if not rows:
             continue
-        with TURNS.open() as fh:
-            fh.seek(pos); lines = fh.readlines(); pos = fh.tell()
-        rows = [json.loads(l) for l in lines if l.strip()]
+        pos = newpos
         fresh, stale = select_fresh_turns(rows, loop_start)
         if stale:
             stage("skip", time.perf_counter(), stale_turns=len(stale),
@@ -250,11 +329,38 @@ def run(standin=False, url=None):
                   loop_start=loop_start, reason="speech older than loop start")
         if not fresh:
             continue
-        if len(fresh) > 1:
-            stage("skip", time.perf_counter(), dropped_older_turns=len(fresh) - 1)
-        r = fresh[-1]                           # stay current: answer the newest closed turn
+        # Hold until he is really quiet, merging every turn that closes meanwhile into one (no fragments, no 2nd packet).
+        max_wait = knob("turn_merge_max_wait_s", 25)
+        while wait_until_quiet(max_wait):
+            time.sleep(0.4)                      # let a just-finished turn land in the log
+            more, newpos = read_new_rows(pos)
+            if not more:
+                break
+            pos = newpos
+            more_fresh, _ = select_fresh_turns(more, loop_start)
+            fresh += more_fresh
+        if len(fresh) > 1 or carry:
+            stage("merge", time.perf_counter(), merged_turns=len(fresh) + (1 if carry else 0),
+                  texts=[(r.get("turn_text") or "")[:60] for r in fresh])
+        text, row = merge_turns(fresh, carry)
+        carry = ""
+
+        def check_newer(sent_t):
+            """After a reply is ready: if he spoke since the send, wait for quiet; if that speech closed a turn,
+            tell the caller to hold the reply and merge. Otherwise (noise, echo) speak it."""
+            if W.last_user_activity() <= sent_t:
+                return "play"
+            wait_until_quiet(max_wait)
+            for _ in range(8):
+                more, _np = read_new_rows(pos)
+                if select_fresh_turns(more, loop_start)[0]:
+                    return "merge"
+                time.sleep(0.5)
+            return "play"
         try:
-            handle_turn(r.get("turn_text") or "", r, standin, url)
+            res = handle_turn(text, row, standin, url, check_newer=check_newer)
+            if res == "merge":
+                carry = text
         except Exception as e:
             stage("error", time.perf_counter(), error=repr(e)[:300])
 
