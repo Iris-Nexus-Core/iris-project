@@ -1,3 +1,11 @@
+## 2026-12-01, 4:20 PM MST: Faster window read — crop the assistant column, two-poll settle (Drayden, live test 4:16 PM MST)
+
+Box only; nothing on the PC. The 4:16 PM MST live test read the correct 91-character reply but `stage=read` took 28,843 ms. Edited: `jobs/voice-ownership/launcher/grokbot_window.py`. Backup: `grokbot_window.py.backup-20261201-1620-read-speed` (and `CHANGELOG.md` with the same suffix). Voice loop must be restarted to load this (imported at process start). The 4:23 PM MST call was stopped with LOOP_STOP; the loop was left stopped and will pick the change up on the next call start.
+- **Cause.** `read_new` slept 1 s before every poll, OCRed the full chat at 2x (a 26k-character user packet on screen; tesseract ~1.9 s on the saved 3:54 PM shot), and then required 2.5 s of wall-clock stability *after* a later unchanged poll. A short reply that appeared in seconds still took about four slow polls (~29 s).
+- **Fix.** OCR only the lower-left assistant column (left 42% × lower 70% of the chat region; ffmpeg grabs that box only, so the packet bubble is never tesseracted). Poll every 0.35 s and return as soon as the same new assistant text is seen on 2 consecutive polls (~1–1.5 s settle). Assistant-only split, packet-marker / length guard, and curated-only TTS are unchanged.
+- **Check.** Tesseract on the saved 3:54 PM `ocr_chat.png`: full 2x crop ~1.9 s, left-column lower 70% ~0.16 s. Parser on that lower-left crop must return no packet text.
+- **Revert:** restore `grokbot_window.py.backup-20261201-1620-read-speed`.
+
 ## 2026-12-01, 4:00 PM MST: Window read only takes the assistant bubble; TTS speaks only curated output (Drayden t3458u-t3459u)
 
 Box only; nothing on the PC; voice loop left stopped (LOOP_STOP still in place, process not restarted). Edited: `jobs/voice-ownership/launcher/grokbot_window.py`, `launcher/voice_loop.py`, `adapter/__init__.py`. Backups: `*.backup-20261201-1600-window-read` (those three plus `CHANGELOG.md`).
