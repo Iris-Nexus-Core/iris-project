@@ -4,9 +4,9 @@
 The app is Electron with no reachable DOM, so this drives it like a person: xdotool on DISPLAY=:2 (focus, fixed window
 geometry, clicks, keys), xclip for paste (never keystroke-typed), ffmpeg x11grab + tesseract OCR to read the screen.
 
-Safety: nothing is pasted or sent unless config live_sends_enabled is true AND config send_target is set AND the chat
-header OCR reads exactly that target AND the target is not in forbidden_targets (Drayden's main "Iris" chat, which is
-the conversation that runs Iris herself). The call button is clicked only with call_start_enabled and only after the
+Safety: nothing is pasted or sent unless config live_sends_enabled is true AND send_target is in allowed_targets
+(only the main "Iris" chat, Drayden t3328u) AND the chat header OCR reads exactly that target (any other bot's header,
+e.g. "Iris Test 2", is refused). The call button is clicked only with call_start_enabled and only after the
 hover tooltip OCR reads "Start voice chat".
 
 Limits: OCR misreads some characters; only the visible part of the chat is read (the app scrolls to the newest message,
@@ -162,11 +162,12 @@ def guard(require_send=True):
         raise PermissionError("live_sends_enabled is false (target not confirmed)")
     if not tgt:
         raise PermissionError("send_target not set")
-    if any(norm(tgt) == norm(f) for f in CFG["forbidden_targets"]):
-        raise PermissionError(f"send_target {tgt!r} is forbidden")
+    allowed = CFG.get("allowed_targets") or []
+    if not any(norm(tgt) == norm(a) for a in allowed) or any(norm(tgt) == norm(f) for f in CFG.get("forbidden_targets") or []):
+        raise PermissionError(f"send_target {tgt!r} is not an allowed target {allowed}")
     focus()
     h = header_title()
-    if not same_title(h, tgt) or any(same_title(h, f) for f in CFG["forbidden_targets"]):
+    if not same_title(h, tgt) or any(same_title(h, f) for f in CFG.get("forbidden_targets") or []):
         raise PermissionError(f"chat header reads {h!r}, not the target {tgt!r}; refusing")
     return h
 
