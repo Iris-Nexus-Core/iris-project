@@ -11,10 +11,11 @@ hover tooltip OCR reads "Start voice chat".
 
 Limits: OCR misreads some characters; only the visible part of the chat is read (the app scrolls to the newest message,
 so the top of a very long reply can be lost); coordinates assume the fixed 1440x960 window this module sets; an app
-update that moves the layout breaks the points (re-measure with `shot`). Reading replies from the bot transcript or
-the app's own copy button would be more exact; see launcher/README.md.
+update that moves the layout breaks the points (re-measure with `shot`). read_new returns only the newest left-aligned
+assistant bubble (user packets are right-aligned) and drops packet-like or over-long text. Reading replies from the
+bot transcript or the app's own copy button would be more exact; see launcher/README.md.
 
-CLI: status | shot | targets | open-target NAME | send-dry FILE | send FILE | read | call-check | call-start | relaunch
+CLI: status | shot | targets | open-target NAME | send-dry FILE | send FILE | read | read-assistant | call-check | call-start | relaunch
 """
 from __future__ import annotations
 
@@ -194,21 +195,200 @@ def read_chat() -> str:
     return txt
 
 
+# Assistant bubbles are left-aligned; user packets sit in a dark right-aligned bubble.
+# Measured 2026-12-01 3:54 PM MST on the 2x chat crop (1960 px): user lines started at x>=844 (~0.43);
+# the visible assistant fragment started at x=165 (~0.08).
+ASSISTANT_X_FRAC = 0.40
+MAX_REPLY_CHARS = 2000
+OCR_WORD_MIN_CONF = 30
+LINE_Y_TOL = 24  # tesseract y on the 2x crop
+
+PACKET_MARKERS = (
+    "[Iris context",
+    "=== PER-TURN",
+    "--- live_tail",
+    "--- fast_lane",
+    "--- main_thread",
+    "--- pinned",
+    "--- epicenter",
+    "--- recent_raw",
+    "--- his turn",
+    "--- his_turn",
+    "[identity block",
+    "identity block loaded",
+    "This file holds who",
+    "HOLISM_PRINCIPLE",
+    "**Purpose.** This file holds",
+    "Purpose. This file holds",
+    "Purpose This file holds",
+)
+
+
+def _norm_mark(s: str) -> str:
+    s = (s or "").lower().translate(str.maketrans({"|": "i", "1": "i"}))
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def looks_like_packet(text: str) -> bool:
+    """True when text is (or is mixed with) a user packet / identity file, or is far longer than a spoken reply."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if len(t) > MAX_REPLY_CHARS:
+        return True
+    n = _norm_mark(t)
+    for m in PACKET_MARKERS:
+        if m.lower() in t or _norm_mark(m) in n:
+            return True
+    return False
+
+
+def guard_reply(text: str) -> str:
+    """Return text only if it looks like a normal assistant reply; else ''."""
+    t = (text or "").strip()
+    if not t or looks_like_packet(t):
+        return ""
+    return t
+
+
+def words_from_tsv(tsv: str):
+    words = []
+    for row in (tsv or "").splitlines()[1:]:
+        c = row.split("\t")
+        if len(c) < 12 or not c[11].strip():
+            continue
+        try:
+            conf = float(c[10])
+        except ValueError:
+            conf = -1
+        if conf < OCR_WORD_MIN_CONF:
+            continue
+        try:
+            l, t, w, h = (int(v) for v in c[6:10])
+        except ValueError:
+            continue
+        words.append((l, t, w, h, c[11].strip(), conf))
+    return words
+
+
+def words_from_image(path):
+    """OCR an already-cropped (or 2x crop) image; used for checks against saved shots. Does not grab the screen."""
+    from PIL import Image
+    pth = Path(path)
+    im = Image.open(pth)
+    r = sh(["tesseract", str(pth), "-", "--psm", "6", "tsv"], timeout=60)
+    return words_from_tsv(r.stdout), im.width, im.height
+
+
+def ocr_words(region_name="chat", img=None):
+    from PIL import Image
+    img = img or shot("ocr")
+    box = _abs(CFG["regions_rel"][region_name])
+    crop = Image.open(img).crop(box)
+    crop = crop.resize((crop.width * 2, crop.height * 2))
+    tmp = SHOTS / f"ocr_{region_name}.png"
+    crop.save(tmp)
+    r = sh(["tesseract", str(tmp), "-", "--psm", "6", "tsv"], timeout=60)
+    return words_from_tsv(r.stdout), crop.width, crop.height
+
+
+def cluster_lines(words, y_tol=LINE_Y_TOL):
+    lines = []
+    for l, t, w, h, txt, conf in sorted(words, key=lambda z: (z[1], z[0])):
+        if lines and abs(t - lines[-1]["t_ref"]) <= y_tol:
+            ln = lines[-1]
+            ln["words"].append((l, t, w, h, txt, conf))
+            ln["xmin"] = min(ln["xmin"], l)
+            ln["xmax"] = max(ln["xmax"], l + w)
+        else:
+            lines.append({"t_ref": t, "xmin": l, "xmax": l + w, "words": [(l, t, w, h, txt, conf)]})
+    for ln in lines:
+        ln["words"].sort(key=lambda z: z[0])
+        ln["text"] = " ".join(z[4] for z in ln["words"])
+    return lines
+
+
+def assistant_text_from_words(words, width, x_frac=ASSISTANT_X_FRAC) -> str:
+    if not width:
+        return ""
+    thresh = width * x_frac
+    parts = []
+    for ln in cluster_lines(words):
+        if ln["xmin"] < thresh:
+            parts.append(ln["text"])
+    return "\n".join(parts).strip()
+
+
+def read_assistant(img=None) -> str:
+    """Visible assistant (left-aligned) chat text only. User/packet bubbles are ignored."""
+    words, width, _ = ocr_words("chat", img=img)
+    return assistant_text_from_words(words, width)
+
+
+def _fuzzy_sent_line(line: str, sent_text: str) -> bool:
+    s = line.strip()
+    if not s or not sent_text:
+        return False
+    if s in sent_text:
+        return True
+    ns = _norm_mark(s)
+    if len(ns) < 12:
+        return False
+    for sl in sent_text.splitlines():
+        nsl = _norm_mark(sl)
+        if not nsl or len(nsl) < 12:
+            continue
+        if ns == nsl or ns in nsl or nsl in ns:
+            return True
+        if difflib.SequenceMatcher(None, ns, nsl).ratio() >= 0.75:
+            return True
+    return False
+
+
+def new_assistant_text(before: str, current: str, sent_text: str = "") -> str:
+    """Diff assistant-only snapshots; drop lines that belong to the sent packet."""
+    new = [l for l in difflib.ndiff((before or "").splitlines(), (current or "").splitlines()) if l.startswith("+ ")]
+    out = []
+    for l in new:
+        s = l[2:].strip()
+        if not s or _fuzzy_sent_line(s, sent_text):
+            continue
+        out.append(l[2:])
+    return "\n".join(out).strip()
+
+
+def parse_assistant_reply(words, width, before: str = "", sent_text: str = "") -> str:
+    """Pure parse used by read_new and by the nuts-and-bolts check. Returns '' if the candidate is packet-like."""
+    current = assistant_text_from_words(words, width)
+    return guard_reply(new_assistant_text(before, current, sent_text))
+
+
 def read_new(before: str, sent_text: str = "", timeout=None) -> str:
-    """Poll the visible chat until it changes and holds still for reply_stable_s; return the new lines."""
+    """Poll until a new left-aligned assistant bubble is stable; never return user-packet text.
+
+    `before` should be the assistant-only snapshot from read_assistant() taken just before paste_send.
+    Window changes that are only the user packet do not count as a reply; the wait continues until a
+    new assistant bubble appears or the timeout is reached. Packet-like or over-long text is dropped.
+    """
     timeout = timeout or CFG["reply_timeout_s"]
-    t0, last, still = time.time(), before, time.time()
-    sent = {l.strip() for l in sent_text.splitlines() if l.strip()}
+    t0, last, still = time.time(), before or "", time.time()
     while time.time() - t0 < timeout:
         time.sleep(1.0)
-        cur = read_chat()
+        try:
+            cur = read_assistant()
+        except Exception as e:
+            log(f"read_new ocr error: {e!r}")
+            continue
         if cur != last:
             last, still = cur, time.time()
             continue
         if cur != before and time.time() - still >= CFG["reply_stable_s"] and "Making progress" not in cur:
-            break
-    new = [l for l in difflib.ndiff(before.splitlines(), last.splitlines()) if l.startswith("+ ")]
-    return "\n".join(l[2:] for l in new if l[2:].strip() and l[2:].strip() not in sent)
+            cand = guard_reply(new_assistant_text(before, last, sent_text))
+            if cand:
+                return cand
+            # New text was packet-like (or empty after the guard). Wait for a later assistant bubble.
+            before, still = last, time.time()
+    return guard_reply(new_assistant_text(before, last, sent_text))
 
 
 def call_check() -> bool:
@@ -257,6 +437,8 @@ def main(a):
         print("dry ok" if cmd == "send-dry" else read_new(before, text))
     elif cmd == "read":
         print(read_chat())
+    elif cmd == "read-assistant":
+        print(read_assistant())
     elif cmd == "call-check":
         print(call_check())
     elif cmd == "call-start":
