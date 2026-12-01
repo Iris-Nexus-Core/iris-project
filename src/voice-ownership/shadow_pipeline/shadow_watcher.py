@@ -43,6 +43,7 @@ sys.path.insert(0, str(VO))
 import context_packager                      # noqa: E402
 from context_packager import levers as LV    # noqa: E402
 from context_packager import Piece, est_tokens, FORMATTERS, sha256_text  # noqa: E402
+from context_packager import echo_guard as EG   # noqa: E402  TTS-echo suppression (2026-12-01)
 from context_packager import live_context as LC   # noqa: E402  live tail / current-call turns / epicenter freshness (2026-12-01)
 from shadow_pipeline import fast_lane         # noqa: E402
 sys.path.insert(0, str(VO.parent.parent / "core"))
@@ -59,6 +60,7 @@ EPI_HEART = ROOT / "jobs/epicenter-daemon/state/heartbeat.json"
 CLOSEOUT_CUR = ROOT / "ai-memory/closeout-buffer/_auto/current.json"
 HOT_START = ROOT / "ai-memory/hot/HOT_START.txt"
 EPICENTER = ROOT / "ai-memory/hot/epicenter.md"
+HOT_RECENT_RAW = ROOT / "ai-memory/hot/recent_raw.md"
 LOGDIR = Path(os.environ.get("SHADOW_LOGDIR", VO / "logs/shadow_pipeline"))
 LOG = LOGDIR / "shadow_turns.jsonl"
 PACKETS = LOGDIR / "packets"
@@ -310,11 +312,26 @@ def _apply_live_context(base: dict, sources: dict, live: dict | None) -> dict | 
         sources["live_tail"] = LC.live_tail_text(sp, ask_t, cfg)
         rep["live_tail_tokens"] = est_tokens(sources["live_tail"]) if sources["live_tail"] else 0
     prev = sources.get("recent_raw", "")
+    try:                  # 2026-12-01: a previous-call file older than this call is stale; do not carry it in as "continuity"
+        if cs and (HOT_RECENT_RAW.stat().st_mtime < cs - 3600):
+            prev = ""
+    except OSError:
+        pass
     cur = LC.current_call_text(sp, ask_t, cs, prev, cfg)
     if cur.strip():
         sources["recent_raw"] = cur
-    rep["recent_raw_source"] = "current_call" if cur.strip() else "previous_call_file"
+    elif not prev.strip():
+        sources["recent_raw"] = ""
+    rep["recent_raw_source"] = "current_call" if cur.strip() else ("none_yet" if not prev.strip() else "previous_call_file")
+    if sources.get("main_thread"):
+        sources["main_thread"] = LC.label_main_thread(sources["main_thread"], ask_t)
     epi0 = sources.get("epicenter", "")
+    loop_epi = LC.epicenter_from_loop(epi0, live.get("loop_ex") or [], cs, cfg)
+    rep["epicenter_source"] = "loop_call" if loop_epi is not None else "file"
+    if loop_epi is not None:
+        sources["epicenter"] = loop_epi
+        rep["epicenter_loop_entries"] = loop_epi.count("\nEp-loop-")
+        return rep
     sources["epicenter"] = LC.resolve_epicenter(epi0, live.get("items") or [], ask_t, cs, exclude_from=ask_t, cfg=cfg)
     rep["stubs_resolved"] = epi0.count('"[see anchor]"') - sources["epicenter"].count('"[see anchor]"')
     rep["epicenter_live_entries"] = sources["epicenter"].count("\nEp-live-")
@@ -354,7 +371,8 @@ class Watcher:
         days = sorted({datetime.fromtimestamp(t, TZ).strftime("%Y-%m-%d") for t in (ask_t - 86400, ask_t, time.time())})
         lo = max(cs or 0, ask_t - 3 * 3600)
         return {"ask_t": ask_t, "call_start": cs, "speech": self.raw.lines(lo, ask_t),
-                "items": LC.load_live_items(days)}
+                "items": LC.load_live_items(days),
+                "loop_ex": LC.loop_exchanges(cs or (ask_t - 3 * 3600), ask_t)}
 
     def save(self):
         tmp = STATE.with_suffix(".tmp")
@@ -410,6 +428,7 @@ class Watcher:
             self.health["raw_log_error"] = f"{type(e).__name__}: {str(e)[:120]}"
         finals = read_finals(WORDS)
         iris = read_finals(WORDS_IRIS)
+        finals = EG.filter_finals(finals, iris)      # 2026-12-01: drop TTS echo (mic hearing Iris) before turn segmentation
         for t in segment_turns(finals, iris, self.st["asr_after"], now, flush=flush):
             self.st["asr_after"] = t["last_box_s"]
             if t["n_words"] < MIN_TURN_WORDS:
