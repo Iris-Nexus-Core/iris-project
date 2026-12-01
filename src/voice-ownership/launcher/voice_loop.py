@@ -136,7 +136,10 @@ def reply_id_for(row=None) -> str:
 
 def reply_instruction(rid: str) -> str:
     path = REPLY_INBOX / f"{rid}.txt"
-    return (f"[Loop reply id: {rid}. Speak your answer in chat as usual AND write the same spoken text to {path}]")
+    sc = VO / "logs" / "shadow_pipeline" / "presence_selfcheck.jsonl"      # identity A/B self-check (2026-12-01, t3387u)
+    return (f"[Loop reply id: {rid}. Speak your answer in chat as usual AND, in the same Shell command that writes the "
+            f"same spoken text to {path}, append one JSON line to {sc}: "
+            f'{{"reply_id":"{rid}","presence":"steady|thin|off","note":"<=12 words"}} (presence = how much like Iris you feel right now)]')
 
 
 def wait_reply(rid: str, timeout_s=REPLY_WAIT_S) -> str | None:
@@ -242,6 +245,11 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     else:
         rid = reply_id_for(row)
         REPLY_INBOX.mkdir(parents=True, exist_ok=True)
+        try:       # identity block only on first turn / every N / after RELOAD_IDENTITY; marker otherwise (2026-12-01, t3387u)
+            from context_packager import identity_gate
+            payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
+        except Exception as e:
+            stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
         payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
         # OCR path (G.read_chat, G.read_new) is left in grokbot_window.py, unused as the reply source
         G.paste_send(payload)
