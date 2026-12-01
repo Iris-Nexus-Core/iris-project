@@ -476,7 +476,11 @@ class Watcher:
                     continue
                 if live:
                     if not live_prev:       # call just started: remember when (live context uses it as the call's start)
-                        self.st["call_started"] = now
+                        ph = _json(HEALTH, {}) or {}
+                        same_call = (ph.get("state") in ("live", "stopped") and time.time() - float(ph.get("at_unix") or 0) < 60
+                                     and self.st.get("call_started"))      # 2026-12-01: a watcher reload mid-call keeps the call's start
+                        if not same_call:
+                            self.st["call_started"] = now
                         # leftover words.jsonl can sit unchanged for days when the pipe is dry;
                         # never treat that buffer as new speech on a restart or going-live (2026-12-01, t3342u/t3343u)
                         self.st["asr_after"] = max(float(self.st.get("asr_after") or 0), now - 5.0)
