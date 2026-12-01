@@ -400,6 +400,7 @@ class BrowserCaptureSource(CaptureSource):
                 "bad_messages": self.stats["bad"], "dropped_not_accepting": self.stats["dropped_not_accepting"],
                 "connections": self.stats["connections"], "auth_fail": self.stats["auth_fail"], "busy_refused": self.stats["busy"],
                 "last_frame_age_s": (time.time() - self.last_rx) if self.last_rx else None,
+                "last_audio_t": self.last_rx or None,
                 "latency_ms_p50": lat[len(lat) // 2] if lat else None,
                 "latency_ms_p95": lat[int(len(lat) * 0.95) - 1] if len(lat) > 1 else None,
                 "ring_seconds": round(self.ring.seconds_held(), 2),
@@ -504,6 +505,20 @@ class BrowserCaptureSource(CaptureSource):
         if path == "/healthz":
             r = conn.respond(HTTPStatus.OK, "ok\n")
             r.headers["Cache-Control"] = "no-store"
+            # 2026-11-27 11:41 PM MST (call 36357d6c): ticket-free last-frame stamp for the box supervisor.
+            if self.last_rx:
+                r.headers["X-Iris-Last-Audio"] = f"{self.last_rx:.3f}"
+                r.headers["X-Iris-Frames"] = str(int(self.stats.get("frames") or 0))
+            return r
+        if path == "/audio-stamp":
+            body = json.dumps({"last_audio_t": self.last_rx or None,
+                               "frames": int(self.stats.get("frames") or 0),
+                               "gaps": int(self.stats.get("gaps") or 0)}).encode()
+            r = conn.respond(HTTPStatus.OK, "")
+            r.body = body
+            r.headers["Content-Type"] = "application/json"
+            r.headers["Cache-Control"] = "no-store"
+            r.headers["Content-Length"] = str(len(body))
             return r
         ent = STATIC.get(path)
         if not ent:

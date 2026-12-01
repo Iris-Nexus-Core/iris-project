@@ -1,3 +1,17 @@
+## 2026-12-01, about 1:25 PM MST: Iris voice loop built end to end on the box, smoke-tested with a stand-in reply; live sends still off (Drayden t3322u-t3328u)
+
+- Loop `jobs/voice-ownership/launcher/voice_loop.py` (tts venv): shadow-watcher turn -> cortex (levers v2 + active_rules v1 from Qwen + fast lane + live tail + epicenter) -> packager -> main "Iris" chat in the box app (guarded, `live_sends_enabled` false) -> OCR read -> triage stage 1 + stage 2 -> Piper TTS (en_US-amy-medium) -> /play return line -> PC speakers. Opener once per session. One log line per stage in `launcher/logs/voice_loop.log`.
+- `launcher/config.json`: send_target "Iris", allowed_targets ["Iris"] (any other bot refused), forbidden list emptied (t3328u); backups `.backup-20261201-1316-pre-iris-target` (config.json, grokbot_window.py). `box_launch_listener.py`: steps app/loop/stop (no voice call, t3323u); running on the box.
+- Return line: `jobs/audio-cortex/pc_host.py` (new /play role, plays on the default device; backup `.backup-20261201-1312-pre-play-role`) and `browser_ingest.py` (/play route; backup `.backup-20261201-1320-pre-play-path`). An old PC host refuses /play, so the mic pull is never touched. Staged for the PC in `launcher/pc/`.
+- Installed on the box: Piper TTS in `jobs/voice-ownership/tts/venv-keep` (+ websockets, pillow), voice `tts/voices/en_US-amy-medium.onnx`.
+- Smoke test (injected text, stand-in reply, local /play stand-in using the real pc_host handler): every stage logged; cortex 1.5 s, package 0 ms, triage 2 ms, TTS 0.96 s for 9.8 s of audio, return 35 ms. Nothing was pasted into any chat. Checked the app for a separate chat inside the Iris bot: v1.4.0 offers only New Bot and New group chat (screenshots `launcher/shots/palette_ctrl_k.png`, `hover_plus.png`).
+
+## 2026-12-01, about 12:26 PM MST: Box launcher, GrokBotWindow adapter, identity opener and triage stages 1-2 built; no live sends (Drayden, t3317s10209 / t3319u)
+
+- New `jobs/voice-ownership/launcher/`: `opener/IDENTITY_OPENER_v1.md` (~1,150 tokens, from IDENTITY_CORE Layers 1/1a/2/3, Values "What I Hold and Why", holism; no IRI-110 file found), `grokbot_window.py` (xdotool + xclip paste + tesseract OCR on DISPLAY=:2), `config.json` (send_target null, live_sends_enabled false, call_start_enabled false, forbidden "Iris"), `launch_seal.py` + `box_launch_listener.py` (sealed ntfy, own labels; listener not started), `pc/iris_box_call.cmd` + `pc/iris_box_call.py` + `pc/launch_seal.py` (not copied to the PC), `README.md`.
+- `adapter/__init__.py`: GrokBotWindowTransport implemented for the box app (backup `.backup-20261201-1220-pre-window-adapter`); `tests/test_voice_ownership.py` stub test updated (backup `.backup-20261201-1222-pre-window-adapter`). New `triage/sorter.py` (stage 1, ledger only) and `triage/conscious_pass.py` (stage 2, pass/edit/rewrite log).
+- Installed on the box: xclip, tesseract-ocr. Finding: box audio is a PulseAudio null sink/source, so a call started in the box app stays on the box.
+
 ## 2026-12-01, about 12:03 PM MST: Official Grok Bot 1.4.0 Linux x64 .deb installed and left at the sign-in screen on DISPLAY=:2 (Drayden, answer to t3315s10197)
 
 ## 2026-12-01, about 12:00 PM MST: Audio supervisor and voice monitor restarted, four context-package fixes applied to the v2 shadow packet, baseline re-pinned (Drayden, widget answer to t3307s10165)
