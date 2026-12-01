@@ -1,4 +1,8 @@
 
+- Pointer `ai-memory/notes/X_Post_Grok_Deficiencies_and_Farzad_Video_2026-11-29.md`: one status sentence updated to mention 2.6.
+- Reference only. No routine unpaused, no process restarted, no identity/HOT_START/bootstrap/daemon/structure file edited. Not mirrored to OneDrive. Iris work remains paused.
+
+
 - Pointer `ai-memory/notes/X_Post_Grok_Deficiencies_and_Farzad_Video_2026-11-29.md` updated to say the watch is done.
 - Title of the note no longer says pending. Purpose item 1 no longer says analysis pending.
 - Reference only. No routine unpaused, no process restarted, no identity/HOT_START/bootstrap/daemon file edited. Not mirrored to OneDrive. Iris work remains paused.
