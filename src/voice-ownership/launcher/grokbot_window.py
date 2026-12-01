@@ -177,7 +177,9 @@ def paste_send(text: str, dry=False) -> float:
     if dry:
         log(f"send-dry ok: {len(text)} chars to {CFG['send_target']!r}")
         return 0.0
-    sh(["xclip", "-selection", "clipboard"], inp=text)
+    # xclip forks to serve the clipboard and holds pipes open; don't capture its output
+    subprocess.run(["xclip", "-selection", "clipboard"], input=text, text=True, env=ENV,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
     xdo("mousemove", *_abs(CFG["points_rel"]["input"])); xdo("click", 1); time.sleep(0.2)
     xdo("key", "--clearmodifiers", "ctrl+v"); time.sleep(0.4)
     xdo("key", "Return")
