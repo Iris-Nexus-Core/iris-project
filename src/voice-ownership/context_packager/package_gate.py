@@ -9,7 +9,8 @@ launcher/config.json (both default ON; set false to revert, no restart needed):
      (stutters/fillers removed, spacing and punctuation fixed, typed question/request/statement/acknowledgement,
      'likely cut off' flag, the asking sentences pulled out). Deterministic, ~1 ms, no model call.
    - his lines are removed from live_tail and recent_raw (Iris's lines stay), and in the epicenter his consecutive ASR
-     fragments are merged into one cleaned entry per exchange.
+     fragments are merged into one cleaned entry per exchange. When single_raw_log_enabled is true, his lines are
+     kept in live_tail/recent_raw so those sections are the raw back-and-forth log.
    - fast_lane (past hot-cache lines) is left as is, by design.
    The raw text goes to logs/shadow_pipeline/his_turn_parse.jsonl (reply_id, raw, cleaned, kind...) and the sent packet
    is saved to logs/shadow_pipeline/sent_packets/<reply_id>.txt.
@@ -20,6 +21,12 @@ launcher/config.json (both default ON; set false to revert, no restart needed):
    subset of main_thread) is dropped ("drop_main_thread_repeat", default true). A stale epicenter (placeholder 'STALE,
    NOT FROM THIS CALL', or a saved file older than 6 h that is not this call's) is replaced by a one-line marker.
    Decisions: logs/shadow_pipeline/package_gate.jsonl.
+3. "packet_send_profile": "full" (default) keeps the packet as the two gates above leave it.
+   "minimal" (2026-12-01 late, Drayden): the first sent turn of each call still gets that full packet
+   (identity_core, guardrails, and the rest). Later turns in the same call are replaced by a one-line
+   tag plus his new words, e.g. "[call <call_id> turn <n>]\n<words>". A new call (watcher call_started
+   or call_state call_id change) resets so the next turn is full again. Revert: set to "full" (hot-read).
+   Watcher packet files, raw transcripts, epicenter writes, and the gate/parse ledgers are unchanged.
 Fail safe: any error or unrecognised layout returns the payload unchanged.
 """
 from __future__ import annotations
@@ -44,7 +51,10 @@ CONFIG = LAUNCHER / "config.json"
 RELOAD_FLAG = Path(os.environ.get("IDENTITY_RELOAD_FLAG", LAUNCHER / "RELOAD_IDENTITY"))
 
 DEFAULTS = {"raw_text_out_enabled": True, "stale_sections_gate_enabled": True, "stale_sections_every_n_turns": 10,
-            "drop_main_thread_repeat": True, "his_turn_max_chars": 700}
+            "drop_main_thread_repeat": True, "his_turn_max_chars": 700, "single_raw_log_enabled": True,
+            "packet_send_profile": "full"}
+CALL_STATE = LAUNCHER / "call_state.json"
+MINIMAL_TAG = re.compile(r"^\[call \S+ turn \d+\]\s")
 GATED = ("main_thread", "pinned")
 PER_TURN = "=== PER-TURN ==="
 HDR = re.compile(r"(?m)^--- ([A-Za-z0-9_ ]+?) ---[ \t]*$")
@@ -244,6 +254,30 @@ def epicenter_stale(text: str, call_started: float | None, now: float) -> str | 
     return None
 
 
+
+def _profile() -> str:
+    try:
+        v = str(json.loads(CONFIG.read_text()).get("packet_send_profile") or "full").strip().lower()
+    except Exception:
+        v = "full"
+    return "minimal" if v == "minimal" else "full"
+
+
+def _call_id() -> str:
+    return str((_json(CALL_STATE, {}) or {}).get("call_id") or "").strip() or "unknown"
+
+
+def render_minimal(user_text: str, call_id: str, n: int, reply_id: str = "") -> str:
+    """One-line call tag plus his new words. reply_id is logged, not put in the tag (reader matches by timing)."""
+    words = (user_text or "").strip()
+    return f"[call {call_id or 'unknown'} turn {n}]\n{words}\n"
+
+
+def is_minimal_packet(payload: str) -> bool:
+    """True when this is a later-turn thin packet (identity_gate should be skipped)."""
+    return bool(MINIMAL_TAG.match((payload or "").lstrip()))
+
+
 def apply(payload: str, reply_id: str = "", turn_id: str = "", user_text: str = "", merged_turns: int | None = None,
           now: float | None = None) -> str:
     """Return the payload to send. Never raises (returns the input on error)."""
@@ -263,19 +297,49 @@ def apply(payload: str, reply_id: str = "", turn_id: str = "", user_text: str = 
 def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
     now = now or time.time()
     raw_out, gate_on = _cfg("raw_text_out_enabled"), _cfg("stale_sections_gate_enabled")
-    if not (raw_out or gate_on):
+    profile = _profile()
+    if not (raw_out or gate_on) and profile != "minimal":
         return payload
     sp = split_sections(payload)
     if sp is None:
-        return payload
+        if profile != "minimal":
+            return payload
+        # Unrecognised layout: still count the turn and thin later ones from user_text.
+        call_started = _json(WATCHER_STATE, {}).get("call_started")
+        call_id = _call_id()
+        st = _json(STATE, {})
+        first = (not st) or st.get("call_started") != call_started or st.get("call_id") != call_id
+        if first:
+            st = {"call_started": call_started, "call_id": call_id, "n": 0, "sections": {}}
+        st["n"] = n = int(st.get("n") or 0) + 1
+        st["call_id"] = call_id
+        out = payload if first else render_minimal(user_text, call_id, n, reply_id)
+        LOGDIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st))
+        tmp.replace(STATE)
+        with GATE_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now or time.time())),
+                                 "reply_id": reply_id, "turn_id": turn_id, "n": n, "first": first,
+                                 "decisions": {"packet_send_profile": "minimal_first_turn_full" if first else "minimal_thin",
+                                               "layout": "unrecognised"},
+                                 "payload_chars_in": len(payload), "payload_chars_out": len(out),
+                                 "call_started": call_started, "call_id": call_id,
+                                 "packet_send_profile": "minimal_first_turn_full" if first else "minimal_thin"}) + "\n")
+        if reply_id:
+            SENT_DIR.mkdir(parents=True, exist_ok=True)
+            (SENT_DIR / f"{reply_id}.txt").write_text(out, encoding="utf-8")
+        return out
     head, secs = sp
     LOGDIR.mkdir(parents=True, exist_ok=True)
     call_started = _json(WATCHER_STATE, {}).get("call_started")
+    call_id = _call_id()
     st = _json(STATE, {})
-    first = (not st) or st.get("call_started") != call_started
+    first = (not st) or st.get("call_started") != call_started or st.get("call_id") != call_id
     if first:
-        st = {"call_started": call_started, "n": 0, "sections": {}}
+        st = {"call_started": call_started, "call_id": call_id, "n": 0, "sections": {}}
     st["n"] = n = int(st.get("n") or 0) + 1
+    st["call_id"] = call_id
     every = max(1, _cfg("stale_sections_every_n_turns"))
     flag = RELOAD_FLAG.exists()
     dec, new = {}, []
@@ -313,9 +377,12 @@ def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
                 new.append("--- epicenter ---\n[no exchanges yet this call; the saved epicenter file is from an earlier call and is left out]\n")
                 continue
         if raw_out and name in ("live_tail", "recent_raw"):
-            text, d = drop_his_lines(text)
-            if d:
-                dec[name] = f"his_lines_dropped:{d}"
+            if _cfg("single_raw_log_enabled"):
+                dec[name] = "single_raw_log_kept"
+            else:
+                text, d = drop_his_lines(text)
+                if d:
+                    dec[name] = f"his_lines_dropped:{d}"
         if raw_out and name == "epicenter":
             text, d = epicenter_clean(text, _cfg("his_turn_max_chars"))
             if d:
@@ -332,6 +399,21 @@ def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
                                      "raw_words": p["raw_words"], "clean_words": p["clean_words"]}) + "\n")
         new.append(text if text.endswith("\n") else text + "\n")
     out = head + "\n" + "\n".join(t.rstrip("\n") + "\n" for t in new)
+    profile = _profile()
+    if profile == "minimal" and not first:
+        words = (user_text or "").strip()
+        if not words:
+            for name, text in secs:
+                if name in ("message", "his turn"):
+                    words = _body(text).strip()
+                    if words.startswith("said:"):
+                        m = re.search(r'said:\s*"(.*)"\s*$', words, re.S)
+                        words = (m.group(1) if m else words).strip()
+                    break
+        out = render_minimal(words, call_id, n, reply_id)
+        dec["packet_send_profile"] = "minimal_thin"
+    else:
+        dec["packet_send_profile"] = "minimal_first_turn_full" if profile == "minimal" else "full"
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st))
     tmp.replace(STATE)
@@ -339,7 +421,8 @@ def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
         fh.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now)), "reply_id": reply_id,
                              "turn_id": turn_id, "n": n, "first": first, "every_n": every, "reload_flag_seen": flag,
                              "decisions": dec, "payload_chars_in": in_chars, "payload_chars_out": len(out),
-                             "call_started": call_started}) + "\n")
+                             "call_started": call_started, "call_id": call_id,
+                             "packet_send_profile": dec.get("packet_send_profile")}) + "\n")
     if reply_id:
         SENT_DIR.mkdir(parents=True, exist_ok=True)
         (SENT_DIR / f"{reply_id}.txt").write_text(out, encoding="utf-8")
