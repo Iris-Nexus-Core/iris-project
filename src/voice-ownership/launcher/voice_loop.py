@@ -6,12 +6,14 @@
               live tail + epicenter (stub resolution, Ep-live)
   3 package   Iris's package decision: the levers packager picks sections within the 8,000-token cap
   4 send      paste the packet into the box Grok Bot app, main "Iris" chat (guarded; live_sends_enabled) - or the
-              local stand-in when sends are off. A reply-id line is appended so the chat writes the spoken text
-              to launcher/reply_inbox/<id>.txt
-  5 read      wait for that reply file (up to 120 s). OCR (G.read_new) is left in the adapter, unused
+              local stand-in when sends are off
+  5 read      G.read_new on the chat window (assistant bubble only, packet text dropped); or the reply inbox if
+              reply_source is inbox
   6 triage1   silent sorter (answer/update/file, pressing/ancillary ledger; not piped into the turn)
-  7 triage2   conscious pass: pass/edit/rewrite under the truth rules (logged)
-  8 tts       Piper, en_US-amy-medium (female), 22.05 kHz mono int16; spoken text capped at ~700 chars
+  7 triage2   conscious pass: pass/edit/rewrite under the truth rules, logged to reply_decisions.jsonl
+  8 tts       Piper, en_US-amy-medium (female), 22.05 kHz mono int16; speaks ONLY the curated conscious_pass
+              output. If review fails or returns nothing, no audio; a "[NOT SPOKEN - review failed]" line is
+              pasted into the chat. Spoken text capped at ~700 chars
   9 return    box dials the PC capture host at /play (same pull-ticket scheme), PCM over wss -> PC speakers.
               Waits for the played result (audio_s + 20) so the next turn cannot overlap.
 
@@ -132,6 +134,42 @@ def reply_id_for(row=None) -> str:
     tid = (row or {}).get("turn_id") or "injected"
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(tid))
     return f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}-{uuid.uuid4().hex[:8]}"
+
+
+NOT_SPOKEN_MARK = "[NOT SPOKEN - review failed]"
+
+
+def curated_output(cp) -> tuple[str, str]:
+    """Return (curated_text, failure_reason). failure_reason is set when TTS must stay silent."""
+    if not isinstance(cp, dict):
+        return "", "review returned nothing"
+    reasons = " ".join(str(r) for r in (cp.get("reasons") or []))
+    if "pass on error" in reasons:
+        return "", "review failed"
+    out = (cp.get("output") or "").strip()
+    if not out:
+        return "", "review returned nothing"
+    if G.looks_like_packet(out):
+        return "", "curated output looked like packet text"
+    return out, ""
+
+
+def mark_not_spoken(rid, reason: str, raw: str = "") -> None:
+    """Speak nothing. Paste a one-line marker into the Iris chat so Drayden sees the failure immediately.
+
+    Safer and simpler than deferring a notice to the next packet: no wait for the next turn, no dependence
+    on chat-Iris posting the note, and the marker is a user bubble so the assistant-only reader will not
+    speak it. The assistant reply (if any) is already visible in the window. Never pastes the raw body
+    (it may be packet text). Paste failures are logged; they do not trigger a retry or any audio.
+    """
+    try:
+        if G.CFG.get("live_sends_enabled"):
+            G.paste_send(NOT_SPOKEN_MARK)
+            stage("not_spoken_mark", time.perf_counter(), reply_id=rid, pasted=True, mark=NOT_SPOKEN_MARK)
+        else:
+            stage("not_spoken_mark", time.perf_counter(), reply_id=rid, pasted=False, reason="live_sends_enabled false")
+    except Exception as e:
+        stage("not_spoken_mark", time.perf_counter(), reply_id=rid, pasted=False, error=repr(e)[:160])
 
 
 def reply_instruction_enabled() -> bool:
@@ -286,14 +324,18 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
         except Exception as e:
             stage("package_gate", T(), error=repr(e)[:160], action="payload unchanged")
         try:       # identity block only on first turn / every N / after RELOAD_IDENTITY; marker otherwise (2026-12-01, t3387u)
-            from context_packager import identity_gate
-            payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
+            from context_packager import package_gate as _pg
+            if getattr(_pg, "is_minimal_packet", lambda _p: False)(payload):
+                pass   # later-turn thin packet (packet_send_profile=minimal); identity went out on this call's first turn
+            else:
+                from context_packager import identity_gate
+                payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
         except Exception as e:
             stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
         if reply_instruction_enabled():
             payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
         src_mode = reply_source()
-        before = G.read_chat() if src_mode == "window" else ""
+        before = G.read_assistant() if src_mode == "window" else ""
         G.paste_send(payload)
         t_sent = time.time()
         stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"),
@@ -325,23 +367,42 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
             return "merge"
     t = T(); item = sorter.ingest(reply, source="voice_loop")
     stage("triage1", t, kind=item["kind"], rank=item["rank"], ledger=str(sorter.LEDGER))
-    t = T(); cp = conscious_pass.review(reply, payload, (row or {}).get("turn_id", "injected"))
-    stage("triage2", t, decision=cp["decision"], reasons=cp["reasons"], log=str(conscious_pass.LOG))
-    try:       # box-side pass/edit/rewrite log (reply_decisions.jsonl); never blocks the reply
+    rid_log = (rid if "rid" in locals() and rid else None) or reply_id_for(row)
+    t = T()
+    try:
+        cp = conscious_pass.review(reply, payload, (row or {}).get("turn_id", "injected"))
+        stage("triage2", t, decision=cp.get("decision"), reasons=cp.get("reasons"), log=str(conscious_pass.LOG))
+    except Exception as e:
+        stage("triage2", t, error=repr(e)[:160])
+        mark_not_spoken(rid_log, "review raised " + repr(e)[:120], raw=reply)
+        return
+    curated, why_fail = curated_output(cp)
+    try:       # box-side pass/edit/rewrite log (reply_decisions.jsonl); also records a failed review (final empty)
         if reply_source() == "window" or not reply_instruction_enabled():
             from triage import draft_decide as DD
-            rid_log = rid or reply_id_for(row)
-            dd = DD.record_box(rid_log, (row or {}).get("turn_id", "injected"), reply, cp["output"],
-                               cp["decision"], cp.get("reasons") or [], sorter_kind=item.get("kind"))
+            dd = DD.record_box(rid_log, (row or {}).get("turn_id", "injected"), reply, curated,
+                               "error" if why_fail else cp.get("decision"),
+                               ([why_fail] if why_fail else (cp.get("reasons") or [])),
+                               sorter_kind=item.get("kind"))
             stage("decision", T(), reply_id=rid_log, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
-                  similarity=dd.get("similarity"), source="box")
+                  similarity=dd.get("similarity"), source="box", not_spoken=bool(why_fail))
     except Exception as e:
-        stage("decision", T(), error=repr(e)[:160])
-    spoken = speak_text(cp["output"])
+        stage("decision", T(), error=repr(e)[:160], not_spoken=bool(why_fail))
+    if why_fail:
+        mark_not_spoken(rid_log, why_fail, raw=reply)
+        return
+    if check_newer and check_newer(t_sent if "t_sent" in locals() else time.time()) == "merge":
+        stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn",
+              reply_id=rid_log, when="before_tts")
+        return "merge"
+    spoken = speak_text(curated)       # curated only; never the raw window text
+    if not (spoken or "").strip():
+        mark_not_spoken(rid_log, "empty after speak_text", raw=reply)
+        return
     t = T(); pcm, sr = tts(spoken)
     audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
     stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s,
-          chars=len(spoken), truncated=len((cp["output"] or "").strip()) > SPEAK_MAX)
+          chars=len(spoken), truncated=len((curated or "").strip()) > SPEAK_MAX)
     t = T()
     play_t0 = time.time()
     try:
@@ -392,11 +453,94 @@ def merge_turns(rows, carry=""):
     return text, base
 
 
+def _norm_txt(s):
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+def _already_has(piece, text):
+    a, b = _norm_txt(piece), _norm_txt(text)
+    return bool(a and b and (a in b or b in a))
+
+
+def _load_word_events(path):
+    out = []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for ln in raw.splitlines():
+        try:
+            out.append(json.loads(ln))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def unswept_mic_speech(after_s, already="", events=None, iris_events=None):
+    """Non-echo mic finals (and a trailing complete partial) with box_unix_s > after_s.
+
+    Used at dispatch so speech the watcher has not yet closed into a turn is still folded
+    in, and again before TTS so a just-finished segment cannot sit queued until after play.
+    Pass events/iris_events to replay a words.jsonl slice; otherwise read the live files.
+    Returns (texts, last_box_s).
+    """
+    from context_packager import echo_guard as EG
+    mic = list(events) if events is not None else _load_word_events(W.WORDS)
+    iris = list(iris_events) if iris_events is not None else _load_word_events(W.WORDS_IRIS)
+    try:
+        wins = EG.playback_windows() if events is None else []
+    except Exception:
+        wins = []
+    iris_pairs = [(float(r.get("box_unix_s") or 0), r.get("text") or "")
+                  for r in iris if (r.get("text") or "").strip()]
+
+    def keep(r):
+        txt = (r.get("text") or "").strip()
+        t = float(r.get("box_unix_s") or 0)
+        if not txt or t <= after_s:
+            return False
+        try:
+            return not EG.is_echo(t, txt, iris_pairs, wins)
+        except Exception:
+            return True
+
+    finals = [r for r in mic if r.get("kind") == "final" and keep(r)]
+    # echo_guard.filter_finals blanks echo; keep() already dropped those when events is live
+    texts, last_s = [], after_s
+    covered = already or ""
+    for r in sorted(finals, key=lambda x: float(x.get("box_unix_s") or 0)):
+        txt = (r.get("text") or "").strip()
+        if _already_has(txt, covered):
+            last_s = max(last_s, float(r.get("box_unix_s") or 0))
+            continue
+        texts.append(txt)
+        covered = (covered + " " + txt).strip()
+        last_s = max(last_s, float(r.get("box_unix_s") or 0))
+    partials = [r for r in mic if r.get("kind") == "partial" and keep(r)
+                and float(r.get("box_unix_s") or 0) > last_s]
+    if partials:
+        r = max(partials, key=lambda x: float(x.get("box_unix_s") or 0))
+        txt = (r.get("text") or "").strip()
+        if txt and not _already_has(txt, covered):
+            texts.append(txt)
+            last_s = max(last_s, float(r.get("box_unix_s") or 0))
+    return texts, last_s
+
+
+def fold_unswept(text, after_s, events=None, iris_events=None):
+    """Append unswept mic speech to text. Returns (text, last_box_s, added_texts)."""
+    added, last_s = unswept_mic_speech(after_s, already=text, events=events, iris_events=iris_events)
+    if not added:
+        return text, last_s, added
+    return (text + " " + " ".join(added)).strip(), last_s, added
+
+
 def run(standin=False, url=None):
     loop_start = time.time()
     send_opener(standin)                        # once per session (this process)
     pos = TURNS.stat().st_size if TURNS.exists() else 0
     carry = ""                                  # text of a turn whose reply was held back because he kept talking
+    included_through = 0.0                      # last box_unix_s already in a dispatched or carried turn
     while not STOP.exists():
         time.sleep(0.25)
         rows, newpos = read_new_rows(pos)
@@ -408,6 +552,7 @@ def run(standin=False, url=None):
             stage("skip", time.perf_counter(), stale_turns=len(stale),
                   oldest_s=speech_time(stale[0]), newest_s=speech_time(stale[-1]),
                   loop_start=loop_start, reason="speech older than loop start")
+        fresh = [r for r in fresh if speech_time(r) > included_through]
         if not fresh:
             continue
         # Hold until he is really quiet, merging every turn that closes meanwhile into one (no fragments, no 2nd packet).
@@ -419,22 +564,44 @@ def run(standin=False, url=None):
                 break
             pos = newpos
             more_fresh, _ = select_fresh_turns(more, loop_start)
-            fresh += more_fresh
+            fresh += [r for r in more_fresh if speech_time(r) > included_through]
         if len(fresh) > 1 or carry:
             stage("merge", time.perf_counter(), merged_turns=len(fresh) + (1 if carry else 0),
                   texts=[(r.get("turn_text") or "")[:60] for r in fresh])
         text, row = merge_turns(fresh, carry)
         carry = ""
+        # Fold in every finished mic final / trailing partial up to this moment, not just watcher-closed turns.
+        after = max(included_through, max((speech_time(r) for r in fresh), default=0.0))
+        text, extra_s, added = fold_unswept(text, after)
+        if added:
+            row = dict(row or {})
+            row.pop("packet_file", None)         # folded text needs a fresh packet
+            row["last_box_s"] = max(speech_time(row) if row else 0.0, extra_s)
+            row["merged_turns"] = (row.get("merged_turns") or len(fresh)) + len(added)
+            stage("merge", time.perf_counter(), action="folded unswept mic speech at dispatch",
+                  added=len(added), texts=[t[:60] for t in added], last_box_s=extra_s)
+        included_through = max(included_through, speech_time(row) if row else 0.0, extra_s)
+
+        def speech_pending():
+            """True if a not-yet-consumed closed turn or unswept mic speech exists after included_through."""
+            more, _ = read_new_rows(pos)
+            if any(speech_time(r) > included_through for r in select_fresh_turns(more, loop_start)[0]):
+                return True
+            texts, _last = unswept_mic_speech(included_through, already=text)
+            return bool(texts)
 
         def check_newer(sent_t):
-            """After a reply is ready: if he spoke since the send, wait for quiet; if that speech closed a turn,
-            tell the caller to hold the reply and merge. Otherwise (noise, echo) speak it."""
-            if W.last_user_activity() <= sent_t:
+            """Hold and merge if he has finished speech not already in this turn: speech that ended
+            before the send but was not folded in, or speech that finishes while the reply is generated
+            (before TTS). A just-finished segment must not sit queued until after playback."""
+            if W.last_user_activity() <= sent_t and not speech_pending():
                 return "play"
             wait_until_quiet(max_wait)
+            time.sleep(0.4)
+            if speech_pending():
+                return "merge"
             for _ in range(8):
-                more, _np = read_new_rows(pos)
-                if select_fresh_turns(more, loop_start)[0]:
+                if speech_pending():
                     return "merge"
                 time.sleep(0.5)
             return "play"
