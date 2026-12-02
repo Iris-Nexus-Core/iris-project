@@ -37,6 +37,11 @@ def run_steps(steps):
                 if subprocess.run(["pgrep", "-f", "voice_loop.py run"], capture_output=True).returncode == 0:
                     res[s] = "already running"
                 else:
+                    import pipe_check as PCK       # quick check: mic frames really reach the box ASR; heal once; else no loop
+                    ok, detail = PCK.ensure(G.log)
+                    if not ok:
+                        G.log(f"ERROR: mic pipe not flowing after restart; voice loop NOT started. {detail}")
+                        raise RuntimeError(f"mic pipe not flowing (voice loop not started): {detail}")
                     (HERE / "LOOP_STOP").unlink(missing_ok=True)
                     py = str(HERE.parent / "tts" / "venv-keep" / "bin" / "python")
                     subprocess.Popen([py, "-B", str(HERE / "voice_loop.py"), "run"], cwd=str(HERE),

@@ -73,7 +73,7 @@ def stop_files_for(p):
         enrich / "pc" / "CORTEX_DUTIES_OFF",
     ]
     return {
-        "voice_monitor": [],
+        "voice_monitor": [p["voice_monitor"] / "MONITOR_STOP"],
         "epicenter_daemon": [p["epicenter"] / "state" / "DAEMON_STOP"],
         "rolling_follower": [p["rolling_follower"] / "state" / "DAEMON_STOP"],
         "call_start_watcher": [p["watcher"] / "STOP"],
@@ -740,6 +740,10 @@ def ensure(source="unknown", force=True, service_specs=None):
             pass
     thr.write_text(str(time.time()))
     source = os.environ.get("BOX_KEEPALIVE_SOURCE", source)
+    hold = STATE / "KEEPALIVE_STOP"
+    if hold.is_file():
+        log(f"source={source} skipped (KEEPALIVE_STOP present); Drayden asked that Iris project processes stay down")
+        return {"ok": True, "skipped": "KEEPALIVE_STOP", "results": []}
     out = []
     for s in (service_specs if service_specs is not None else specs()):
         row = {"name": s["name"], "action": None, "pid": None, "stop_file": None}
