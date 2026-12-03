@@ -1,0 +1,224 @@
+"""api_loop: API-shaped turn loop (built 2026-12-03 ~2:45 PM MST, Drayden t3695u / t3696u).
+
+Packet profile `api_loop` (launcher/config.json -> packet_send_profile; hot-read; NOT selected by default).
+Every cycle builds a COMPLETE API messages list and hands it to adapter.get_transport(...).send_request():
+
+  1. system  : identity_core + guardrails, on EVERY cycle (never omitted after turn 1, unlike api_trim)
+  2. system  : carried state = the small snapshot written at the end of the PREVIOUS cycle
+               (plus an optional hand-set note file, so he can poke it)
+  3. earlier turns of THIS session (user/assistant pairs), kept lean
+  4. user    : his new words
+
+NOT in the request: HOT_START, thinking box, 60 Hz window, the archive, the cortex packet. (An optional mapped
+slice of the owned store is a later step; nothing here pulls one.)
+
+After the response the next carried-state snapshot is written BEFORE the next request can be built. The request body
+(the exact messages list) is logged every cycle. Proof of load = it is in the logged request; if it is not there,
+it did not load.
+
+The Grok Bot window transport only pastes the request and reads the reply back (it is strippable; the app still adds
+its own profile/memory/recent-chat wrap, so context is not 100% ours while it is on). Moving to the API later is
+changing the transport name (config key api_loop_transport) and implementing XaiApiTransport.send_request,
+which is a separate, approved step. This module never calls the network.
+
+Files (env API_LOOP_DIR overrides the directory, used for dry runs):
+  api_loop_state/carried_state.json   the snapshot (rewritten every cycle, atomically)
+  api_loop_state/session.json         this session's earlier turns (reset when the session id changes)
+  api_loop_state/carried_note.md      OPTIONAL hand-set note; included in the next request if present (never deleted here)
+  api_loop_state/requests.jsonl       log: request (full messages), reply, state_written, error
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+VO = Path(__file__).resolve().parent.parent
+ROOT = Path("/workspace/iris")
+CONFIG = VO / "launcher" / "config.json"
+CALL_STATE = VO / "launcher" / "call_state.json"
+DIR = Path(os.environ.get("API_LOOP_DIR", VO / "api_loop_state"))
+
+DEFAULTS = {"api_loop_transport": "grokbot_window", "api_loop_history_turns": 4,
+            "api_loop_hist_user_chars": 400, "api_loop_hist_reply_chars": 600,
+            "api_loop_state_user_chars": 160, "api_loop_state_reply_chars": 240, "api_loop_thread_len": 3}
+
+
+def _cfg(name):
+    try:
+        v = json.loads(CONFIG.read_text()).get(name, DEFAULTS[name])
+        return type(DEFAULTS[name])(v)
+    except Exception:
+        return DEFAULTS[name]
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _sha(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def _clip(t: str, n: int) -> str:
+    t = " ".join((t or "").split())
+    return t if len(t) <= n else t[: max(0, n - 1)].rstrip() + "…"
+
+
+def _read(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return default
+
+
+def _write(p: Path, obj) -> None:
+    DIR.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _log(event: str, **kw) -> None:
+    DIR.mkdir(parents=True, exist_ok=True)
+    with (DIR / "requests.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": _now(), "event": event, **kw}, ensure_ascii=False) + "\n")
+
+
+def session_id() -> str:
+    cid = str((_read(CALL_STATE, {}) or {}).get("call_id") or "").strip()
+    return cid or "chat"
+
+
+# ------------------------------------------------------------------------------------------------ carried state
+def _state_body(st: dict) -> dict:
+    return {k: st.get(k) for k in ("cycle", "session", "written_at", "his_last", "my_last", "thread")}
+
+
+def read_state() -> dict | None:
+    st = _read(DIR / "carried_state.json", None)
+    if not isinstance(st, dict):
+        return None
+    st["_edited_since_write"] = st.get("sha") != _sha(_state_body(st))
+    return st
+
+
+def render_state(st: dict | None) -> str:
+    if not st:
+        return "## carried_state\n[none yet: this is the first cycle; nothing was carried in]"
+    lines = [f"## carried_state (written at the end of cycle {st.get('cycle')} in session {st.get('session')}, "
+             f"{st.get('written_at')})",
+             f'his last words: "{st.get("his_last", "")}"',
+             f'my last reply: "{st.get("my_last", "")}"']
+    th = st.get("thread") or []
+    if th:
+        lines.append("thread so far (oldest first):")
+        lines += [f"- {t}" for t in th]
+    return "\n".join(lines)
+
+
+def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None) -> dict:
+    thread = list((prev or {}).get("thread") or [])
+    thread.append(f"c{cycle}: he: {_clip(his_words, 90)} | me: {_clip(reply, 110)}")
+    thread = thread[-_cfg("api_loop_thread_len"):]
+    st = {"cycle": cycle, "session": session, "written_at": _now(),
+          "his_last": _clip(his_words, _cfg("api_loop_state_user_chars")),
+          "my_last": _clip(reply, _cfg("api_loop_state_reply_chars")), "thread": thread}
+    st["sha"] = _sha(_state_body(st))
+    _write(DIR / "carried_state.json", st)
+    return st
+
+
+# ------------------------------------------------------------------------------------------------ request build
+def _identity_text() -> str:
+    from context_packager import load_time_artifacts
+    return "\n\n".join(f"## {p.name}\n{p.text}" for p in load_time_artifacts(ROOT))
+
+
+def clean_words(raw: str) -> str:
+    """His new words, cleaned the way the live path cleans them (stutters/fillers out); falls back to raw."""
+    try:
+        from context_packager import package_gate as PG
+        return PG.parse_turn(raw, 700)["text_in_packet"] or raw
+    except Exception:
+        return raw
+
+
+def build_request(user_text: str, session: str | None = None) -> tuple[list[dict], dict]:
+    session = session or session_id()
+    st = read_state()
+    sess = _read(DIR / "session.json", {})
+    turns = sess.get("turns", []) if sess.get("session") == session else []
+    turns = turns[-_cfg("api_loop_history_turns"):]
+    msgs = [{"role": "system", "content": _identity_text()}]
+    carried = render_state(st)
+    note_p = DIR / "carried_note.md"
+    note = note_p.read_text(encoding="utf-8").strip() if note_p.is_file() else ""
+    if note:
+        carried += "\n\n## hand-set note (placed by Drayden; read as given)\n" + note
+    msgs.append({"role": "system", "content": carried})
+    for t in turns:
+        msgs.append({"role": "user", "content": t["user"]})
+        msgs.append({"role": "assistant", "content": t["reply"]})
+    msgs.append({"role": "user", "content": user_text})
+    cycle = (st or {}).get("cycle", 0) + 1
+    meta = {"cycle": cycle, "session": session, "session_turn": len(turns) + 1, "history_pairs": len(turns),
+            "carried_from_cycle": (st or {}).get("cycle"), "state_edited_since_write": bool((st or {}).get("_edited_since_write")),
+            "note_present": bool(note), "message_count": len(msgs), "chars": sum(len(m["content"]) for m in msgs)}
+    return msgs, meta
+
+
+def render_for_window(msgs: list[dict]) -> str:
+    """Pasteable text of the messages list (window transport only; strip with the window)."""
+    parts = ["[Iris api_loop request: the messages list below is the whole request; chat window is transport only]"]
+    for i, m in enumerate(msgs):
+        label = "user (his new words)" if i == len(msgs) - 1 else f"{m['role']} #{i + 1}"
+        parts.append(f"======= {label} =======\n{m['content']}")
+    return "\n\n".join(parts) + "\n"
+
+
+# ------------------------------------------------------------------------------------------------ one cycle
+def selected() -> bool:
+    try:
+        return str(json.loads(CONFIG.read_text()).get("packet_send_profile") or "").strip().lower() == "api_loop"
+    except Exception:
+        return False
+
+
+def transport_name() -> str:
+    return str(_cfg("api_loop_transport")).strip().lower()
+
+
+def cycle(user_text: str, transport=None, session: str | None = None, raw: bool = False) -> dict:
+    """Run one cycle. Returns {ok, reply, cycle, rendered, meta, response, error}. Never pastes unless the transport does."""
+    words = user_text if raw else clean_words(user_text)
+    if transport is None:
+        from adapter import get_transport
+        transport = get_transport({"transport": transport_name()})
+    prev = read_state()
+    msgs, meta = build_request(words, session)
+    rendered = render_for_window(msgs)
+    meta.update(transport=getattr(transport, "name", "?"), rendered_sha=_sha(rendered), rendered_chars=len(rendered))
+    _log("request", **meta, messages=msgs)          # the exact messages list that goes to the transport
+    try:
+        resp = transport.send_request(msgs, rendered)
+    except Exception as e:
+        _log("error", cycle=meta["cycle"], session=meta["session"], transport=meta["transport"], error=repr(e)[:300],
+             note="no state written; carried state still the previous cycle's")
+        return {"ok": False, "reply": "", "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "error": repr(e)}
+    reply = (getattr(resp, "text", "") or "").strip()
+    _log("reply", cycle=meta["cycle"], session=meta["session"], chars=len(reply),
+         latency_s=round(getattr(resp, "latency_s", 0.0), 3))
+    if not reply:
+        _log("error", cycle=meta["cycle"], error="empty reply", note="no state written")
+        return {"ok": False, "reply": "", "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "error": "empty reply"}
+    # write the next carried-state snapshot and this session's turn history BEFORE any next request can be built
+    st = write_state(meta["cycle"], meta["session"], words, reply, prev)
+    sess = _read(DIR / "session.json", {})
+    turns = sess.get("turns", []) if sess.get("session") == meta["session"] else []
+    turns.append({"user": _clip(words, _cfg("api_loop_hist_user_chars")), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
+    _write(DIR / "session.json", {"session": meta["session"], "turns": turns[-_cfg("api_loop_history_turns"):]})
+    _log("state_written", cycle=meta["cycle"], session=meta["session"], sha=st["sha"], chars=len(render_state(st)))
+    return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "response": resp, "state": st}

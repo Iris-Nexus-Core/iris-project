@@ -70,3 +70,12 @@ use it); `levers.active_levers()` picks v2. Roll back: set `packet_profile` to `
 
 ## Between-call role: evaluate-and-adjust (2026-11-28 about 11:05 PM MST, Drayden, live call 77659293)
 The close-out waiter no longer replays line-picking. `cortex_config.json` sets `between_call_role` to `"evaluate_adjust"`. After each call closes, Qwen reviews that call's packages and proposes assembler rule changes. The changes are gated by allowlist, bounds and mechanical checks, then adopted at the next call through `live_cortex/adjustments/active_rules.json`. See `live_cortex/EVALADJ_README.md`. The line-picking `SYSTEM` prompt in `cortex.py` is kept but unused, and `between_call_role: "line_picking"` restores it. No model-verification tests are run.
+
+## api_loop: API-shaped turn loop (built 2026-12-03, Drayden t3695u / t3696u)
+
+A stepping stone, not scored. Packet profile `api_loop` (launcher/config.json `packet_send_profile`, hot-read, **not selected**; live stays `api_trim`).
+Code: `context_packager/api_loop.py`; transports gained `send_request(messages, rendered)` in `adapter/__init__.py`; `launcher/voice_loop.py` has one dormant branch (`if AL.selected()`) in the live-send block.
+Each cycle = one complete messages list: system (identity_core + guardrails, every cycle) / system (carried state written at the end of the previous cycle, plus optional `api_loop_state/carried_note.md`) / this session's last 4 turns / his new words. No HOT_START, thinking box, 60 Hz or archive. The request body is logged each cycle to `api_loop_state/requests.jsonl` (events: request, reply, state_written, error); proof of load = it is in the logged request.
+Transport: `api_loop_transport` in config.json (default `grokbot_window`; `mock` for dry runs; `xai_api` raises NotImplementedError until approved). Window transport only pastes and reads back (the app still wraps it with its own profile/memory; not 100% our context).
+Known limit: the carried state holds the model's reply as received, not the post-review spoken text.
+Revert: leave `packet_send_profile` as is (nothing changes), or restore `*.bak-2026-12-03` (package_gate.py, adapter/__init__.py, launcher/voice_loop.py, README.md); `api_loop.py` and `api_loop_state/` can stay unused.
