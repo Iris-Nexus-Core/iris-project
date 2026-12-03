@@ -9,16 +9,18 @@ Safety: nothing is pasted or sent unless config live_sends_enabled is true AND s
 e.g. "Iris Test 2", is refused). The call button is clicked only with call_start_enabled and only after the
 hover tooltip OCR reads "Start voice chat".
 
-Limits: OCR misreads some characters; only the visible part of the chat is read (the app scrolls to the newest message,
-so the top of a very long reply can be lost); coordinates assume the fixed 1440x960 window this module sets; an app
-update that moves the layout breaks the points (re-measure with `shot`). read_new OCRs only the lower-left assistant
-column, returns the newest bubble once it is stable across two fast polls, and drops packet-like or over-long text. Reading replies from the
-bot transcript or the app's own copy button would be more exact; see launcher/README.md.
+Limits: the preferred reply source is the Grok Bot app's local transcript replica
+(~/.config/Grok Bot/sand-client-persistence), which holds the full assistant text. OCR of the
+visible window is the fallback when that store cannot be read. Coordinates assume the fixed
+1440x960 window this module sets; an app update that moves the layout breaks the click points
+(re-measure with `shot`). read_new waits until a new assistant message is present and stable
+(not still growing / streaming) and drops packet-like or over-long text.
 
-CLI: status | shot | targets | open-target NAME | send-dry FILE | send FILE | read | read-assistant | call-check | call-start | relaunch
+CLI: status | shot | targets | open-target NAME | send-dry FILE | send FILE | read | read-assistant | read-store | call-check | call-start | relaunch
 """
 from __future__ import annotations
 
+import base64
 import difflib
 import json
 import os
@@ -26,6 +28,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -361,7 +364,251 @@ def assistant_text_from_words(words, width, x_frac=ASSISTANT_X_FRAC) -> str:
     return "\n".join(parts).strip()
 
 
-def read_assistant(img=None) -> str:
+
+# --- local transcript store (preferred reply source) ---
+# The Grok Bot Electron app writes the open chat to
+# ~/.config/Grok Bot/sand-client-persistence/*.blob, keyed in base32.
+# Assistant replies are kind=send-message with the full text in message.content
+# (no line-wrap clipping). User packets are kind=message / role=user. Messages
+# with message.channel are inbound voice/channel posts, not chat replies to speak.
+PERSIST_DIR = Path.home() / ".config" / "Grok Bot" / "sand-client-persistence"
+STORE_POLL_S = 0.25
+STORE_STABLE_POLLS = 2
+STORE_READ_RETRIES = 5
+
+
+def _b32_decode_name(stem: str) -> str:
+    s = stem.upper()
+    pad = "=" * ((8 - len(s) % 8) % 8)
+    return base64.b32decode(s + pad).decode("utf-8", "replace")
+
+
+def _account_key_part(slot: str) -> str:
+    return urllib.parse.quote(slot or "", safe="")
+
+
+def _load_persist_json(path: Path):
+    last = None
+    for _ in range(STORE_READ_RETRIES):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            last = e
+            time.sleep(0.05)
+    raise last or RuntimeError(f"could not read {path}")
+
+
+def _blob_by_key_suffix(suffix: str):
+    """Return parsed JSON for the persistence blob whose decoded key ends with suffix, or None."""
+    if not PERSIST_DIR.is_dir():
+        return None
+    for pth in PERSIST_DIR.glob("*.blob"):
+        try:
+            key = _b32_decode_name(pth.stem)
+        except Exception:
+            continue
+        if key.endswith(suffix):
+            return _load_persist_json(pth)
+    return None
+
+
+def _account_slot() -> str | None:
+    raw = _blob_by_key_suffix("client-meta.account-slot")
+    if not raw:
+        return None
+    val = raw.get("value") if isinstance(raw, dict) else None
+    return val if isinstance(val, str) and val else None
+
+
+def _roster_rows(slot: str) -> list:
+    raw = _blob_by_key_suffix(f"account.{_account_key_part(slot)}.roster.last-roster")
+    if not raw or not isinstance(raw, dict):
+        return []
+    val = raw.get("value") or {}
+    rows = val.get("rows") if isinstance(val, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def current_agent_id() -> str | None:
+    """Agent id for the chat we are allowed to read: send_target, else the app's last-agent if it is that target."""
+    slot = _account_slot()
+    if not slot:
+        return None
+    tgt = CFG.get("send_target")
+    rows = _roster_rows(slot)
+    if tgt:
+        for row in rows:
+            if isinstance(row, dict) and same_title(str(row.get("name") or ""), str(tgt)):
+                aid = row.get("id")
+                if aid:
+                    return str(aid)
+    raw = _blob_by_key_suffix(f"account.{_account_key_part(slot)}.selection.last-agent")
+    last = ((raw or {}).get("value") or {}).get("agentId") if isinstance(raw, dict) else None
+    if not last:
+        return None
+    if not tgt:
+        return str(last)
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("id") or "") == str(last):
+            if same_title(str(row.get("name") or ""), str(tgt)):
+                return str(last)
+            break
+    return None
+
+
+def load_transcript_entries(agent_id: str | None = None) -> list:
+    aid = agent_id or current_agent_id()
+    if not aid:
+        raise RuntimeError("no current agent id for transcript")
+    slot = _account_slot()
+    suffix = f"account.{_account_key_part(slot)}.transcript.replicas.{aid}" if slot else f"transcript.replicas.{aid}"
+    raw = _blob_by_key_suffix(suffix)
+    if not raw or not isinstance(raw, dict):
+        raise RuntimeError(f"transcript replica not found for agent {aid}")
+    val = raw.get("value") or {}
+    entries = val.get("entries") if isinstance(val, dict) else None
+    if not isinstance(entries, list):
+        raise RuntimeError("transcript replica has no entries")
+    return entries
+
+
+def _store_entry_text(entry: dict) -> str:
+    if not isinstance(entry, dict):
+        return ""
+    if entry.get("kind") == "send-message":
+        msg = entry.get("message") or {}
+        if isinstance(msg, dict):
+            return (msg.get("content") or "").strip()
+        return ""
+    return (entry.get("content") or "").strip()
+
+
+def _entry_channel(entry: dict):
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("channel"):
+        return entry.get("channel")
+    msg = entry.get("message")
+    if isinstance(msg, dict):
+        return msg.get("channel")
+    return None
+
+
+def _is_streaming(entry: dict) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("isStreaming"):
+        return True
+    msg = entry.get("message")
+    return bool(isinstance(msg, dict) and msg.get("isStreaming"))
+
+
+def assistant_store_entries(entries: list) -> list:
+    """Completed chat-window assistant replies, in store order. Skips voice/channel posts."""
+    out = []
+    for e in entries or []:
+        if not isinstance(e, dict) or e.get("kind") != "send-message":
+            continue
+        if _entry_channel(e):
+            continue
+        if not _store_entry_text(e):
+            continue
+        out.append(e)
+    return out
+
+
+def _reply_read_source() -> str:
+    try:
+        v = str(json.loads((HERE / "config.json").read_text()).get("reply_read_source", "transcript")).strip().lower()
+    except Exception:
+        v = "transcript"
+    return v if v in ("transcript", "window") else "transcript"
+
+
+def store_available() -> bool:
+    try:
+        load_transcript_entries()
+        return True
+    except Exception as e:
+        log(f"transcript store unavailable: {e!r}")
+        return False
+
+
+def read_assistant_from_store() -> tuple[str, int | None]:
+    """Latest complete chat assistant reply from the local transcript: (text, seq). ('', None) if none."""
+    entries = assistant_store_entries(load_transcript_entries())
+    if not entries:
+        return "", None
+    last = entries[-1]
+    seq = last.get("seq")
+    return _store_entry_text(last), int(seq) if seq is not None else None
+
+
+def _base_assistant_seq(entries: list, before: str) -> int:
+    assist = assistant_store_entries(entries)
+    if not assist:
+        return 0
+    before_n = (before or "").strip()
+    if not before_n:
+        return int(assist[-1].get("seq") or 0)
+    base = 0
+    for e in assist:
+        seq = int(e.get("seq") or 0)
+        if _store_entry_text(e) == before_n or seq <= base:
+            base = max(base, seq)
+    # If `before` was not in the store (e.g. a leftover OCR snapshot), do not
+    # treat already-visible store replies as new: start after the current last.
+    if base == 0 and assist:
+        return int(assist[-1].get("seq") or 0)
+    return base
+
+
+def read_new_from_store(before: str, sent_text: str = "", timeout=None) -> str:
+    """Wait for a new complete assistant reply in the local transcript after `before`."""
+    timeout = timeout or CFG["reply_timeout_s"]
+    entries = load_transcript_entries()
+    base_seq = _base_assistant_seq(entries, before)
+    t0, last, last_seq, stable = time.time(), "", 0, 0
+    while time.time() - t0 < timeout:
+        time.sleep(STORE_POLL_S)
+        try:
+            entries = load_transcript_entries()
+        except Exception as e:
+            log(f"read_new store error: {e!r}")
+            continue
+        cands = []
+        for e in assistant_store_entries(entries):
+            seq = int(e.get("seq") or 0)
+            if seq <= base_seq:
+                continue
+            text = _store_entry_text(e)
+            if not text or looks_like_packet(text) or "Making progress" in text:
+                continue
+            if _is_streaming(e):
+                continue
+            # Drop lines that are just the sent packet (should not happen for send-message).
+            if sent_text and _fuzzy_sent_line(text, sent_text):
+                continue
+            cands.append((seq, text))
+        if not cands:
+            last, last_seq, stable = "", 0, 0
+            continue
+        seq, cur = cands[0]
+        if cur != last or seq != last_seq:
+            last, last_seq, stable = cur, seq, 1
+            continue
+        stable += 1
+        if stable >= STORE_STABLE_POLLS:
+            cand = guard_reply(cur)
+            if cand:
+                log(f"read_new store seq={seq} chars={len(cand)}")
+                return cand
+            # New text was packet-like. Wait for a later assistant message.
+            base_seq, last, last_seq, stable = seq, "", 0, 0
+    return guard_reply(last)
+
+
+def read_assistant_ocr(img=None) -> str:
     """Visible assistant text in the lower-left chat column only. User/packet bubbles are ignored."""
     if img is not None:
         words, width, _ = words_from_image(img)
@@ -370,6 +617,20 @@ def read_assistant(img=None) -> str:
         return assistant_text_from_words(words, width, x_frac=x_frac)
     words, width, _ = ocr_assistant_words()
     return assistant_text_from_words(words, width, x_frac=1.0)
+
+
+def read_assistant(img=None) -> str:
+    """Latest assistant reply text. Prefers the local transcript store; OCR is fallback or for a given image."""
+    if img is not None:
+        return read_assistant_ocr(img)
+    if _reply_read_source() == "transcript":
+        try:
+            text, seq = read_assistant_from_store()
+            if text:
+                return text
+        except Exception as e:
+            log(f"read_assistant store error: {e!r}; falling back to OCR")
+    return read_assistant_ocr()
 
 
 def _fuzzy_sent_line(line: str, sent_text: str) -> bool:
@@ -410,14 +671,8 @@ def parse_assistant_reply(words, width, before: str = "", sent_text: str = "") -
     return guard_reply(new_assistant_text(before, current, sent_text))
 
 
-def read_new(before: str, sent_text: str = "", timeout=None) -> str:
-    """Poll the lower-left assistant column until a new bubble is stable across READ_STABLE_POLLS
-    consecutive OCR reads (~1-1.5 s settle at READ_POLL_S). Never return user-packet text.
-
-    `before` should be the assistant-only snapshot from read_assistant() taken just before paste_send.
-    Window changes that are only the user packet do not count as a reply; the wait continues until a
-    new assistant bubble appears or the timeout is reached. Packet-like or over-long text is dropped.
-    """
+def read_new_ocr(before: str, sent_text: str = "", timeout=None) -> str:
+    """OCR fallback: poll the lower-left assistant column until a new bubble is stable."""
     timeout = timeout or CFG["reply_timeout_s"]
     t0, last, stable = time.time(), before or "", 0
     while time.time() - t0 < timeout:
@@ -438,6 +693,20 @@ def read_new(before: str, sent_text: str = "", timeout=None) -> str:
             # New text was packet-like (or empty after the guard). Wait for a later assistant bubble.
             before, stable = last, 0
     return guard_reply(new_assistant_text(before, last, sent_text))
+
+
+def read_new(before: str, sent_text: str = "", timeout=None) -> str:
+    """Wait for a new assistant reply after `before` (the snapshot from read_assistant just before paste_send).
+
+    Prefers the local transcript store, which has the full text and is not cut at window line wraps.
+    Waits until the new message is present and stable (not still streaming / growing). Falls back to
+    OCR only when the store cannot be opened at the start. Packet-like or over-long text is dropped.
+    """
+    if _reply_read_source() == "transcript":
+        if store_available():
+            return read_new_from_store(before, sent_text, timeout)
+        log("read_new: transcript store unavailable, falling back to OCR")
+    return read_new_ocr(before, sent_text, timeout)
 
 
 def call_check() -> bool:
@@ -488,6 +757,9 @@ def main(a):
         print(read_chat())
     elif cmd == "read-assistant":
         print(read_assistant())
+    elif cmd == "read-store":
+        text, seq = read_assistant_from_store()
+        print(json.dumps({"source": "transcript", "seq": seq, "chars": len(text or ""), "text": text}, ensure_ascii=False))
     elif cmd == "call-check":
         print(call_check())
     elif cmd == "call-start":
