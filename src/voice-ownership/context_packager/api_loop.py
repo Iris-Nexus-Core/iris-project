@@ -199,6 +199,14 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
         transport = get_transport({"transport": transport_name()})
     prev = read_state()
     msgs, meta = build_request(words, session)
+    try:       # IRI-143: OFF by default (no-op unless launcher/awareness_window.json enabled or a slot is still active); never alters msgs
+        from context_packager import awareness_window as AW
+        info = AW.reconcile(prev)
+        if info:
+            info["in_request"] = msgs[1]["content"].startswith(render_state(prev))
+            _log("awareness_window", what=info.pop("what"), cycle=meta["cycle"], **info)
+    except Exception as e:
+        _log("awareness_window", what="error", error=repr(e)[:200], note="loop unaffected")
     rendered = render_for_window(msgs)
     meta.update(transport=getattr(transport, "name", "?"), rendered_sha=_sha(rendered), rendered_chars=len(rendered))
     _log("request", **meta, messages=msgs)          # the exact messages list that goes to the transport
@@ -221,4 +229,9 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
     turns.append({"user": _clip(words, _cfg("api_loop_hist_user_chars")), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
     _write(DIR / "session.json", {"session": meta["session"], "turns": turns[-_cfg("api_loop_history_turns"):]})
     _log("state_written", cycle=meta["cycle"], session=meta["session"], sha=st["sha"], chars=len(render_state(st)))
+    try:       # IRI-143: window takes the packet just written (ON only); a failure here never touches the loop's file
+        from context_packager import awareness_window as AW
+        AW.after_write(st)
+    except Exception as e:
+        _log("awareness_window", what="error", error=repr(e)[:200], note="loop unaffected")
     return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "response": resp, "state": st}
