@@ -97,15 +97,19 @@ class GrokBotWindowTransport:
         from triage import conscious_pass, sorter   # voice-ownership dir is on sys.path for every runner
         G = self._win()
         text = getattr(packaged, "text", None) or str(packaged)
-        before = G.read_chat()
+        before = G.read_assistant()
         t0 = time.monotonic()
         G.paste_send(text)
         reply = G.read_new(before, text)
         lat = time.monotonic() - t0
         sorter.ingest(reply, source="grokbot_window")
         cp = conscious_pass.review(reply, text, getattr(packaged, "turn_id", ""))
-        return TransportResponse(text=cp["output"], transport=self.name, latency_s=lat,
-                                 meta={"raw_reply": reply, "conscious_pass": cp["decision"], "reasons": cp["reasons"]})
+        out = (cp.get("output") or "").strip()
+        reasons = " ".join(str(r) for r in (cp.get("reasons") or []))
+        if "pass on error" in reasons or not out or G.looks_like_packet(out):
+            out = ""
+        return TransportResponse(text=out, transport=self.name, latency_s=lat,
+                                 meta={"raw_reply": reply, "conscious_pass": cp.get("decision"), "reasons": cp.get("reasons")})
 
     def health(self) -> dict[str, Any]:
         try:

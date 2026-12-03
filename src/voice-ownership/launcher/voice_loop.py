@@ -332,6 +332,11 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
                 payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
         except Exception as e:
             stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
+        try:       # packet_send_profile=api or api_trim: paste to_api_messages() (system / context / user); no-op otherwise
+            from context_packager import package_gate as _pg
+            payload = getattr(_pg, "render_send", lambda _p: _p)(payload)
+        except Exception as e:
+            stage("api_render", T(), error=repr(e)[:160], action="payload unchanged")
         if reply_instruction_enabled():
             payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
         src_mode = reply_source()

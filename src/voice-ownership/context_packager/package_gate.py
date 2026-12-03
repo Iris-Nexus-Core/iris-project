@@ -25,7 +25,16 @@ launcher/config.json (both default ON; set false to revert, no restart needed):
    "minimal" (2026-12-01 late, Drayden): the first sent turn of each call still gets that full packet
    (identity_core, guardrails, and the rest). Later turns in the same call are replaced by a one-line
    tag plus his new words, e.g. "[call <call_id> turn <n>]\n<words>". A new call (watcher call_started
-   or call_state call_id change) resets so the next turn is full again. Revert: set to "full" (hot-read).
+   or call_state call_id change) resets so the next turn is full again.
+   "api" (2026-12-02 1:47 AM MST, Drayden): later turns keep the full package (no thin tag); identity,
+   guardrails, and carried-forward sections ride every turn; after the identity gate, render_send()
+   pastes to_api_messages() as system / context / user (chat window is transport only). Cleaned
+   "his turn" still follows raw_text_out_enabled.
+   "api_trim" (2026-12-02 1:57 AM MST, Drayden): same API-shaped layout, but only the first sent
+   turn of a call includes system setup (identity_core, guardrails, and pinned — static identity
+   and values). Later turns keep the system label with an omission note, plus the running context
+   summary (fast_lane, epicenter, live_tail, recent_raw, main_thread) and the new user words.
+   Revert: set packet_send_profile to "api", "minimal", or "full" (hot-read).
    Watcher packet files, raw transcripts, epicenter writes, and the gate/parse ledgers are unchanged.
 Fail safe: any error or unrecognised layout returns the payload unchanged.
 """
@@ -260,7 +269,7 @@ def _profile() -> str:
         v = str(json.loads(CONFIG.read_text()).get("packet_send_profile") or "full").strip().lower()
     except Exception:
         v = "full"
-    return "minimal" if v == "minimal" else "full"
+    return v if v in ("minimal", "api", "api_trim", "full") else "full"
 
 
 def _call_id() -> str:
@@ -277,6 +286,87 @@ def is_minimal_packet(payload: str) -> bool:
     """True when this is a later-turn thin packet (identity_gate should be skipped)."""
     return bool(MINIMAL_TAG.match((payload or "").lstrip()))
 
+
+
+
+# ----------------------------------------------------------------------------------------------- API-shaped send render
+_ROLE = {"identity_core": "system", "guardrails": "system", "pinned": "system"}
+_LOAD_TIME = {"identity_core", "guardrails"}
+_SYSTEM_SETUP = {"identity_core", "guardrails", "pinned"}  # static identity/values; omitted after turn 1 on api_trim
+
+
+def pieces_from_payload(payload: str):
+    """Rebuild packager Pieces and the user message from a chat-window packet (after the gates)."""
+    from context_packager import Piece, est_tokens
+    sp = split_sections(payload)
+    if sp is None:
+        return [], (payload or "").strip()
+    head, secs = sp
+    pieces, user_text = [], ""
+    ms = list(HDR.finditer(head))
+    for k, m in enumerate(ms):
+        end = ms[k + 1].start() if k + 1 < len(ms) else len(head)
+        name = m.group(1).strip()
+        body = _body(head[m.start():end]).strip()
+        if not body:
+            continue
+        lt = name in _LOAD_TIME
+        pieces.append(Piece(name, body, k, _ROLE.get(name, "system" if lt else "context"),
+                            est_tokens(body), load_time=lt))
+    for name, text in secs:
+        body = _body(text).strip()
+        if name in ("message", "his turn"):
+            user_text = body
+            continue
+        if not body:
+            continue
+        pieces.append(Piece(name, body, len(pieces), _ROLE.get(name, "context"),
+                            est_tokens(body), load_time=False))
+    return pieces, user_text
+
+
+def render_api_payload(payload: str, omit_system_setup: bool = False) -> str:
+    """Pasteable form of to_api_messages(): labeled system / context / user. Input unchanged on failure."""
+    from context_packager import to_api_messages
+    pieces, user_text = pieces_from_payload(payload)
+    if omit_system_setup:
+        pieces = [p for p in pieces if not p.load_time and p.name not in _SYSTEM_SETUP]
+    if not pieces and not user_text:
+        return payload
+    msgs = to_api_messages(pieces, user_text)
+    parts = ["[Iris context package — API-shaped (system / context / user); chat window is transport only]"]
+    if omit_system_setup:
+        parts.append("======= system =======\n[system setup (identity_core, guardrails, pinned) sent on turn 1; omitted this turn]")
+    seen_system = omit_system_setup
+    for m in msgs:
+        role = (m.get("role") or "").strip()
+        content = m.get("content") or ""
+        if role == "system" and not seen_system and not content.startswith("Current context"):
+            label, seen_system = "system", True
+        elif role == "user":
+            label = "user message"
+        else:
+            label = "context"
+        parts.append(f"======= {label} =======\n{content}")
+    return "\n\n".join(parts) + "\n"
+
+
+def _omit_system_setup(payload: str) -> bool:
+    """True on api_trim later turns (load-time identity block already omitted or absent)."""
+    if _profile() != "api_trim":
+        return False
+    text = payload or ""
+    return "--- identity_core ---" not in text or "--- guardrails ---" not in text
+
+
+def render_send(payload: str) -> str:
+    """Final form pasted into the chat. No-op unless packet_send_profile is api or api_trim. Never raises."""
+    try:
+        if _profile() not in ("api", "api_trim"):
+            return payload
+        return render_api_payload(payload, omit_system_setup=_omit_system_setup(payload))
+    except Exception:
+        return payload
 
 def apply(payload: str, reply_id: str = "", turn_id: str = "", user_text: str = "", merged_turns: int | None = None,
           now: float | None = None) -> str:
@@ -350,6 +440,14 @@ def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
             last = rec.get("last_sent")
             if not _body(text).strip():
                 reason = "empty"
+            elif profile == "api":
+                reason = "api_every_turn"     # API is stateless: send carried-forward sections every turn
+            elif profile == "api_trim":
+                # pinned is system setup (static values); main_thread is running conversation state
+                if name == "pinned" and not (first or last is None):
+                    reason = None
+                else:
+                    reason = "api_trim_every_turn"
             elif first or last is None:
                 reason = "first_turn"
             elif flag:
@@ -413,7 +511,14 @@ def _apply(payload, reply_id, turn_id, user_text, merged_turns, now):
         out = render_minimal(words, call_id, n, reply_id)
         dec["packet_send_profile"] = "minimal_thin"
     else:
-        dec["packet_send_profile"] = "minimal_first_turn_full" if profile == "minimal" else "full"
+        if profile == "api":
+            dec["packet_send_profile"] = "api"
+        elif profile == "api_trim":
+            dec["packet_send_profile"] = "api_trim_first_turn_full" if first else "api_trim"
+        elif profile == "minimal":
+            dec["packet_send_profile"] = "minimal_first_turn_full"
+        else:
+            dec["packet_send_profile"] = "full"
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(st))
     tmp.replace(STATE)

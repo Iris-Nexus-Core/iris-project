@@ -67,3 +67,6 @@ MAIN THREAD (hot/main_thread.md, top), pinned, epicenter (10 exchanges, recent_t
 session timeline, fills the freed budget), MAIN THREAD repeated at the end. Dropped: rolling summaries, near-field digest, recent_verbatim,
 present_shape, where_we_are, recent_turns. Total 8,000. `levers.baseline()` stays the legacy profile (the Qwen cortex and close-out shadow
 use it); `levers.active_levers()` picks v2. Roll back: set `packet_profile` to `legacy`. The shadow watcher picks v2 up at its next restart.
+
+## Between-call role: evaluate-and-adjust (2026-11-28 about 11:05 PM MST, Drayden, live call 77659293)
+The close-out waiter no longer replays line-picking. `cortex_config.json` sets `between_call_role` to `"evaluate_adjust"`. After each call closes, Qwen reviews that call's packages and proposes assembler rule changes. The changes are gated by allowlist, bounds and mechanical checks, then adopted at the next call through `live_cortex/adjustments/active_rules.json`. See `live_cortex/EVALADJ_README.md`. The line-picking `SYSTEM` prompt in `cortex.py` is kept but unused, and `between_call_role: "line_picking"` restores it. No model-verification tests are run.
