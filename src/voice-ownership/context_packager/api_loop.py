@@ -3,11 +3,16 @@
 Packet profile `api_loop` (launcher/config.json -> packet_send_profile; hot-read; NOT selected by default).
 Every cycle builds a COMPLETE API messages list and hands it to adapter.get_transport(...).send_request():
 
-  1. system  : identity_core + guardrails, on EVERY cycle (never omitted after turn 1, unlike api_trim)
+  1. system  : identity_core + guardrails, ONLY when this session has no earlier api_loop turns yet.
+               2026-12-03 ~3:55 PM MST, Drayden, voice call: after that first cycle, stop adding the
+               full identity+guardrails text. The process opener (voice_loop.send_opener) still pastes
+               identity once per loop start. packet_send_profile stays api_loop. Do NOT set it to
+               api_trim: that would paste the old cortex packet and drop the carried state.
   2. system  : carried state = the small snapshot written at the end of the PREVIOUS cycle
-               (plus an optional hand-set note file, so he can poke it)
-  3. earlier turns of THIS session (user/assistant pairs), kept lean
-  4. user    : his new words
+               (plus an optional hand-set note file, so he can poke it). Unchanged. Does not reset
+               across sessions/calls.
+  3. earlier turns of THIS session (user/assistant pairs), kept lean. Unchanged.
+  4. user    : his new words. Unchanged.
 
 NOT in the request: HOT_START, thinking box, 60 Hz window, the archive, the cortex packet. (An optional mapped
 slice of the owned store is a later step; nothing here pulls one.)
@@ -152,7 +157,11 @@ def build_request(user_text: str, session: str | None = None) -> tuple[list[dict
     sess = _read(DIR / "session.json", {})
     turns = sess.get("turns", []) if sess.get("session") == session else []
     turns = turns[-_cfg("api_loop_history_turns"):]
-    msgs = [{"role": "system", "content": _identity_text()}]
+    msgs = []
+    # First cycle of this session only. Later cycles keep carried state, session turns, and his words
+    # exactly, with no identity_core/guardrails in the messages list (2026-12-03 ~3:55 PM MST).
+    if not turns:
+        msgs.append({"role": "system", "content": _identity_text()})
     carried = render_state(st)
     note_p = DIR / "carried_note.md"
     note = note_p.read_text(encoding="utf-8").strip() if note_p.is_file() else ""
