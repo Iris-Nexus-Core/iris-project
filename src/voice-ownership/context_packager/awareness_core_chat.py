@@ -97,6 +97,27 @@ def receive() -> dict:
     return r
 
 
+HALT_TEXT = "The packet was not read."
+
+
+def require_packet() -> dict:
+    """2026-12-03 ~4:57 PM MST, Drayden, voice call. Hard gate: receive must run, and must return the current packet.
+    A live-call lock is not a failure. The lock only blocks commit. receive still returns the packet while locked.
+    Does not write the packet, does not call api_loop.cycle, does not paste, does not read the profile or IDENTITY_CORE
+    as a fallback. Fail closed if receive raises or returns no packet.
+    """
+    try:
+        r = receive()
+    except Exception as e:
+        _log("gate_halt", reason="receive failed", error=repr(e)[:200])
+        return {"ok": False, "packet_read": False, "halt": HALT_TEXT, "reason": "receive failed"}
+    if not r.get("packet"):
+        _log("gate_halt", reason="receive did not return the current packet", sha=r.get("sha"),
+             locked=r.get("locked"))
+        return {"ok": False, "packet_read": False, "halt": HALT_TEXT, "reason": "no packet"}
+    return {"ok": True, "packet_read": True, "receive": r}
+
+
 def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
     def refuse(reason, **kw):
         _log("refuse", reason=reason, received_sha=received_sha, **kw)
