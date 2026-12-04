@@ -349,7 +349,11 @@ def _apply_live_context(base: dict, sources: dict, live: dict | None) -> dict | 
     if not cfg.get("enabled", True):
         return {"enabled": False}
     sp, ask_t, cs = live.get("speech") or [], live["ask_t"], live.get("call_start")
-    rep = {"enabled": True, "ask_t": round(ask_t, 1), "speech_lines": len(sp), "call_start": cs}
+    raw_log = LC.single_raw_log_enabled()
+    if raw_log:
+        sp = LC.conversation_speech(sp, ask_t=ask_t, since=cs or 0)
+    rep = {"enabled": True, "ask_t": round(ask_t, 1), "speech_lines": len(sp), "call_start": cs,
+           "single_raw_log": raw_log}
     if base.get("active_turn_extras", {}).get("live_tail", {}).get("include", False):
         sources["live_tail"] = LC.live_tail_text(sp, ask_t, cfg)
         rep["live_tail_tokens"] = est_tokens(sources["live_tail"]) if sources["live_tail"] else 0
@@ -359,6 +363,8 @@ def _apply_live_context(base: dict, sources: dict, live: dict | None) -> dict | 
             prev = ""
     except OSError:
         pass
+    if raw_log:
+        prev = ""
     cur = LC.current_call_text(sp, ask_t, cs, prev, cfg)
     if cur.strip():
         sources["recent_raw"] = cur
@@ -368,7 +374,10 @@ def _apply_live_context(base: dict, sources: dict, live: dict | None) -> dict | 
     if sources.get("main_thread"):
         sources["main_thread"] = LC.label_main_thread(sources["main_thread"], ask_t)
     epi0 = sources.get("epicenter", "")
-    loop_epi = LC.epicenter_from_loop(epi0, live.get("loop_ex") or [], cs, cfg)
+    if raw_log:
+        loop_epi = LC.epicenter_from_conversation(epi0, sp, cs, ask_t, cfg)
+    else:
+        loop_epi = LC.epicenter_from_loop(epi0, live.get("loop_ex") or [], cs, cfg)
     rep["epicenter_source"] = "loop_call" if loop_epi is not None else "file"
     if loop_epi is not None:
         sources["epicenter"] = loop_epi
