@@ -47,6 +47,7 @@ SPEAK_MAX = 700
 SPEECH_SLACK_S = 5
 PLAY_TAIL_S = 20
 REPLY_WAIT_S = 120
+MAX_CARRY_FAILS = 5
 _voice = None
 
 
@@ -281,9 +282,14 @@ def play_url(override=None):
     return base.replace("https://", "wss://").rstrip("/") + "/play"     # an old pc_host refuses /play (safe: never touches /pull)
 
 
-def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
+def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None, state=None):
+    """Returns "merge" (reply held back, his new speech merges in), "retry" (api_loop path only: nothing was written, his
+    words must be kept and retried on the next cycle), or None. `state` (optional dict): state["written"] is set True once
+    the packet write is confirmed; run() uses it so an exception AFTER the write never re-sends words the packet holds."""
     T = time.perf_counter
     rid = None
+    api_mode = False                  # True only on the api_loop path (deferred packet write + word retry)
+    state = state if state is not None else {}
     t = T()
     stage("asr", t, text=user_text[:120], source=(row or {}).get("input_source", "injected"),
           closed_by=(row or {}).get("closed_by", "injected"), turn_id=(row or {}).get("turn_id"))
@@ -320,14 +326,16 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
         from context_packager import api_loop as AL      # 2026-12-03: packet_send_profile=api_loop (not selected by default)
         if AL.selected():
             t = T(); t_sent = time.time()
-            res = AL.cycle(user_text)                    # complete messages list via adapter.get_transport(); logs request; writes carried state
+            api_mode = True
+            # 2026-12-03 ~5:45 PM MST: the packet write is deferred until the text to be spoken is known (see commit_cycle below).
+            res = AL.cycle(user_text, defer_write=True)  # complete messages list via adapter.get_transport(); logs request; NO packet write yet
             if res.get("packet_read") is False:
                 halt = (res.get("halt") or "The packet was not read.").strip()
                 stage("read", t, mode="api_loop", error="packet was not read", reason=res.get("reason"),
                       reply_id=rid, action="no paste; no model reply; speaking the halt only")
                 spoken = speak_text(halt)
                 if not (spoken or "").strip():
-                    return
+                    return "retry"
                 pcm, sr = tts(spoken)
                 audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
                 stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s, chars=len(spoken), halt=True)
@@ -337,14 +345,15 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
                     stage("return", t, result=play_res, halt=True)
                 except Exception as e:
                     stage("return", t, error=repr(e)[:200], halt=True)
-                return
+                return "retry"                           # nothing was sent or written: keep his words for the next cycle
             payload, reply = res.get("rendered") or "", (res.get("reply") or "").strip()
+            if not reply:                                # transport failed / header refused / empty: no send is claimed
+                stage("read", t, mode="api_loop", error=res.get("error") or "no reply", reply_id=rid,
+                      send_confirmed=False, action="nothing written; his words kept for the next cycle")
+                return "retry"
             stage("send", t, mode="api_loop:" + AL.transport_name(), chars=len(payload), target=G.CFG.get("send_target"),
-                  reply_id=rid, cycle=res.get("cycle"))
+                  reply_id=rid, cycle=res.get("cycle"), send_confirmed=True)
             t = T()
-            if not reply:
-                stage("read", t, mode="api_loop", error=res.get("error") or "no reply", reply_id=rid)
-                return
             stage("read", t, mode="api_loop", chars=len(reply), reply_id=rid)
             if check_newer and check_newer(t_sent) == "merge":
                 stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
@@ -413,7 +422,7 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     except Exception as e:
         stage("triage2", t, error=repr(e)[:160])
         mark_not_spoken(rid_log, "review raised " + repr(e)[:120], raw=reply)
-        return
+        return "retry" if api_mode else None
     curated, why_fail = curated_output(cp)
     try:       # box-side pass/edit/rewrite log (reply_decisions.jsonl); also records a failed review (final empty)
         if reply_source() == "window" or not reply_instruction_enabled():
@@ -428,7 +437,7 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
         stage("decision", T(), error=repr(e)[:160], not_spoken=bool(why_fail))
     if why_fail:
         mark_not_spoken(rid_log, why_fail, raw=reply)
-        return
+        return "retry" if api_mode else None
     if check_newer and check_newer(t_sent if "t_sent" in locals() else time.time()) == "merge":
         stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn",
               reply_id=rid_log, when="before_tts")
@@ -436,7 +445,18 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     spoken = speak_text(curated)       # curated only; never the raw window text
     if not (spoken or "").strip():
         mark_not_spoken(rid_log, "empty after speak_text", raw=reply)
-        return
+        return "retry" if api_mode else None
+    if api_mode:
+        # Packet write happens HERE: after review and the hold-back checks, before TTS, with exactly the text that will be
+        # spoken (sanitized the way TTS will say it; pause markers become spaces). If the checksum guard skips the write,
+        # nothing is spoken and his words are kept for the next cycle. If TTS/play fails after this point the write stands
+        # (no second write, no retry): the packet then records a reply he may not have heard.
+        packet_text = " ".join(re.sub(r"[\x00\x01]", " ", sanitize_for_tts(spoken)).split()) or spoken
+        cw = AL.commit_cycle(res, packet_text)
+        stage("write", T(), written=cw.get("state_written"), reason=cw.get("reason"), cycle=res.get("cycle"))
+        if not cw.get("state_written"):
+            return "retry"
+        state["written"] = True
     t = T(); pcm, sr = tts(spoken)
     audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
     stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s,
@@ -577,7 +597,8 @@ def run(standin=False, url=None):
     loop_start = time.time()
     send_opener(standin)                        # once per session (this process)
     pos = TURNS.stat().st_size if TURNS.exists() else 0
-    carry = ""                                  # text of a turn whose reply was held back because he kept talking
+    carry = ""                                  # text of a turn whose reply was held back because he kept talking, or that failed before the packet write
+    fails = 0                                   # consecutive failed cycles whose words are being carried
     included_through = 0.0                      # last box_unix_s already in a dispatched or carried turn
     while not STOP.exists():
         time.sleep(0.25)
@@ -643,12 +664,27 @@ def run(standin=False, url=None):
                     return "merge"
                 time.sleep(0.5)
             return "play"
+        hstate = {}
         try:
-            res = handle_turn(text, row, standin, url, check_newer=check_newer)
+            res = handle_turn(text, row, standin, url, check_newer=check_newer, state=hstate)
             if res == "merge":
                 carry = text
+                fails = 0
+            elif res == "retry":
+                carry, fails = text, fails + 1
+            else:
+                fails = 0
         except Exception as e:
-            stage("error", time.perf_counter(), error=repr(e)[:300])
+            stage("error", time.perf_counter(), error=repr(e)[:300], packet_written=bool(hstate.get("written")))
+            if not hstate.get("written"):           # failed before the packet write: keep his words
+                carry, fails = text, fails + 1
+        if carry and fails > MAX_CARRY_FAILS:
+            stage("retry_dropped", time.perf_counter(), fails=fails, chars=len(carry),
+                  action=f"words dropped after {fails} failed cycles in a row")
+            carry, fails = "", 0
+        elif carry and fails:
+            stage("retry_held", time.perf_counter(), fails=fails, chars=len(carry),
+                  action="words kept; they are sent again, once, with his next speech")
 
 
 if __name__ == "__main__":

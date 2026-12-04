@@ -232,8 +232,12 @@ def transport_name() -> str:
     return str(_cfg("api_loop_transport")).strip().lower()
 
 
-def cycle(user_text: str, transport=None, session: str | None = None, raw: bool = False) -> dict:
-    """Run one cycle. Returns {ok, reply, cycle, rendered, meta, response, error}. Never pastes unless the transport does."""
+def cycle(user_text: str, transport=None, session: str | None = None, raw: bool = False,
+          defer_write: bool = False) -> dict:
+    """Run one cycle. Returns {ok, reply, cycle, rendered, meta, response, error, words}. Never pastes unless the transport does.
+    defer_write (2026-12-03 ~5:45 PM MST, Drayden, voice call; used only by voice_loop): do everything up to and including the
+    model reply, but do NOT write carried_state.json or session.json. The caller speaks/holds the reply and then calls
+    commit_cycle(res, text) with the text that will actually be spoken. Default False = unchanged behaviour."""
     words = user_text if raw else clean_words(user_text)
     if transport is None:
         from adapter import get_transport
@@ -282,10 +286,20 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
     # that was placed in this request. File missing: first-cycle write from nothing. Mismatch: leave the
     # packet file untouched, and do not append this turn to session.json either, so the session does not
     # advance without the packet. Reply is still returned. Identity trim is unchanged.
+    if defer_write:
+        return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta,
+                "response": resp, "state": None, "state_written": False, "pending_write": True, "words": words}
     st, wrote = guard_write(meta["cycle"], meta["session"], words, reply, meta.get("placed_sha"))
     if not wrote:
         return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta,
-                "response": resp, "state": None, "state_written": False}
+                "response": resp, "state": None, "state_written": False, "words": words}
+    _after_write(st, meta, words, reply)
+    return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "response": resp,
+            "state": st, "state_written": True, "words": words}
+
+
+def _after_write(st: dict, meta: dict, words: str, reply: str) -> None:
+    """session.json turn + log + (off) 60 Hz hook. Runs only after carried_state.json was actually written."""
     sess = _read(DIR / "session.json", {})
     turns = sess.get("turns", []) if sess.get("session") == meta["session"] else []
     turns.append({"user": _clip(words, _cfg("api_loop_hist_user_chars")), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
@@ -296,4 +310,33 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
         AW.after_state(st, meta)
     except Exception:
         pass
-    return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "response": resp, "state": st}
+
+
+def commit_cycle(res: dict, text: str) -> dict:
+    """Second half of a defer_write cycle. Writes the packet (and session turn) with `text`, the reply as it will be
+    spoken, through the same checksum guard as always (guard_write: writes only if the file still equals the packet
+    placed in this request). One write per cycle: res['pending_write'] is cleared first, so a second call refuses.
+    Refuses (no write) if res is not a pending cycle, text is empty, or the caller is not this Iris / voice_loop.
+    Returns {ok, state_written, state, reason}. A False state_written means NOTHING was written: do not speak."""
+    def refuse(reason):
+        _log("state_skipped", cycle=(res or {}).get("cycle"), reason=reason, note="commit_cycle refused; nothing written")
+        return {"ok": False, "state_written": False, "state": None, "reason": reason}
+    if not isinstance(res, dict) or not res.get("pending_write"):
+        return refuse("no pending write for this cycle")
+    res["pending_write"] = False
+    text = (text or "").strip()
+    if not text:
+        return refuse("empty text")
+    try:
+        from context_packager import awareness_core_chat as ACC
+        if not ACC.authorized()[0]:
+            return refuse("not this Iris")
+    except Exception as e:
+        return refuse("authorization check failed " + repr(e)[:80])
+    meta, words = res["meta"], res["words"]
+    st, wrote = guard_write(meta["cycle"], meta["session"], words, text, meta.get("placed_sha"))
+    if not wrote:
+        return {"ok": False, "state_written": False, "state": None, "reason": "checksum guard skipped the write"}
+    _after_write(st, meta, words, text)
+    res["state"], res["state_written"] = st, True
+    return {"ok": True, "state_written": True, "state": st, "reason": "written"}
