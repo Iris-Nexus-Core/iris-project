@@ -321,6 +321,23 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
         if AL.selected():
             t = T(); t_sent = time.time()
             res = AL.cycle(user_text)                    # complete messages list via adapter.get_transport(); logs request; writes carried state
+            if res.get("packet_read") is False:
+                halt = (res.get("halt") or "The packet was not read.").strip()
+                stage("read", t, mode="api_loop", error="packet was not read", reason=res.get("reason"),
+                      reply_id=rid, action="no paste; no model reply; speaking the halt only")
+                spoken = speak_text(halt)
+                if not (spoken or "").strip():
+                    return
+                pcm, sr = tts(spoken)
+                audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
+                stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s, chars=len(spoken), halt=True)
+                t = T()
+                try:
+                    play_res = asyncio.run(_play(pcm, sr, play_url(url)))
+                    stage("return", t, result=play_res, halt=True)
+                except Exception as e:
+                    stage("return", t, error=repr(e)[:200], halt=True)
+                return
             payload, reply = res.get("rendered") or "", (res.get("reply") or "").strip()
             stage("send", t, mode="api_loop:" + AL.transport_name(), chars=len(payload), target=G.CFG.get("send_target"),
                   reply_id=rid, cycle=res.get("cycle"))

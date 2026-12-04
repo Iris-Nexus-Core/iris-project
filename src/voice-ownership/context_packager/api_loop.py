@@ -238,6 +238,23 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
     if transport is None:
         from adapter import get_transport
         transport = get_transport({"transport": transport_name()})
+    # Hard gate (2026-12-03 ~4:57 PM MST, Drayden, voice call). Receive must run this cycle and return the current
+    # packet before any request is built or sent. Lock is not a failure. No fallback to read_state, memory, or the
+    # profile pointer. On halt: no request log, no send, no state write, no session append.
+    g = None
+    try:
+        from context_packager import awareness_core_chat as ACC
+        g = ACC.require_packet()
+    except Exception as e:
+        g = {"ok": False, "packet_read": False, "halt": "The packet was not read.", "reason": "receive failed"}
+        _log("error", error="packet was not read", note=repr(e)[:200])
+    if not g or not g.get("ok") or not g.get("packet_read"):
+        reason = (g or {}).get("reason") or "receive skipped or failed"
+        _log("error", error="packet was not read", reason=reason,
+             note="no request sent; no state written")
+        return {"ok": False, "reply": "", "cycle": None, "rendered": "", "meta": {},
+                "error": "packet was not read", "packet_read": False,
+                "halt": (g or {}).get("halt") or "The packet was not read.", "reason": reason}
     prev = read_state()
     msgs, meta = build_request(words, session)
     rendered = render_for_window(msgs)

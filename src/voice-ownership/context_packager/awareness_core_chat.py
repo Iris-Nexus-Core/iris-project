@@ -34,10 +34,62 @@ if str(VO) not in sys.path:
     sys.path.insert(0, str(VO))
 from context_packager import api_loop as AL  # noqa: E402
 
-AGENT = "4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82"   # this Iris only; informational, logged
+AGENT = "4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82"   # this Iris only
 CALL_STATE = AL.CALL_STATE
 CHAT_SESSION = "chat"
 BUSY_PHASES = ("starting", "ready", "stopping")
+
+
+def _caller_id() -> str:
+    return (os.environ.get("CURSOR_CONVERSATION_ID") or "").strip()
+
+
+def _is_voice_loop_self() -> bool:
+    """True only when this process is the real launcher/voice_loop.py (run or inject). The call loop has no agent env.
+    A script that merely ends in the same path suffix, or a copy elsewhere, is not enough.
+    """
+    loop = (VO / "launcher" / "voice_loop.py").resolve()
+    try:
+        a = Path("/proc/self/cmdline").read_bytes().decode(errors="ignore").split("\0")
+        cwd = Path("/proc/self/cwd").resolve()
+    except Exception:
+        return False
+    for x in a:
+        if not x or Path(x).name != "voice_loop.py":
+            continue
+        cands = [Path(x)]
+        if not Path(x).is_absolute():
+            cands.append(cwd / x)
+        for c in cands:
+            try:
+                if c.resolve() == loop:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def authorized() -> tuple[bool, str, str]:
+    """2026-12-03 ~5:02 PM MST, Drayden, voice call. Only this Iris, or the Iris voice_loop process, may use
+    receive/status/commit. Other bots and other processes are refused before the packet is read or written.
+    A set CURSOR_CONVERSATION_ID that is not this agent is always refused, even inside voice_loop.
+    This is an environment and process-name check, not a cryptographic one.
+    """
+    cid = _caller_id()
+    if cid == AGENT:
+        return True, cid, "this Iris agent"
+    if cid:
+        return False, cid, "caller is not this Iris"
+    if _is_voice_loop_self():
+        return True, "voice_loop", "iris voice_loop"
+    return False, "unset", "caller is not this Iris"
+
+
+def _unauthorized(where: str) -> dict:
+    _, cid, why = authorized()
+    _log("refuse", reason="not this Iris; packet not read or written", caller=cid, where=where, agent=cid)
+    return {"ok": False, "packet": None, "sha": None, "written": False, "authorized": False,
+            "reason": "not this Iris; packet was not read", "caller": cid}
 
 
 def _loop_pids() -> list[int]:
@@ -80,6 +132,8 @@ def _body_sha(st: dict | None) -> str | None:
 
 
 def status() -> dict:
+    if not authorized()[0]:
+        return _unauthorized("status")
     st = AL.read_state()
     lk = lock()
     if not st:
@@ -91,6 +145,10 @@ def status() -> dict:
 
 
 def receive() -> dict:
+    if not authorized()[0]:
+        r = _unauthorized("receive")
+        r.update(locked=None, lock_why=None, rendered=None, result="refused")
+        return r
     r = status()
     _log("receive", sha=r["sha"], cycle=r.get("cycle"), session=r.get("session"), locked=r["locked"],
          result="packet" if r["packet"] else "none")
@@ -111,6 +169,10 @@ def require_packet() -> dict:
     except Exception as e:
         _log("gate_halt", reason="receive failed", error=repr(e)[:200])
         return {"ok": False, "packet_read": False, "halt": HALT_TEXT, "reason": "receive failed"}
+    if r.get("authorized") is False:
+        _log("gate_halt", reason=r.get("reason") or "not this Iris", caller=r.get("caller"),
+             locked=r.get("locked"))
+        return {"ok": False, "packet_read": False, "halt": HALT_TEXT, "reason": r.get("reason") or "not this Iris"}
     if not r.get("packet"):
         _log("gate_halt", reason="receive did not return the current packet", sha=r.get("sha"),
              locked=r.get("locked"))
@@ -122,6 +184,8 @@ def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
     def refuse(reason, **kw):
         _log("refuse", reason=reason, received_sha=received_sha, **kw)
         return {"ok": False, "written": False, "reason": reason, **kw}
+    if not authorized()[0]:
+        return _unauthorized("commit")
     if not received_sha:
         return refuse("no received sha: chat did not receive a packet this turn; chat never starts a chain")
     AL.DIR.mkdir(parents=True, exist_ok=True)
