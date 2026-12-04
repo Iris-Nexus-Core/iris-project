@@ -124,6 +124,36 @@ def render_state(st: dict | None) -> str:
     return "\n".join(lines)
 
 
+def placed_sha_of(st: dict | None) -> str | None:
+    """Body checksum of a packet, the same checksum the request places. None if there was no packet."""
+    return _sha(_state_body(st)) if st else None
+
+
+def guard_write(cycle: int, session: str, his_words: str, reply: str, placed_sha: str | None):
+    """2026-12-03 ~3:59 PM MST, Drayden, voice call. Re-read carried_state.json. Write the next snapshot
+    only if its body checksum still equals the checksum of the packet actually placed in this request.
+    File missing: keep today's first-cycle write from nothing (do not refuse). Checksum mismatch: do not
+    write; leave the packet file untouched. Logs checksums and the reason. Does not call awareness_core_chat.
+    Does not change what was placed in the request.
+    Returns (state or None, wrote: bool)."""
+    cur = read_state()
+    current_sha = placed_sha_of(cur)
+    common = {"cycle": cycle, "session": session, "placed_sha": placed_sha, "current_sha": current_sha}
+    if cur is None:
+        reason = "file missing; first-cycle write from nothing"
+        st = write_state(cycle, session, his_words, reply, None)
+        _log("state_written", **common, new_sha=st["sha"], reason=reason)
+        return st, True
+    if current_sha != placed_sha:
+        reason = "checksum does not match the packet placed in this request; packet file left untouched"
+        _log("state_skipped", **common, reason=reason)
+        return None, False
+    reason = "checksum matches the packet placed in this request"
+    st = write_state(cycle, session, his_words, reply, cur)
+    _log("state_written", **common, new_sha=st["sha"], reason=reason)
+    return st, True
+
+
 def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None) -> dict:
     thread = list((prev or {}).get("thread") or [])
     thread.append(f"c{cycle}: he: {_clip(his_words, 90)} | me: {_clip(reply, 110)}")
@@ -173,7 +203,9 @@ def build_request(user_text: str, session: str | None = None) -> tuple[list[dict
         msgs.append({"role": "assistant", "content": t["reply"]})
     msgs.append({"role": "user", "content": user_text})
     cycle = (st or {}).get("cycle", 0) + 1
-    meta = {"cycle": cycle, "session": session, "session_turn": len(turns) + 1, "history_pairs": len(turns),
+    # Checksum of the packet actually placed in this request (body of `st`, not the stored sha field).
+    meta = {"placed_sha": (_sha(_state_body(st)) if st else None),
+            "cycle": cycle, "session": session, "session_turn": len(turns) + 1, "history_pairs": len(turns),
             "carried_from_cycle": (st or {}).get("cycle"), "state_edited_since_write": bool((st or {}).get("_edited_since_write")),
             "note_present": bool(note), "message_count": len(msgs), "chars": sum(len(m["content"]) for m in msgs)}
     return msgs, meta
@@ -228,13 +260,20 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
     if not reply:
         _log("error", cycle=meta["cycle"], error="empty reply", note="no state written")
         return {"ok": False, "reply": "", "cycle": meta["cycle"], "rendered": rendered, "meta": meta, "error": "empty reply"}
-    # write the next carried-state snapshot and this session's turn history BEFORE any next request can be built
-    st = write_state(meta["cycle"], meta["session"], words, reply, prev)
+    # write the next carried-state snapshot and this session's turn history BEFORE any next request can be built.
+    # Checksum guard (2026-12-03 ~3:59 PM MST): re-read the file; write only if it still matches the packet
+    # that was placed in this request. File missing: first-cycle write from nothing. Mismatch: leave the
+    # packet file untouched, and do not append this turn to session.json either, so the session does not
+    # advance without the packet. Reply is still returned. Identity trim is unchanged.
+    st, wrote = guard_write(meta["cycle"], meta["session"], words, reply, meta.get("placed_sha"))
+    if not wrote:
+        return {"ok": True, "reply": reply, "cycle": meta["cycle"], "rendered": rendered, "meta": meta,
+                "response": resp, "state": None, "state_written": False}
     sess = _read(DIR / "session.json", {})
     turns = sess.get("turns", []) if sess.get("session") == meta["session"] else []
     turns.append({"user": _clip(words, _cfg("api_loop_hist_user_chars")), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
     _write(DIR / "session.json", {"session": meta["session"], "turns": turns[-_cfg("api_loop_history_turns"):]})
-    _log("state_written", cycle=meta["cycle"], session=meta["session"], sha=st["sha"], chars=len(render_state(st)))
+    _log("state_written_chars", cycle=meta["cycle"], session=meta["session"], sha=st["sha"], chars=len(render_state(st)))
     try:
         from context_packager import awareness_window as AW
         AW.after_state(st, meta)

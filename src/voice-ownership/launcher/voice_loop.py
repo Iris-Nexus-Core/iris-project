@@ -317,59 +317,75 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None):
     else:
         rid = reply_id_for(row)
         REPLY_INBOX.mkdir(parents=True, exist_ok=True)
-        try:       # raw ASR text out, stale sections gated (flags raw_text_out_enabled / stale_sections_gate_enabled); fail-safe
-            from context_packager import package_gate
-            payload = package_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"),
-                                         user_text=user_text, merged_turns=(row or {}).get("merged_turns"))
-        except Exception as e:
-            stage("package_gate", T(), error=repr(e)[:160], action="payload unchanged")
-        try:       # identity block only on first turn / every N / after RELOAD_IDENTITY; marker otherwise (2026-12-01, t3387u)
-            from context_packager import package_gate as _pg
-            if getattr(_pg, "is_minimal_packet", lambda _p: False)(payload):
-                pass   # later-turn thin packet (packet_send_profile=minimal); identity went out on this call's first turn
-            else:
-                from context_packager import identity_gate
-                payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
-        except Exception as e:
-            stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
-        try:       # packet_send_profile=api or api_trim: paste to_api_messages() (system / context / user); no-op otherwise
-            from context_packager import package_gate as _pg
-            payload = getattr(_pg, "render_send", lambda _p: _p)(payload)
-        except Exception as e:
-            stage("api_render", T(), error=repr(e)[:160], action="payload unchanged")
-        if reply_instruction_enabled():
-            payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
-        src_mode = reply_source()
-        before = G.read_assistant() if src_mode == "window" else ""
-        G.paste_send(payload)
-        t_sent = time.time()
-        stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"),
-              reply_id=rid, reply_source=src_mode, instruction=reply_instruction_enabled())
-        t = T()
-        if src_mode == "window":
-            reply = (G.read_new(before, payload) or "").strip()
+        from context_packager import api_loop as AL      # 2026-12-03: packet_send_profile=api_loop (not selected by default)
+        if AL.selected():
+            t = T(); t_sent = time.time()
+            res = AL.cycle(user_text)                    # complete messages list via adapter.get_transport(); logs request; writes carried state
+            payload, reply = res.get("rendered") or "", (res.get("reply") or "").strip()
+            stage("send", t, mode="api_loop:" + AL.transport_name(), chars=len(payload), target=G.CFG.get("send_target"),
+                  reply_id=rid, cycle=res.get("cycle"))
+            t = T()
             if not reply:
-                stage("read", t, mode="window", error="timeout or no new chat text", reply_id=rid)
+                stage("read", t, mode="api_loop", error=res.get("error") or "no reply", reply_id=rid)
                 return
-            stage("read", t, mode="window", chars=len(reply), reply_id=rid)
+            stage("read", t, mode="api_loop", chars=len(reply), reply_id=rid)
+            if check_newer and check_newer(t_sent) == "merge":
+                stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
+                return "merge"
         else:
-            reply = wait_reply(rid)
-            if not reply:
-                stage("read", t, mode="reply_inbox", error="timeout, no reply file", reply_id=rid,
-                      path=str(REPLY_INBOX / f"{rid}.txt"))
-                return
-            stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
-            try:       # legacy: Grok Bot self-reported draft/decision (only when the instruction is on)
-                from triage import draft_decide as DD
-                if reply_instruction_enabled() and DD.enabled():
-                    dd = DD.record(rid, (row or {}).get("turn_id", "injected"), reply)
-                    stage("decision", T(), reply_id=rid, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
-                          similarity=dd.get("similarity"), source="model")
+            try:       # raw ASR text out, stale sections gated (flags raw_text_out_enabled / stale_sections_gate_enabled); fail-safe
+                from context_packager import package_gate
+                payload = package_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"),
+                                             user_text=user_text, merged_turns=(row or {}).get("merged_turns"))
             except Exception as e:
-                stage("decision", T(), error=repr(e)[:160])
-        if check_newer and check_newer(t_sent) == "merge":          # he kept talking while the reply was pending
-            stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
-            return "merge"
+                stage("package_gate", T(), error=repr(e)[:160], action="payload unchanged")
+            try:       # identity block only on first turn / every N / after RELOAD_IDENTITY; marker otherwise (2026-12-01, t3387u)
+                from context_packager import package_gate as _pg
+                if getattr(_pg, "is_minimal_packet", lambda _p: False)(payload):
+                    pass   # later-turn thin packet (packet_send_profile=minimal); identity went out on this call's first turn
+                else:
+                    from context_packager import identity_gate
+                    payload = identity_gate.apply(payload, reply_id=rid, turn_id=(row or {}).get("turn_id", "injected"))
+            except Exception as e:
+                stage("identity_gate", T(), error=repr(e)[:160], action="full payload sent")
+            try:       # packet_send_profile=api or api_trim: paste to_api_messages() (system / context / user); no-op otherwise
+                from context_packager import package_gate as _pg
+                payload = getattr(_pg, "render_send", lambda _p: _p)(payload)
+            except Exception as e:
+                stage("api_render", T(), error=repr(e)[:160], action="payload unchanged")
+            if reply_instruction_enabled():
+                payload = payload.rstrip() + "\n\n" + reply_instruction(rid) + "\n"
+            src_mode = reply_source()
+            before = G.read_assistant() if src_mode == "window" else ""
+            G.paste_send(payload)
+            t_sent = time.time()
+            stage("send", t, mode="window", chars=len(payload), target=G.CFG.get("send_target"),
+                  reply_id=rid, reply_source=src_mode, instruction=reply_instruction_enabled())
+            t = T()
+            if src_mode == "window":
+                reply = (G.read_new(before, payload) or "").strip()
+                if not reply:
+                    stage("read", t, mode="window", error="timeout or no new chat text", reply_id=rid)
+                    return
+                stage("read", t, mode="window", chars=len(reply), reply_id=rid)
+            else:
+                reply = wait_reply(rid)
+                if not reply:
+                    stage("read", t, mode="reply_inbox", error="timeout, no reply file", reply_id=rid,
+                          path=str(REPLY_INBOX / f"{rid}.txt"))
+                    return
+                stage("read", t, mode="reply_inbox", chars=len(reply), reply_id=rid)
+                try:       # legacy: Grok Bot self-reported draft/decision (only when the instruction is on)
+                    from triage import draft_decide as DD
+                    if reply_instruction_enabled() and DD.enabled():
+                        dd = DD.record(rid, (row or {}).get("turn_id", "injected"), reply)
+                        stage("decision", T(), reply_id=rid, decision=dd.get("decision"), tag_check=dd.get("tag_check"),
+                              similarity=dd.get("similarity"), source="model")
+                except Exception as e:
+                    stage("decision", T(), error=repr(e)[:160])
+            if check_newer and check_newer(t_sent) == "merge":          # he kept talking while the reply was pending
+                stage("merge", T(), action="reply held back (not spoken); his new speech is merged into the next turn", reply_id=rid)
+                return "merge"
     t = T(); item = sorter.ingest(reply, source="voice_loop")
     stage("triage1", t, kind=item["kind"], rank=item["rank"], ledger=str(sorter.LEDGER))
     rid_log = (rid if "rid" in locals() and rid else None) or reply_id_for(row)
