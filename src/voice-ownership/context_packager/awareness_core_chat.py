@@ -45,8 +45,11 @@ def _caller_id() -> str:
 
 
 def _is_voice_loop_self() -> bool:
-    """True only when this process is the real launcher/voice_loop.py (run or inject). The call loop has no agent env.
-    A script that merely ends in the same path suffix, or a copy elsewhere, is not enough.
+    """True only when this process IS the real launcher/voice_loop.py (run or inject): the interpreter's script argument
+    (first non-option argument after argv[0]) resolves exactly to that file. A script that merely ends in the same
+    name, a copy elsewhere, or the path passed as some other script's/`-c` argument is not enough.
+    2026-12-03 ~5:45 PM MST: tightened from "any argv element" to "the script argument" because a foreign conversation
+    id may now pass on this check (see authorized()).
     """
     loop = (VO / "launcher" / "voice_loop.py").resolve()
     try:
@@ -54,34 +57,37 @@ def _is_voice_loop_self() -> bool:
         cwd = Path("/proc/self/cwd").resolve()
     except Exception:
         return False
-    for x in a:
-        if not x or Path(x).name != "voice_loop.py":
+    script = next((x for x in a[1:] if x and not x.startswith("-")), None)
+    if not script or Path(script).name != "voice_loop.py":
+        return False
+    cands = [Path(script)]
+    if not Path(script).is_absolute():
+        cands.append(cwd / script)
+    for c in cands:
+        try:
+            if c.resolve() == loop:
+                return True
+        except Exception:
             continue
-        cands = [Path(x)]
-        if not Path(x).is_absolute():
-            cands.append(cwd / x)
-        for c in cands:
-            try:
-                if c.resolve() == loop:
-                    return True
-            except Exception:
-                continue
     return False
 
 
 def authorized() -> tuple[bool, str, str]:
     """2026-12-03 ~5:02 PM MST, Drayden, voice call. Only this Iris, or the Iris voice_loop process, may use
     receive/status/commit. Other bots and other processes are refused before the packet is read or written.
-    A set CURSOR_CONVERSATION_ID that is not this agent is always refused, even inside voice_loop.
+    2026-12-03 ~5:45 PM MST fix: the real call launcher (box_launch_listener -> callctl -> voice_loop) inherits the
+    listener's environment, so voice_loop can carry a CURSOR_CONVERSATION_ID that is not this agent. The process
+    that IS the exact resolved launcher/voice_loop.py is therefore allowed whatever that id is. No pid and no
+    conversation id is whitelisted. Any other process with a set id that is not this agent is still refused.
     This is an environment and process-name check, not a cryptographic one.
     """
     cid = _caller_id()
     if cid == AGENT:
         return True, cid, "this Iris agent"
-    if cid:
-        return False, cid, "caller is not this Iris"
     if _is_voice_loop_self():
         return True, "voice_loop", "iris voice_loop"
+    if cid:
+        return False, cid, "caller is not this Iris"
     return False, "unset", "caller is not this Iris"
 
 
