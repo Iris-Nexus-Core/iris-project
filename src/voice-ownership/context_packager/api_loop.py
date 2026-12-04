@@ -98,8 +98,18 @@ def session_id() -> str:
 
 
 # ------------------------------------------------------------------------------------------------ carried state
+def _carried(st: dict) -> dict:
+    """Every stored key except sha and in-memory keys that start with _.
+    2026-12-03 ~10:30 PM MST, Drayden, live app call: the write path must carry ALL layers
+    forward on each write, not rebuild from a fixed field list."""
+    return {k: v for k, v in st.items() if k != "sha" and not str(k).startswith("_")}
+
+
 def _state_body(st: dict) -> dict:
-    return {k: st.get(k) for k in ("cycle", "session", "written_at", "his_last", "my_last", "thread")}
+    # Full stored body. For the 2026-12-03 15:48:26 cycle-1 packet this is the same six
+    # keys as before (no playback), so that packet's checksum is unchanged. New layers
+    # are part of the checksum once they are in the file.
+    return _carried(st)
 
 
 def read_state() -> dict | None:
@@ -116,7 +126,8 @@ def render_state(st: dict | None) -> str:
     lines = [f"## carried_state (written at the end of cycle {st.get('cycle')} in session {st.get('session')}, "
              f"{st.get('written_at')})",
              f'his last words: "{st.get("his_last", "")}"',
-             f'my last reply: "{st.get("my_last", "")}"']
+             (f'my last reply (playback unconfirmed: the audio was not confirmed played, so he may not have heard it): "{st.get("my_last", "")}"'
+              if st.get("playback") == "unconfirmed" else f'my last reply: "{st.get("my_last", "")}"')]
     th = st.get("thread") or []
     if th:
         lines.append("thread so far (oldest first):")
@@ -155,12 +166,23 @@ def guard_write(cycle: int, session: str, his_words: str, reply: str, placed_sha
 
 
 def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None) -> dict:
-    thread = list((prev or {}).get("thread") or [])
+    """Copy every stored layer from prev, then update this cycle's turn fields.
+    Does not rebuild from a fixed field list. Drops playback (a same-cycle flag;
+    mark_unconfirmed sets it). Sets chain to the previous packet's sha, or null.
+    Does not change tick or other layers. 2026-12-03 ~10:30 PM MST, Drayden."""
+    st = _carried(prev or {})
+    prev_sha = (prev or {}).get("sha")
+    st["chain"] = prev_sha if prev_sha else None
+    st.pop("playback", None)
+    thread = list(st.get("thread") or [])
     thread.append(f"c{cycle}: he: {_clip(his_words, 90)} | me: {_clip(reply, 110)}")
     thread = thread[-_cfg("api_loop_thread_len"):]
-    st = {"cycle": cycle, "session": session, "written_at": _now(),
-          "his_last": _clip(his_words, _cfg("api_loop_state_user_chars")),
-          "my_last": _clip(reply, _cfg("api_loop_state_reply_chars")), "thread": thread}
+    st["cycle"] = cycle
+    st["session"] = session
+    st["written_at"] = _now()
+    st["his_last"] = _clip(his_words, _cfg("api_loop_state_user_chars"))
+    st["my_last"] = _clip(reply, _cfg("api_loop_state_reply_chars"))
+    st["thread"] = thread
     st["sha"] = _sha(_state_body(st))
     _write(DIR / "carried_state.json", st)
     return st
@@ -200,7 +222,8 @@ def build_request(user_text: str, session: str | None = None) -> tuple[list[dict
     msgs.append({"role": "system", "content": carried})
     for t in turns:
         msgs.append({"role": "user", "content": t["user"]})
-        msgs.append({"role": "assistant", "content": t["reply"]})
+        msgs.append({"role": "assistant", "content": t["reply"] + (
+            " [playback unconfirmed: not confirmed heard]" if t.get("playback") == "unconfirmed" else "")})
     msgs.append({"role": "user", "content": user_text})
     cycle = (st or {}).get("cycle", 0) + 1
     # Checksum of the packet actually placed in this request (body of `st`, not the stored sha field).
@@ -340,3 +363,48 @@ def commit_cycle(res: dict, text: str) -> dict:
     _after_write(st, meta, words, text)
     res["state"], res["state_written"] = st, True
     return {"ok": True, "state_written": True, "state": st, "reason": "written"}
+
+
+def mark_unconfirmed(res: dict, reason: str) -> dict:
+    """2026-12-03 ~5:50 PM MST, Drayden, voice call. After a deferred commit_cycle wrote this turn, the audio did not complete
+    (play failed / host did not confirm). Mark THAT SAME cycle's packet unconfirmed, words kept: adds body field
+    playback="unconfirmed", tags the last thread entry, recomputes sha. Same packet, same cycle number, no new turn.
+    Checksum rule: writes only if the file is still exactly the packet this cycle just wrote (body sha == res['state']['sha'],
+    same cycle, not already marked); otherwise leaves it untouched. Never writes from nothing. One call per cycle.
+    session.json's last turn gets the same flag. Returns {ok, marked, reason}."""
+    def refuse(why):
+        _log("playback_mark_skipped", cycle=(res or {}).get("cycle"), reason=why, note="packet untouched")
+        return {"ok": False, "marked": False, "reason": why}
+    if not isinstance(res, dict) or not res.get("state_written") or not isinstance(res.get("state"), dict):
+        return refuse("this cycle did not write the packet")
+    if res.get("playback_marked"):
+        return refuse("already handled for this cycle")
+    res["playback_marked"] = True
+    try:
+        from context_packager import awareness_core_chat as ACC
+        if not ACC.authorized()[0]:
+            return refuse("not this Iris")
+    except Exception as e:
+        return refuse("authorization check failed " + repr(e)[:80])
+    st0 = res["state"]
+    cur = read_state()
+    if cur is None:
+        return refuse("no packet on disk; not writing from nothing")
+    if placed_sha_of(cur) != st0.get("sha") or cur.get("cycle") != st0.get("cycle") or cur.get("playback"):
+        return refuse("packet is not the one this turn wrote; left untouched")
+    new = {k: v for k, v in cur.items() if not k.startswith("_")}
+    new["playback"] = "unconfirmed"
+    th = list(new.get("thread") or [])
+    if th and th[-1].startswith(f"c{new.get('cycle')}:") and "playback unconfirmed" not in th[-1]:
+        th[-1] += " [playback unconfirmed]"
+    new["thread"] = th
+    new["sha"] = _sha(_state_body(new))
+    _write(DIR / "carried_state.json", new)
+    sess = _read(DIR / "session.json", {})
+    turns = sess.get("turns", []) if sess.get("session") == new.get("session") else []
+    if turns:
+        turns[-1]["playback"] = "unconfirmed"
+        _write(DIR / "session.json", {"session": new.get("session"), "turns": turns})
+    _log("playback_unconfirmed", cycle=new.get("cycle"), session=new.get("session"), prev_sha=st0.get("sha"),
+         new_sha=new["sha"], reason=str(reason)[:160])
+    return {"ok": True, "marked": True, "reason": str(reason)[:160]}
