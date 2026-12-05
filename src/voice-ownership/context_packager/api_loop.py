@@ -165,7 +165,7 @@ def guard_write(cycle: int, session: str, his_words: str, reply: str, placed_sha
     return st, True
 
 
-def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None) -> dict:
+def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None, extra: dict | None = None) -> dict:
     """Copy every stored layer from prev, then update this cycle's turn fields.
     Does not rebuild from a fixed field list. Drops playback (a same-cycle flag;
     mark_unconfirmed sets it). Sets chain to the previous packet's sha, or null.
@@ -183,6 +183,8 @@ def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict
     st["his_last"] = _clip(his_words, _cfg("api_loop_state_user_chars"))
     st["my_last"] = _clip(reply, _cfg("api_loop_state_reply_chars"))
     st["thread"] = thread
+    if extra:   # 2026-12-05 (call 7e816537): optional layers supplied by the close-out (recent_raw); None = unchanged
+        st.update(extra)
     st["sha"] = _sha(_state_body(st))
     _write(DIR / "carried_state.json", st)
     return st

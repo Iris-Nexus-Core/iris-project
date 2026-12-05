@@ -147,7 +147,8 @@ def status() -> dict:
                 "rendered": AL.render_state(None), "note": "no carried_state.json: nothing to receive; chat must not invent one"}
     return {"packet": True, "sha": _body_sha(st), "cycle": st.get("cycle"), "session": st.get("session"),
             "written_at": st.get("written_at"), "edited_since_write": bool(st.get("_edited_since_write")),
-            "locked": lk["locked"], "lock_why": lk["why"], "rendered": AL.render_state(st)}
+            "locked": lk["locked"], "lock_why": lk["why"], "rendered": AL.render_state(st),
+            "recent_raw": st.get("recent_raw")}
 
 
 def receive() -> dict:
@@ -206,8 +207,22 @@ def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
         cur_sha = _body_sha(cur)
         if cur_sha != received_sha:
             return refuse("chain moved since receive (sha mismatch); not overwriting", current_sha=cur_sha)
-        st = AL.write_state(int(cur.get("cycle") or 0) + 1, CHAT_SESSION, his_words, reply, cur)
-        _log("write", received_sha=received_sha, new_sha=st["sha"], cycle=st["cycle"], session=CHAT_SESSION)
+        cyc = int(cur.get("cycle") or 0) + 1
+        # 2026-12-05 (Drayden, call 7e816537): the close-out rebuilds the epicenter (full Iris text) and carries a bounded
+        # recent_raw section in the packet. Runs only here, after the auth, lock and sha checks above, inside the write
+        # lock. A failure never blocks the commit: the packet is written without the new section (old one carries on).
+        extra, ep_note = None, "not refreshed"
+        try:
+            _core = str(Path(AL.ROOT) / "core")
+            if _core not in sys.path:
+                sys.path.insert(0, _core)
+            import epicenter_closeout as EC
+            extra = {"recent_raw": EC.build_for_packet(his_words, reply, cyc)}
+            ep_note = f"refreshed sha={extra['recent_raw']['epicenter_sha']} bytes={extra['recent_raw']['epicenter_bytes']}"
+        except Exception as e:  # noqa: BLE001
+            ep_note = "epicenter refresh failed: " + repr(e)[:160]
+        st = AL.write_state(cyc, CHAT_SESSION, his_words, reply, cur, extra=extra)
+        _log("write", received_sha=received_sha, new_sha=st["sha"], cycle=st["cycle"], session=CHAT_SESSION, epicenter=ep_note)
         return {"ok": True, "written": True, "cycle": st["cycle"], "sha": st["sha"], "prev_sha": received_sha}
 
 
