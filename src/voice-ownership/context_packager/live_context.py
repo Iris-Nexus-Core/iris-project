@@ -10,6 +10,7 @@ Pure functions plus one small append-only log. Read-only on everything except `R
 3. epicenter      "[see anchor]" stubs are resolved from the live capture by entry id, and relayed requests and replies
                   newer than the newest epicenter entry are appended (so a stopped epicenter loop does not freeze the
                   section). Capped at 20 entries (ten exchanges).
+When launcher/config.json single_raw_log_enabled is true (2026-12-01 3:43 PM), the live tail and recent_raw are one chronological raw back-and-forth (Drayden = mic ASR, Iris = played/heard text; speaker ASR is fallback only). The epicenter is kept as a condensed view of that same log, not a re-injection of reply-file or processed reply text.
 Nothing here sends anything anywhere. Tests: tests/test_live_context.py.
 """
 from __future__ import annotations
@@ -160,6 +161,85 @@ def merge_turns(lines: list[Speech], gap_s: float = 4.0, chars: int = 360) -> li
     return res
 
 
+
+VO = Path(__file__).resolve().parents[1]
+LAUNCHER_CFG = VO / "launcher" / "config.json"
+PLAYED_LOG = VO / "logs" / "shadow_pipeline" / "played_replies.jsonl"
+PLAYED_NEAR_S = 6.0
+
+
+def single_raw_log_enabled() -> bool:
+    try:
+        return bool(json.loads(LAUNCHER_CFG.read_text()).get("single_raw_log_enabled", True))
+    except Exception:
+        return True
+
+
+def load_played_replies() -> list[Speech]:
+    """Iris lines as actually played. Prefer played_replies.jsonl (exact TTS text logged by voice_loop).
+    Fill gaps from voice_loop.log playback windows + the reply file of that played return (held-back
+    replies have no return stage and are omitted). Speaker-channel ASR is not used here."""
+    out: list[Speech] = []
+    seen: list[tuple[float, str]] = []
+    try:
+        for ln in PLAYED_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                r = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            txt = (r.get("text") or "").strip()
+            t = float(r.get("t_start") or r.get("t") or 0)
+            if txt and t:
+                out.append(Speech(t, "Iris", txt))
+                seen.append((t, txt))
+    except OSError:
+        pass
+    try:
+        from . import echo_guard as EG
+        wins = EG.playback_windows()
+    except Exception:
+        wins = []
+    for a, _b, txt in wins:
+        txt = (txt or "").strip()
+        if not txt or not a:
+            continue
+        if any(abs(t - a) <= PLAYED_NEAR_S for t, _ in seen):
+            continue
+        if any(s == txt and abs(t - a) <= 30 for t, s in seen):
+            continue
+        out.append(Speech(a, "Iris", txt))
+        seen.append((a, txt))
+    out.sort(key=lambda s: s.t)
+    return out
+
+
+def conversation_speech(raw: list[Speech], ask_t: float | None = None, since: float = 0.0) -> list[Speech]:
+    """One raw back-and-forth: Drayden = echo-filtered mic ASR; Iris = played text; speaker ASR only
+    when no played line is nearby (no duplicate Iris lines). Idempotent if run on an already-prepared list."""
+    until = ask_t if ask_t is not None else 9e12
+    dropped = drop_echo(raw)
+    drayden = [s for s in dropped if s.who == "Drayden" and since <= s.t < until]
+    played = [s for s in load_played_replies() if since <= s.t < until]
+    iris = list(played)
+    wins = []
+    try:
+        from . import echo_guard as EG
+        wins = [(a - EG.PAD_BEFORE_S, b + EG.PAD_AFTER_S) for a, b, _ in EG.playback_windows()]
+    except Exception:
+        wins = [(p.t - PLAYED_NEAR_S, p.t + 30) for p in played]
+    for s in raw:
+        if s.who != "Iris" or not (since <= s.t < until):
+            continue
+        if any(lo <= s.t <= hi for lo, hi in wins):
+            continue
+        if any(abs(s.t - p.t) <= PLAYED_NEAR_S for p in played):
+            continue
+        if any(s.text == p.text for p in played):
+            continue
+        iris.append(s)
+    return sorted(drayden + iris, key=lambda s: s.t)
+
+
 def render_lines(lines: list[Speech]) -> list[str]:
     return [f"{fmt_clock(s.t)} {s.who}: {s.text}" for s in lines]
 
@@ -178,12 +258,19 @@ def _newest_within(lines: list[str], cap_tokens: int) -> list[str]:
 def live_tail_text(speech: list[Speech], ask_t: float, cfg: dict | None = None) -> str:
     """The last tail_window_s seconds of raw speech before the turn (not including it), newest kept under the cap."""
     c = {**DEFAULTS, **(cfg or {})}
-    win = [s for s in speech if ask_t - c["tail_window_s"] <= s.t < ask_t]
-    lines = render_lines(merge_turns(drop_echo(win), chars=c["line_chars"]))
+    if single_raw_log_enabled():
+        speech = conversation_speech(speech, ask_t=ask_t)
+        win = [s for s in speech if ask_t - c["tail_window_s"] <= s.t < ask_t]
+        lines = render_lines(merge_turns(win, chars=c["line_chars"]))
+        head = (f"[live tail: raw back-and-forth in the {int(c['tail_window_s'])} s before this turn; "
+                "Drayden = mic ASR, Iris = text played through the speakers; newest last]")
+    else:
+        win = [s for s in speech if ask_t - c["tail_window_s"] <= s.t < ask_t]
+        lines = render_lines(merge_turns(drop_echo(win), chars=c["line_chars"]))
+        head = (f"[live tail: raw speech in the {int(c['tail_window_s'])} s before this turn; mic ASR, verbatim, may contain "
+                "recognition errors; newest last]")
     if not lines:
         return ""
-    head = (f"[live tail: raw speech in the {int(c['tail_window_s'])} s before this turn; mic ASR, verbatim, may contain "
-            "recognition errors; newest last]")
     body = _newest_within(lines, max(40, c["tail_cap_tokens"] - est_tokens(head + "\n")))
     return "\n".join([head] + body)
 
@@ -192,22 +279,37 @@ def current_call_text(speech: list[Speech], ask_t: float, call_start: float | No
                       cfg: dict | None = None) -> str:
     """recent_raw for v2: this call's own raw turns older than the live tail (newest last). When the call has less
     than current_call_min_span_s of speech before the tail, the end of the previous call (the old recent_raw file) is
-    kept first, as clearly labelled continuity, capped at continuity_tokens."""
+    kept first, as clearly labelled continuity, capped at continuity_tokens. Under single_raw_log_enabled, prev-call
+    continuity is omitted so the log is only this call's mic ASR + played text."""
     c = {**DEFAULTS, **(cfg or {})}
     hi = ask_t - c["tail_window_s"]
     lo = call_start if call_start else ask_t - 1800
-    older = [s for s in speech if lo <= s.t < hi]
-    lines = render_lines(merge_turns(drop_echo(older), chars=c["line_chars"]))
+    raw_flag = single_raw_log_enabled()
+    if raw_flag:
+        speech = conversation_speech(speech, ask_t=ask_t, since=lo)
+        older = [s for s in speech if lo <= s.t < hi]
+        lines = render_lines(merge_turns(older, chars=c["line_chars"]))
+    else:
+        older = [s for s in speech if lo <= s.t < hi]
+        lines = render_lines(merge_turns(drop_echo(older), chars=c["line_chars"]))
     span = (older[-1].t - older[0].t) if older else 0.0
     parts = []
     prev = []
-    if span < c["current_call_min_span_s"] and (prev_recent_raw or "").strip():
+    if (not raw_flag) and span < c["current_call_min_span_s"] and (prev_recent_raw or "").strip():
         prev = [l for l in prev_recent_raw.splitlines() if l.strip() and not l.startswith("#")]
         prev = ["prev-call " + l for l in _newest_within(prev, c["continuity_tokens"])]
     if lines or prev:
-        parts.append("[recent raw speech of this call, older than the live tail, newest last"
-                     + ("; lines marked prev-call are the end of the previous call, kept for continuity only]" if prev else "]"))
+        if raw_flag:
+            parts.append("[recent raw back-and-forth of this call, older than the live tail, newest last; "
+                         "Drayden = mic ASR, Iris = text played through the speakers]")
+        else:
+            parts.append("[recent raw speech of this call, older than the live tail, newest last"
+                         + ("; lines marked prev-call are the end of the previous call, kept for continuity only]" if prev else "]"))
         parts += prev + lines
+    elif raw_flag:
+        # non-empty marker: levers._src_or_disk would otherwise reload hot/recent_raw.md (previous calls)
+        return ("[recent raw back-and-forth of this call, older than the live tail: none yet "
+                "(this call still fits in the live tail); Drayden = mic ASR, Iris = text played through the speakers]")
     return "\n".join(parts)
 
 
@@ -355,6 +457,36 @@ def loop_exchanges(since: float, until: float, turns_log: Path = TURNS_LOG, inbo
             pass
     out.sort(key=lambda x: x["t"])
     return out
+
+
+def epicenter_from_conversation(epi_text: str, speech: list[Speech], call_start: float | None,
+                                ask_t: float, cfg: dict | None = None) -> str | None:
+    """Condensed epicenter over the same raw conversation log (mic ASR + played text). Not reply-file or
+    processed reply text. Returns None when there is no call_start (caller may use the file path)."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if not call_start:
+        return None
+    lines = merge_turns([s for s in speech if call_start <= s.t < ask_t], gap_s=4.0, chars=c["epicenter_text_chars"])
+    hdr = [f"# EPICENTER (current voice-loop call, started {fmt_clock(call_start)}; rebuilt each turn from "
+           "this call's raw conversation log, condensed; his mic ASR, her played/heard text; newest last)",
+           "# The saved epicenter file is left out (this is a condensed view of the same log, not a second copy of it)."]
+    if not lines:
+        return "\n".join(hdr + ["# No exchanges in the log yet this call."])
+    ents, n, last_who = [], 0, None
+    for s in lines:
+        if last_who is None or (s.who == "Drayden" and last_who == "Iris"):
+            n += 1
+        last_who = s.who
+        ents.append((n, s))
+    ents = ents[-c["epicenter_max_entries"]:]
+    body = []
+    for n, s in ents:
+        txt = _clip(s.text, c["epicenter_text_chars"])
+        if s.who == "Drayden":
+            body.append(f'Ep-loop-{n} Drayden {fmt_clock(s.t)} [asr t{n}] "{txt}"')
+        else:
+            body.append(f'Ep-loop-{n} Iris {fmt_clock(s.t)} [played t{n}] "{txt}"')
+    return "\n".join(hdr + body)
 
 
 def epicenter_from_loop(epi_text: str, ex: list[dict], call_start: float | None, cfg: dict | None = None) -> str | None:
