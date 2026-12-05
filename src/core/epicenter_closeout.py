@@ -10,11 +10,11 @@ awareness_core_chat.commit() -> build_for_packet(). No daemon, timer, or routine
 What it does (stdlib + core/epicenter.py, no model, no network):
   * reads the newest relay / reply / wrapup items from /workspace/voice-monitor/live-capture/day-*.jsonl (read-only);
   * rebuilds hot/epicenter.md from scratch (idempotent, no cursor): last 10 exchanges (20 entries), Drayden's text
-    under epicenter.py's 500-char rule, Iris's text FULL (epicenter.IRIS_FULL), redacted, 20,000 B cap;
+    verbatim with no character cap (2026-12-05 uncap, call f9cb641a), Iris's text FULL (epicenter.IRIS_FULL), redacted, 20,000 B cap;
   * adds the exchange being committed (his_words / reply) as tag "commit cN" (chat turns are not in the capture);
   * writes the file with state "closed", src "closeout-rebuild", call "rolling" so nothing treats it as a live call;
   * returns a bounded `recent_raw` section (<= RAW_BYTES) for the carried packet. The packet writer is still only
-    api_loop.write_state; this module never touches carried_state.json.
+    api_loop.write_state; this module never touches awareness_chain.json.
 Env overrides (dry runs): EPICENTER_PATH, EPICENTER_LEDGER, EPICENTER_CAPTURE_DIR.
 """
 from __future__ import annotations
@@ -127,7 +127,10 @@ def build_buffer(P: dict, rows: list[dict], extra: tuple | None = None, now_dt=N
 
 
 def recent_raw(b: dict, max_bytes: int = RAW_BYTES) -> list[str]:
-    """Newest-last lines, bounded: whole entries from the newest backwards until the byte budget is used."""
+    """Newest-last lines, bounded: whole entries from the newest backwards until the byte budget is used.
+    Drayden's lines are never head/tail clipped here (2026-12-05 uncap). Iris entries over IRIS_PKT_CHARS
+    are still head+tail in the packet only (full text stays in the epicenter file). Over budget, older
+    whole lines are dropped."""
     out, used = [], 0
     for e in reversed(b["entries"]):
         if e["speaker"] == "Other" or e["text"] in ("", ep.SEE):
