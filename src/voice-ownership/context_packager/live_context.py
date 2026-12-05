@@ -389,7 +389,7 @@ def resolve_epicenter(epi_text: str, items: list[dict], now_t: float, call_start
                 key = am.group(1) if am else ""
                 hit = by_id.get(key) or next((v for k, v in by_id.items() if key and k.startswith(key)), None)
                 if hit:
-                    txt = _clip(hit["text"], c["epicenter_text_chars"])
+                    txt = _clip(hit["text"], c["epicenter_text_chars"]) if hit["kind"] == "relay" else re.sub(r"\s+", " ", hit["text"]).strip()  # Iris full (2026-12-05)
                     ln = ln.replace('"[see anchor]"', ('"' + txt + '"') if hit["kind"] == "relay" else ('spoken "' + txt + '"')).replace('spoken spoken', 'spoken')
         out_body.append(ln)
     if c["fresh_entries"]:
@@ -401,7 +401,7 @@ def resolve_epicenter(epi_text: str, items: list[dict], now_t: float, call_start
             if exclude_from is not None and it["t"] >= exclude_from - 1:
                 continue
             kind = "relay" if it["kind"] == "relay" else "reply"
-            txt = _clip(it["text"], c["epicenter_text_chars"])
+            txt = _clip(it["text"], c["epicenter_text_chars"]) if kind == "relay" else re.sub(r"\s+", " ", it["text"]).strip()  # Iris full (2026-12-05)
             n += 1
             out_body.append(f'Ep-live-{n:02d} {it["who"]} {fmt_clock(it["t"])} [{kind} {it["thread"]}] '
                             + ('"' + txt + '"' if kind == "relay" else 'spoken "' + txt + '"')
