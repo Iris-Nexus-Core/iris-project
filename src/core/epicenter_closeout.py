@@ -10,7 +10,7 @@ awareness_core_chat.commit() -> build_for_packet(). No daemon, timer, or routine
 What it does (stdlib + core/epicenter.py, no model, no network):
   * reads the newest relay / reply / wrapup items from /workspace/voice-monitor/live-capture/day-*.jsonl (read-only);
   * rebuilds hot/epicenter.md from scratch (idempotent, no cursor): last 10 exchanges (20 entries), Drayden's text
-    under epicenter.py's 500-char rule, Iris's text FULL (epicenter.IRIS_FULL), redacted, 16,000 B cap;
+    under epicenter.py's 500-char rule, Iris's text FULL (epicenter.IRIS_FULL), redacted, 20,000 B cap;
   * adds the exchange being committed (his_words / reply) as tag "commit cN" (chat turns are not in the capture);
   * writes the file with state "closed", src "closeout-rebuild", call "rolling" so nothing treats it as a live call;
   * returns a bounded `recent_raw` section (<= RAW_BYTES) for the carried packet. The packet writer is still only
@@ -66,11 +66,18 @@ def read_capture(cap: Path = None, max_rows: int = MAX_ROWS) -> list[dict]:
     return rows[-max_rows:]
 
 
-def build_buffer(P: dict, rows: list[dict], extra: tuple | None = None, now_dt=None):
+def build_buffer(P: dict, rows: list[dict], extra: tuple | None = None, now_dt=None, linkage: dict | None = None):
     """Fresh buffer from capture rows (+ optional (his_words, reply, cycle) chat exchange). Not saved."""
     now_dt = now_dt or ep.now()
     b = ep.empty()
     b["call"], b["src"], b["state"] = ROLLING_CALL, "closeout-rebuild", "closed"
+    if linkage:
+        if linkage.get("cycle") is not None:
+            b["cycle"] = linkage["cycle"]
+        if "chain" in linkage:
+            b["chain"] = linkage["chain"] or "-"
+        if linkage.get("packet_at"):
+            b["packet_at"] = linkage["packet_at"]
     threads: dict[str, str] = {}
     for row in rows:
         dt = _dt(row["time"])
@@ -139,32 +146,139 @@ def recent_raw(b: dict, max_bytes: int = RAW_BYTES) -> list[str]:
     return out
 
 
-def build_for_packet(his_words: str, reply: str, cycle: int, write: bool = True) -> dict:
-    """Rebuild the epicenter (unless write=False) and return the packet's `recent_raw` section."""
+def packet_stamp(dt=None) -> str:
+    """Shared stamp format: 'YYYY-MM-DD HH:MM:SS MST' (same as api_loop written_at)."""
+    dt = dt or ep.now()
+    return dt.strftime("%Y-%m-%d %H:%M:%S") + " MST"
+
+
+def _label_from_packet_stamp(stamp: str) -> str:
+    try:
+        body = (stamp or "").replace(" MST", "").strip()
+        dt = datetime.strptime(body, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ep.TZ)
+        return ep.label(dt)
+    except Exception:  # noqa: BLE001
+        return ep.label(ep.now())
+
+
+def build_for_packet(his_words: str, reply: str, cycle: int, write: bool = True,
+                     prev_sha: str | None = None, stamp: str | None = None) -> dict:
+    """Rebuild the epicenter (unless write=False) and return the packet's `recent_raw` section.
+
+    Back-pointer design (2026-12-05, call 7e816537): the packet sha covers recent_raw, which
+    includes epicenter_sha, so the epicenter cannot store the sha of the packet that contains it.
+    The epicenter header records the packet's prev_sha (`chain`, the sha this cycle links from),
+    the new cycle, and one shared stamp (`packet_at`). The packet records epicenter_sha and uses
+    that same stamp as written_at / recent_raw.built_at. Both are set inside the commit write lock.
+    """
     P = ep.paths()
     rows = read_capture()
-    b = build_buffer(P, rows, (his_words, reply, cycle))
+    now_dt = ep.now()
+    stamp = stamp or packet_stamp(now_dt)
+    linkage = {"cycle": cycle, "chain": prev_sha or "-", "packet_at": stamp}
+    b = build_buffer(P, rows, (his_words, reply, cycle), now_dt=now_dt, linkage=linkage)
     lines = recent_raw(b)
     info = {"path": str(P["buf"]), "written": False}
+    updated = _label_from_packet_stamp(stamp)
     if write:
         with ep.Lock(P["buf"]):
             prev = ep.load(P)
             if prev["src"] != "closeout-rebuild":   # first takeover: old (Nov 29) entries become ledger pointers once
                 for e in prev["entries"]:
                     ep.pic.append_line(P["ledger"], ep.ledger_row(prev, e, "replaced-by-rolling"))
-            txt = ep.save(b, P)
+            txt = ep.save(b, P, updated=updated)
         info.update(written=True, bytes=len(txt.encode("utf-8")),
                     sha256=hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16])
     else:
+        b["updated"] = updated
         txt = ep.render(b)
         info.update(bytes=len(txt.encode("utf-8")), sha256=hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16])
     return {"source": "core/epicenter_closeout.py: live-capture (relay/reply/wrapup) + this commit's exchange",
-            "built_at": ep.label(ep.now()), "epicenter_file": info["path"], "epicenter_sha": info["sha256"],
+            "built_at": stamp, "epicenter_file": info["path"], "epicenter_sha": info["sha256"],
             "epicenter_bytes": info["bytes"], "epicenter_entries": len(b["entries"]),
             "note": ("Raw texture, newest last. Drayden's lines are the voice call agent's relay text (not his exact "
                      "words); Iris's lines are full except an Iris entry over %d chars is head+tail here (full text is "
                      "in the epicenter file). Chat turns appear only as the committed exchange (tag commit)." % IRIS_PKT_CHARS),
             "lines": lines}
+
+
+def read_linkage(path: Path | None = None) -> dict:
+    """Read the epicenter's back-pointer fields and current content sha. Missing file is ok."""
+    path = Path(path or os.environ.get("EPICENTER_PATH") or ep.paths()["buf"])
+    out = {"path": str(path), "exists": path.is_file(), "sha": None, "cycle": None, "chain": None, "packet_at": None}
+    if not path.is_file():
+        return out
+    try:
+        txt = path.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    out["sha"] = hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16]
+    b = ep.parse_buffer(txt)
+    ch = b.get("chain")
+    out["cycle"] = b.get("cycle")
+    out["chain"] = None if ch in (None, "", "-") else ch
+    out["packet_at"] = None if b.get("packet_at") in (None, "", "-") else b.get("packet_at")
+    return out
+
+
+def check_linkage(packet: dict | None) -> dict:
+    """Compare the epicenter's stored pointer and cycle with the packet being received.
+
+    Never refuses the receive. A mismatch is a visible flag only. Also flags if the
+    current epicenter sha differs from the epicenter_sha the packet recorded.
+    Pre-link state (no header pointer and no packet recent_raw sha) is "unlinked", not a mismatch.
+    """
+    raw = (packet or {}).get("recent_raw") if isinstance(packet, dict) else None
+    path = None
+    if isinstance(raw, dict) and raw.get("epicenter_file"):
+        path = Path(raw["epicenter_file"])
+    ep_l = read_linkage(path)
+    pkt_cycle = packet.get("cycle") if isinstance(packet, dict) else None
+    pkt_chain = packet.get("chain") if isinstance(packet, dict) else None
+    if pkt_chain in ("", "-"):
+        pkt_chain = None
+    pkt_sha_rec = raw.get("epicenter_sha") if isinstance(raw, dict) else None
+    pkt_at = packet.get("written_at") if isinstance(packet, dict) else None
+    has_ep = ep_l["cycle"] is not None or bool(ep_l["chain"]) or bool(ep_l["packet_at"])
+    has_pkt = bool(pkt_sha_rec)
+    if not packet or (not has_ep and not has_pkt):
+        return {"linkage": "unlinked", "linkage_flag": None, "epicenter": ep_l}
+
+    mismatches = []
+    if ep_l["cycle"] is not None and pkt_cycle is not None:
+        try:
+            if int(ep_l["cycle"]) != int(pkt_cycle):
+                mismatches.append(f"cycle epicenter={ep_l['cycle']} packet={pkt_cycle}")
+        except (TypeError, ValueError):
+            if str(ep_l["cycle"]) != str(pkt_cycle):
+                mismatches.append(f"cycle epicenter={ep_l['cycle']} packet={pkt_cycle}")
+    elif has_ep and ep_l["cycle"] is None and pkt_cycle is not None:
+        mismatches.append(f"cycle missing on epicenter, packet={pkt_cycle}")
+    elif has_pkt and ep_l["cycle"] is not None and pkt_cycle is None:
+        mismatches.append(f"cycle epicenter={ep_l['cycle']} missing on packet")
+    elif has_pkt and ep_l["cycle"] is None and pkt_cycle is not None:
+        mismatches.append(f"cycle missing on epicenter, packet={pkt_cycle}")
+
+    if ep_l["chain"] and pkt_chain and ep_l["chain"] != pkt_chain:
+        mismatches.append(f"chain epicenter={ep_l['chain']} packet={pkt_chain}")
+    elif has_ep and not ep_l["chain"] and pkt_chain:
+        mismatches.append(f"chain missing on epicenter, packet={pkt_chain}")
+    elif has_pkt and ep_l["chain"] and not pkt_chain:
+        mismatches.append(f"chain epicenter={ep_l['chain']} missing on packet")
+
+    if pkt_sha_rec:
+        if not ep_l["sha"]:
+            mismatches.append(f"epicenter file missing; packet recorded sha={pkt_sha_rec}")
+        elif ep_l["sha"] != pkt_sha_rec:
+            mismatches.append(f"epicenter sha now={ep_l['sha']} packet recorded={pkt_sha_rec}")
+
+    if ep_l["packet_at"] and pkt_at and ep_l["packet_at"] != pkt_at:
+        mismatches.append(f"stamp epicenter={ep_l['packet_at']} packet written_at={pkt_at}")
+
+    if mismatches:
+        return {"linkage": "mismatch", "linkage_flag": "linkage mismatch: " + "; ".join(mismatches),
+                "epicenter": ep_l}
+    return {"linkage": "ok", "linkage_flag": None, "epicenter": ep_l}
 
 
 if __name__ == "__main__":
