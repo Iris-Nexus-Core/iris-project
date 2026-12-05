@@ -65,11 +65,12 @@ TZ = ZoneInfo("America/Phoenix")
 MEM = Path(f"{PROJECT_ROOT}/ai-memory")
 # 2026-11-28 10:20 PM MST (load-in redesign, call 77659293): 3 exchanges / 2,048 B / 280 chars -> 10 exchanges.
 MAX_ENTRIES = 20           # 10 exchanges
-MAX_BYTES = 4800           # whole file (~1,200 tokens; target ~1,100 with typical turns)
+MAX_BYTES = 20000          # whole file; 4,800 -> 16,000 (2:55 AM) -> 20,000 (Iris's sizing, Drayden gave her authority, call 7e816537, 2026-12-05 ~3:26 AM MST) so 10 full exchanges fit
 ENTRY_CHARS = 500          # per entry text, upper bound (Drayden)
 IRIS_CHARS = 320           # Iris: first + last sentence held to this
 HEAD_KEEP, TAIL_KEEP = 120, 370          # Drayden: first 120 + [cut] + last 370 (the ask is usually at the end)
 IRIS_HEAD, IRIS_TAIL = 120, 190
+IRIS_FULL = True          # False restores the old first+last-sentence trim (320 chars)
 IMP_LEGEND = "# imp:<level>:<kinds> inside [ ] = Iris's inference from fixed word rules (core/importance.py), never Drayden's words"
 FOCUS_LIMITS = (("topic", 80), ("open", 120), ("waiting", 120), ("owed", 80))
 FRESH_MIN = 10
@@ -144,6 +145,8 @@ def trim(text, speaker):
     the end). Iris: verbatim when <= 320 chars, else first and last sentences joined by [cut], held to 320."""
     text = re.sub(r"\s+", " ", text).strip()
     if speaker == "Iris":
+        if IRIS_FULL:  # Drayden, call 7e816537, 2026-12-05 ~2:55 AM MST: carry Iris's full turns, no first+last trim
+            return text
         if len(text) <= IRIS_CHARS:
             return text
         sents = [x for x in _SENT.split(text) if x]
