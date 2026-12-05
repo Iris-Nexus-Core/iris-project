@@ -1,3 +1,11 @@
+## 2026-12-05, about 3:30 AM MST: Two-way linkage between the epicenter and the Awareness Core packet (Drayden, live call 7e816537)
+
+Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No real commit was run (a call was live); dry run on a temp copy of the state dir and a temp epicenter. Live packet (cycle 8) and live epicenter.md were not written.
+- **Design.** The packet sha covers `recent_raw`, which includes `epicenter_sha`, so the epicenter cannot hold the sha of the packet that contains it. The epicenter header records the packet's prev_sha (`chain`, the sha this cycle links from), the new cycle, and one shared stamp (`packet_at`). The packet records `epicenter_sha` and uses that same stamp as `written_at` and `recent_raw.built_at`. Both are set inside the existing commit write lock. Cycle is the common key both ways.
+- **Receive check.** `receive()` compares the epicenter's stored cycle and chain with the packet, and compares the current epicenter sha with the sha the packet recorded. A mismatch is a visible flag in the receive output and in `api_loop_state/awareness_core_chat.jsonl`. It never refuses the receive. Pre-link state (no header pointer and no recorded sha) is `unlinked`, not a mismatch.
+- **Files.** `core/epicenter.py` (optional header fields, parse/save/render), `core/epicenter_closeout.py` (`build_for_packet` takes `prev_sha` and `stamp`; `check_linkage`), `context_packager/awareness_core_chat.py` (commit passes the shared stamp and prev_sha; receive runs the check), `context_packager/api_loop.py` (`write_state` accepts optional `written_at`). Existing sizing (20 entries / 20,000 B / IRIS_FULL / 500-char Drayden cap), sha refusal, lock behavior, and "closeout failure never blocks the commit" are unchanged.
+- **Backups:** `*.bak-2026-12-05-linkage` beside those four files and `CHANGELOG.md`. Revert: restore those backups.
+
 ## 2026-12-05, about 3:05 AM MST: Epicenter rebuilt at each Awareness Core commit; bounded recent_raw carried in the packet (Drayden, live call 7e816537)
 
 Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No real commit was run (a call was live); one dry run on a temp copy of the state dir.
