@@ -5,8 +5,11 @@ Design: /workspace/iris/ai-memory/design/Epicenter_Buffer_Design_2026-11-19.md
 Built 2026-11-19 at Drayden's go (voice call efafef42, about 1:40 PM MST).
 Usage notes: /workspace/iris/core/epicenter_README.md
 
-A small resident file of the last 3 exchanges (6 entries, 2,048 B cap, 280 chars per entry)
-plus a four-field focus header that only Iris writes. The script never writes prose: it
+A small resident file of the last 10 exchanges (20 entries, 4,800 B cap; Drayden's turns up to 500 chars,
+Iris's first + last sentence up to 320) plus a four-field focus header that only Iris writes. Enlarged from
+3 exchanges / 2,048 B / 280 chars on 2026-11-28 10:20 PM MST (load-in redesign, Drayden, call 77659293); the
+packet's separate recent_turns section is folded into it. Drayden's entries carry a rule-based importance tag
+(` imp:high:decision` inside the [tag] brackets; core/importance.py) that is Iris's inference, never his words. The script never writes prose: it
 copies turn text, redacts, trims, anchors, and points at depth by id. It never copies depth.
 
 Files (defaults; override with env vars for tests):
@@ -60,10 +63,14 @@ except Exception:  # noqa: BLE001
 
 TZ = ZoneInfo("America/Phoenix")
 MEM = Path(f"{PROJECT_ROOT}/ai-memory")
-MAX_ENTRIES = 6            # 3 exchanges
-MAX_BYTES = 2048           # whole file
-ENTRY_CHARS = 280          # per entry text
-HEAD_KEEP, TAIL_KEEP = 60, 200
+# 2026-11-28 10:20 PM MST (load-in redesign, call 77659293): 3 exchanges / 2,048 B / 280 chars -> 10 exchanges.
+MAX_ENTRIES = 20           # 10 exchanges
+MAX_BYTES = 4800           # whole file (~1,200 tokens; target ~1,100 with typical turns)
+ENTRY_CHARS = 500          # per entry text, upper bound (Drayden)
+IRIS_CHARS = 320           # Iris: first + last sentence held to this
+HEAD_KEEP, TAIL_KEEP = 120, 370          # Drayden: first 120 + [cut] + last 370 (the ask is usually at the end)
+IRIS_HEAD, IRIS_TAIL = 120, 190
+IMP_LEGEND = "# imp:<level>:<kinds> inside [ ] = Iris's inference from fixed word rules (core/importance.py), never Drayden's words"
 FOCUS_LIMITS = (("topic", 80), ("open", 120), ("waiting", 120), ("owed", 80))
 FRESH_MIN = 10
 ECHO_WINDOW_S = 10
@@ -133,19 +140,51 @@ _SENT = re.compile(r"(?<=[.!?])\s+")
 
 
 def trim(text, speaker):
-    """Verbatim when <= 280 chars. Drayden: first 60 + [cut] + last 200 (the ask is usually at
-    the end). Iris: first and last sentences joined by [cut], held to the same budget."""
+    """Drayden (and Other): verbatim when <= 500 chars, else first 120 + [cut] + last 370 (the ask is usually at
+    the end). Iris: verbatim when <= 320 chars, else first and last sentences joined by [cut], held to 320."""
     text = re.sub(r"\s+", " ", text).strip()
-    if len(text) <= ENTRY_CHARS:
-        return text
     if speaker == "Iris":
+        if len(text) <= IRIS_CHARS:
+            return text
         sents = [x for x in _SENT.split(text) if x]
         if len(sents) >= 2:
             first, last = sents[0], sents[-1]
-            if len(first) + len(CUT) + len(last) <= ENTRY_CHARS:
+            if len(first) + len(CUT) + len(last) <= IRIS_CHARS:
                 return first + CUT + last
-            return first[:HEAD_KEEP].rstrip() + CUT + last[-TAIL_KEEP:].lstrip()
+            return first[:IRIS_HEAD].rstrip() + CUT + last[-IRIS_TAIL:].lstrip()
+        return text[:IRIS_HEAD].rstrip() + CUT + text[-IRIS_TAIL:].lstrip()
+    if len(text) <= ENTRY_CHARS:
+        return text
     return text[:HEAD_KEEP].rstrip() + CUT + text[-TAIL_KEEP:].lstrip()
+
+
+_IMP = None
+
+
+def _importance():
+    """core/importance.py (rule-based, no model); None if missing, so the buffer never fails over a tag."""
+    global _IMP
+    if _IMP is None:
+        try:
+            _s = _ilu.spec_from_file_location("iris_importance", HERE / "importance.py")
+            _IMP = _ilu.module_from_spec(_s); _s.loader.exec_module(_IMP)
+        except Exception:  # noqa: BLE001
+            _IMP = False
+    return _IMP or None
+
+
+IMP_IN_TAG = re.compile(r" imp:(high|medium):([a-z_+]+)$")
+
+
+def set_importance(b, e, full_text=None):
+    """Tag a Drayden entry from its full text (repeat check against his earlier entries). Iris's inference."""
+    m = _importance()
+    if not m or e["speaker"] != "Drayden":
+        e["imp"] = None
+        return
+    hist = [x.get("_full") or x["text"] for x in b["entries"] if x is not e and x["speaker"] == "Drayden"]
+    s = m.score(full_text or e.get("_full") or e["text"], "Drayden", hist)
+    e["imp"] = f"{s['level']}:{'+'.join(s['kinds'])}" if s["level"] else None
 
 
 def norm(s):
@@ -359,8 +398,12 @@ def parse_buffer(text):
         if not m:
             continue
         spk = "Other" if m.group(2).startswith("Other") else m.group(2)
+        tg, imp = m.group(4), None
+        mi = IMP_IN_TAG.search(tg)
+        if mi:
+            tg, imp = tg[:mi.start()], f"{mi.group(1)}:{mi.group(2)}"
         b["entries"].append({
-            "id": m.group(1), "speaker": spk, "stamp": f"{day} {m.group(3)}", "tag": m.group(4),
+            "id": m.group(1), "speaker": spk, "stamp": f"{day} {m.group(3)}", "tag": tg, "imp": imp,
             "state": m.group(5), "text": json.loads(m.group(6)) if m.group(6) else "",
             "anchor": m.group(7), "ptrs": [p for p in m.group(8).split(" ->") if p.strip()],
             "overlap": bool(m.group(9)),
@@ -372,7 +415,7 @@ def render_entry(e):
     st = parse_stamp(e["stamp"])
     t = tlabel(st) if st else "0:00:00 AM"
     who = OTHER if e["speaker"] == "Other" else e["speaker"]
-    s = f"{e['id']} {who} {t} [{e['tag']}]"
+    s = f"{e['id']} {who} {t} [{e['tag']}{' imp:' + e['imp'] if e.get('imp') else ''}]"
     if e["speaker"] == "Iris" and e.get("state"):
         s += " " + e["state"]
     if e["speaker"] != "Other":
@@ -405,6 +448,8 @@ def render(b):
         else:
             focus = "FOCUS (not set)"
         out = [head, stamp, focus]  # stamp: real MST time of this render; save() writes it at once
+        if any(e.get("imp") for e in b["entries"]):
+            out.append(IMP_LEGEND)
         if b.get("tail"):
             out.append("TAIL " + b["tail"])
         out += [render_entry(e) for e in b["entries"]]
@@ -427,9 +472,9 @@ def ledger_row(b, e, reason):
 
 
 def evict_and_cap(b, P):
-    """Evict past 6 entries to the ledger (pointer only), then hold the 2,048 B cap: the oldest
-    entries are cut down to [see anchor] first; the newest exchange (last 2) is never cut below
-    the 280-char rule; only then are more of the oldest evicted."""
+    """Evict past MAX_ENTRIES (20) entries to the ledger (pointer only), then hold the MAX_BYTES (4,800 B) cap: the
+    oldest entries are cut down to [see anchor] first; the newest exchange (last 2) is never cut below the trim
+    rule; only then are more of the oldest evicted."""
     rows = []
     while len(b["entries"]) > MAX_ENTRIES:
         rows.append(ledger_row(b, b["entries"].pop(0), "evicted"))
@@ -454,8 +499,10 @@ def new_entry(b, speaker, stamp, tag, text, anchor, ptrs, state=None, overlap=Fa
     e = {"id": f"E{cid}-{b['seq']:02d}", "speaker": speaker, "stamp": stamp, "tag": tag,
          "state": state if speaker == "Iris" else None, "anchor": anchor,
          "ptrs": ptrs[:MAX_PTRS], "overlap": overlap,
-         "text": "" if speaker == "Other" else trim(redact(text), speaker)}
+         "text": "" if speaker == "Other" else trim(redact(text), speaker), "imp": None}
     b["entries"].append(e)
+    if speaker == "Drayden":
+        set_importance(b, e, redact(text))
     return e
 
 
@@ -606,6 +653,8 @@ def add_incoming(b, text, P, speaker="Drayden", stamp=None, anchor=None, ptrs=No
         last["text"] = trim(redact(full), speaker)
         last["anchor"] = re.sub(r"h=[0-9a-f]{6}", f"h={h6(full)}", last["anchor"])
         last["ptrs"] = clean_ptrs(last["ptrs"] + ptrs)
+        if speaker == "Drayden":
+            set_importance(b, last, redact(full))
         return last
     e = new_entry(b, speaker, stamp, tag, text, anchor, ptrs)
     e["_full"] = text
