@@ -165,11 +165,12 @@ def guard_write(cycle: int, session: str, his_words: str, reply: str, placed_sha
     return st, True
 
 
-def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None, extra: dict | None = None) -> dict:
+def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict | None, extra: dict | None = None, written_at: str | None = None) -> dict:
     """Copy every stored layer from prev, then update this cycle's turn fields.
     Does not rebuild from a fixed field list. Drops playback (a same-cycle flag;
     mark_unconfirmed sets it). Sets chain to the previous packet's sha, or null.
-    Does not change tick or other layers. 2026-12-03 ~10:30 PM MST, Drayden."""
+    Does not change tick or other layers. 2026-12-03 ~10:30 PM MST, Drayden.
+    written_at: optional shared stamp from the close-out (same string as the epicenter packet_at)."""
     st = _carried(prev or {})
     prev_sha = (prev or {}).get("sha")
     st["chain"] = prev_sha if prev_sha else None
@@ -179,7 +180,7 @@ def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict
     thread = thread[-_cfg("api_loop_thread_len"):]
     st["cycle"] = cycle
     st["session"] = session
-    st["written_at"] = _now()
+    st["written_at"] = written_at or _now()
     st["his_last"] = _clip(his_words, _cfg("api_loop_state_user_chars"))
     st["my_last"] = _clip(reply, _cfg("api_loop_state_reply_chars"))
     st["thread"] = thread
