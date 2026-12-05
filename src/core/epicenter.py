@@ -367,7 +367,8 @@ HEAD_RX = re.compile(r"^# EPICENTER \((.*)\)$")
 
 def empty():
     return {"call": "none", "updated": None, "src": "none", "state": "idle", "seq": 0, "cur": "-",
-            "focus": None, "tail": None, "entries": []}
+            "focus": None, "tail": None, "entries": [],
+            "cycle": None, "chain": None, "packet_at": None}
 
 
 def parse_buffer(text):
@@ -383,6 +384,15 @@ def parse_buffer(text):
             b["updated"] = v
         elif k == "seq":
             b["seq"] = int(v)
+        elif k == "cycle":
+            try:
+                b["cycle"] = int(v)
+            except ValueError:
+                b["cycle"] = v
+        elif k == "chain":
+            b["chain"] = None if v in ("", "-") else v
+        elif k == "packet_at":
+            b["packet_at"] = None if v in ("", "-") else v
     day = (parse_stamp(b["updated"] or "") or now()).strftime("%Y-%m-%d")
     for line in lines[1:]:
         if line.startswith("FOCUS "):
@@ -438,13 +448,33 @@ def _write_stamp():
     return _m
 
 
+def _linkage_head(b):
+    """Optional back-pointer fields (cycle, chain=prev packet sha, packet_at=shared stamp). Omitted when unset."""
+    parts = []
+    if b.get("cycle") is not None:
+        parts.append(f"cycle {b['cycle']}")
+    if b.get("chain"):
+        parts.append(f"chain {b['chain']}")
+    if b.get("packet_at"):
+        parts.append(f"packet_at {b['packet_at']}")
+    return (" | " + " | ".join(parts)) if parts else ""
+
+
 def render(b):
-    stamp = _write_stamp().file_stamp("core/epicenter.py", prefix="# ")
+    now_for_stamp = None
+    if b.get("packet_at"):
+        try:
+            body = str(b["packet_at"]).replace(" MST", "").strip()
+            now_for_stamp = datetime.strptime(body, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+        except Exception:  # noqa: BLE001
+            now_for_stamp = None
+    stamp = _write_stamp().file_stamp("core/epicenter.py", prefix="# ", now=now_for_stamp)
 
     def build(nbytes):
         head = (f"# EPICENTER (call {b['call']} | updated {b['updated'] or '-'} | "
                 f"{len(b['entries'])}/{MAX_ENTRIES} entries | {nbytes:,} B | src {b['src']} | "
-                f"state {b['state']} | seq {b['seq']} | cur {b['cur']})")
+                f"state {b['state']} | seq {b['seq']} | cur {b['cur']}"
+                f"{_linkage_head(b)})")
         f = b.get("focus")
         if f:
             focus = "FOCUS " + " | ".join(f"{k}: {f.get(k, '')}" for k, _ in FOCUS_LIMITS)
@@ -604,8 +634,8 @@ def load(P):
         return empty()
 
 
-def save(b, P):
-    b["updated"] = label(now())
+def save(b, P, updated=None):
+    b["updated"] = updated or label(now())
     txt = render(b)
     pic.atomic_write(P["buf"], txt, backup=True)   # temp + fsync + os.replace, one .prev
     return txt
