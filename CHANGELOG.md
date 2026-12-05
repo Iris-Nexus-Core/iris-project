@@ -1,3 +1,11 @@
+## 2026-12-05, about 3:54 AM MST: Read-only epicenter open-read for Grok Bot app call start (Drayden, live call 5ace76f5)
+
+Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No commit, no packet write, no epicenter write. The live call was not closed or re-opened by this change.
+- **Verdict this filled.** The call-start read into context was never built for Grok Bot app calls. The 3:05 / 3:30 AM MST work only rebuilds the epicenter at close-out and links it to the packet. The PC voice_loop path already loads the epicenter through `live_context.py`; that loop is not running on an app call. `epicenter.py open` writes a live buffer and is the wrong command. `epicenter.py read` skips a closed closeout-rebuild. `awareness_core_app_voice.open_call` receives the packet if a turn runs it, but does not print the epicenter, and it is not auto-invoked by the app.
+- **Fix.** New read-only script `core/epicenter_open.py`: prints cycle, chain, packet_at, sha, and linkage, then the current `hot/epicenter.md`; runs `epicenter_closeout.check_linkage` against `carried_state.json`; appends an `open-read` event to `api_loop_state/awareness_core_chat.jsonl`. A mismatch is flagged, never a hard fail. Hook: the first relayed turn of an app call, via a profile sentence (profile not edited here).
+- **Not used.** `jobs/call-start-watcher` `epicenter_open_at_notify` (shipped OFF; runs `epicenter.py open`, which can rewrite the file). No new daemon or watcher.
+- **Backups:** `CHANGELOG.md.bak-2026-12-05-openread`. Revert: restore that backup and remove `core/epicenter_open.py`.
+
 ## 2026-12-05, about 3:30 AM MST: Two-way linkage between the epicenter and the Awareness Core packet (Drayden, live call 7e816537)
 
 Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No real commit was run (a call was live); dry run on a temp copy of the state dir and a temp epicenter. Live packet (cycle 8) and live epicenter.md were not written.
