@@ -45,3 +45,10 @@ was edited.
 - **A9 address.** The apps take any `https://` / `wss://` base URL in settings. No address publishing exists for
   18798; `cortex_tunnel.py` publishes 18797 only, and the sibling recorded the box's Cloudflare tunnel as BLOCKED by
   box egress on 2026-11-27. Until some route exists, neither app can reach the box from outside.
+
+## Update 2026-11-27 about 7:00 PM MST: the PC-hosted host (task IRI-81/82 flip)
+- **A9 answered.** Address publishing now exists, in the other direction: the PC host (`../pc_host.py`, port 8790) is published by a PC quick tunnel and the box pulls from `/pull`. The apps connect to the host's `/ws` (protocol v1, the `/ws` path both apps already use), not to `owned_app_ingest.py`.
+- **A2 still applies** to the host: one `/ws` connection at a time, so no second outbound connection on the same host.
+- **New A10 ticket scope.** The host mints its own page-scope tickets from its own secret on the PC; tickets from `owned_app_ingest.py` are not valid there. The pull ticket is a different scope (derived key) and is only for the box.
+- **New A11 gate.** The host sends `accepting: true` only while the box is pulling and accepting and the PC `GUEST_HERE` file is absent; before that, apps see standby (`reason` text) and keep devices closed. No call-open message yet (A7 unchanged).
+- Files edited by the flip (backups `*.backup-2026-11-27-18xx-pre-pc-hosted`): `browser_ingest.py` (ticket scope, `gate` and `pull_handler` hooks, source `pc_hosted_pull`). New: `pc_host.py`, `pc_hosted_pull.py`, `cortex_seal.py`. Nothing under `owned-apps/` code was edited.

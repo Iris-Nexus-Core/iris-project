@@ -61,6 +61,10 @@ PAGE_BUDGET = 13000     # each offset/limit page stays under this rendered size
 CALL_START_FILES = [BASE / n for n in ("Iris_Core_Identity_v1.md", "HOLISM_PRINCIPLE.md", "IDENTITY_CORE.md", "GUARDRAILS.md", "BELIEF_LAYER.md",
                                        "BEHAVIORAL_LAYER.md", "Values_Learned_from_Drayden.md", "AI_User_Profile.md",
                                        "AI_Learned_Facts.md", "MEMORY_BOOTSTRAP.md")]
+# Load-in redesign (2026-11-28 10:20 PM MST, call 77659293): the session timeline pages and the 10-exchange epicenter
+# are call-start Reads too; each must fit one Read.
+CALL_START_FILES += [BASE / "hot" / "timeline" / f"page_{i}.md" for i in range(1, 6)] + [BASE / "hot" / "epicenter.md"]
+TIMELINE_VIEW = "timeline/page_1"
 DIGEST_MIN, DIGEST_MAX = 1024, 16384
 OLD_VIEW = "hot_window_start.txt"
 NEW_VIEW = "near_field_digest.txt"
@@ -182,7 +186,8 @@ def check_hot_start(path, r):
     if OLD_VIEW in action:
         r.fail("H2", f"HOT_START start_view points at the old view ({OLD_VIEW}) instead of {NEW_VIEW}: "
                      f"'{action}'. This is the exact pointer fault found on 2026-11-17.")
-    elif NEW_VIEW not in action and "rolling_summary.md" not in action:  # rolling layers since 2026-11-27 (call e478032b)
+    elif NEW_VIEW not in action and "rolling_summary.md" not in action and TIMELINE_VIEW not in action:
+        # rolling layers since 2026-11-27 (call e478032b); session timeline pages since 2026-11-28 (call 77659293)
         r.fail("H2", f"HOT_START start_view does not name {NEW_VIEW} as the call-start read: '{action}'.")
     stale = [x for x in PC_START_PATHS if x in action]
     if stale:

@@ -33,14 +33,26 @@ if not str(DIR).startswith(str(LIVE / "dryrun-app-boundary")) and "dryrun-app-bo
     if not str(DIR).startswith("/workspace/iris/jobs/voice-ownership/"):
         sys.exit(f"refusing to run: unexpected API_LOOP_DIR {DIR}")
 
+# 2026-12-05: the close commit rebuilds the epicenter. Point every epicenter write path at the dry-run dir BEFORE
+# any import, so this test can never write the live hot/epicenter.md, its .prev, or the live ledger.
+(DIR / "epicenter").mkdir(parents=True, exist_ok=True)
+os.environ["EPICENTER_PATH"] = str(DIR / "epicenter" / "epicenter.md")
+os.environ["EPICENTER_LEDGER"] = str(DIR / "epicenter" / "epicenter_ledger.jsonl")
+os.environ["EPICENTER_CLOSED"] = str(DIR / "epicenter" / "last_call_closed.json")
+
 # Safe to import: api_loop.DIR is taken from env at import.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, "/workspace/iris/core")
 from context_packager import api_loop as AL  # noqa: E402
 from context_packager import awareness_core_chat as ACC  # noqa: E402
 from context_packager import awareness_core_app_voice as AV  # noqa: E402
 
 if Path(AL.DIR).resolve() == LIVE:
     sys.exit("refusing: api_loop.DIR resolved to the live state dir after import")
+import epicenter as _EP  # noqa: E402
+_LIVE_EPI = Path("/workspace/iris/ai-memory/hot/epicenter.md").resolve()
+if Path(_EP.paths()["buf"]).resolve() == _LIVE_EPI or not str(Path(_EP.paths()["buf"]).resolve()).startswith(str(DIR)):
+    sys.exit("refusing: epicenter path is not inside the dry-run dir (would write the live epicenter)")
 
 FAILS = []
 

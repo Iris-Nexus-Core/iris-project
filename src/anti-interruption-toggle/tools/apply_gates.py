@@ -1,4 +1,8 @@
 """Applies the anti-interruption scaffold gates. Each edit is an exact, single-occurrence insert."""
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 from pathlib import Path
 
 def edit(path, pairs):
@@ -57,7 +61,7 @@ edit("/workspace/voice-agent/src/voice_agent/triage/queue.py", [
 ])
 
 # 2. pinned layer
-edit("/workspace/iris/jobs/base-agent/pinned_layer.py", [
+edit(f"{PROJECT_ROOT}/jobs/base-agent/pinned_layer.py", [
  ("from zoneinfo import ZoneInfo\n", "from zoneinfo import ZoneInfo\n" + LOCAL_IMPORT),
  ("""    a = build_parser().parse_args(argv)
     return {"candidates": cmd_candidates,""",
@@ -69,7 +73,7 @@ edit("/workspace/iris/jobs/base-agent/pinned_layer.py", [
 ])
 
 # 3. interruption pass
-edit("/workspace/iris/jobs/base-agent/interruption_pass.py", [
+edit(f"{PROJECT_ROOT}/jobs/base-agent/interruption_pass.py", [
  ("from zoneinfo import ZoneInfo\n", "from zoneinfo import ZoneInfo\n" + LOCAL_IMPORT),
  ("""    args = ap.parse_args(argv)
     if args.cmd == "record":""",
@@ -81,8 +85,8 @@ edit("/workspace/iris/jobs/base-agent/interruption_pass.py", [
 ])
 
 # 4/5. stall rule (box copy and the PC-staged copy)
-for path in ("/workspace/iris/jobs/base-agent/stall_rule.py",
-             "/workspace/iris/jobs/base-agent/staged-stall-rule/stall_rule.py"):
+for path in (f"{PROJECT_ROOT}/jobs/base-agent/stall_rule.py",
+             f"{PROJECT_ROOT}/jobs/base-agent/staged-stall-rule/stall_rule.py"):
     edit(path, [
      ("from typing import Any, Callable, Iterable\n", "from typing import Any, Callable, Iterable\n" + LOCAL_IMPORT),
      ("""    if events is None:
@@ -113,7 +117,7 @@ for path in ("/workspace/iris/jobs/base-agent/stall_rule.py",
     ])
 
 # 6. PC watcher (staged copy only)
-edit("/workspace/iris/jobs/base-agent/staged-stall-rule/stall_watch_pc.py", [
+edit(f"{PROJECT_ROOT}/jobs/base-agent/staged-stall-rule/stall_watch_pc.py", [
  ("import stall_rule as sr  # noqa: E402\n", "import stall_rule as sr  # noqa: E402\nimport scaffold_toggle  # noqa: E402\n"),
  ("""    a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)""",
@@ -166,8 +170,8 @@ def scaffold_enabled():
 ])
 
 # 8/9. base conduct (beta and the pilot copy). No product name strings here.
-for path in ("/workspace/iris/jobs/base-agent-beta/base_agent_beta/conduct.py",
-             "/workspace/iris/jobs/pilot-agent/base/base_agent_beta/conduct.py"):
+for path in (f"{PROJECT_ROOT}/branches/base-agent-beta/base_agent_beta/conduct.py",
+             f"{PROJECT_ROOT}/branches/pilot-agent/base/base_agent_beta/conduct.py"):
     edit(path, [
      ("from .logs import ChainLog\n", "from . import scaffold_toggle\nfrom .logs import ChainLog\n"),
      ('''        """Only the allowed priorities, and only at a natural seam."""
@@ -216,14 +220,14 @@ for path in ("/workspace/iris/jobs/base-agent-beta/base_agent_beta/conduct.py",
     ])
 
 # 10. integration hold (I1 gated; I2 repair lock kept with the cut-off/restate rule)
-edit("/workspace/iris/jobs/iris-integration/iris_integration/hold.py", [
+edit(f"{PROJECT_ROOT}/jobs/iris-integration/iris_integration/hold.py", [
  ("from ._base import base_conduct\n", "from ._base import base_conduct\nfrom base_agent_beta import scaffold_toggle\n"),
  ('''        elif self.recent_user and setup_incomplete(self.recent_user[-1]):''',
   '''        elif scaffold_toggle.enabled() and self.recent_user and setup_incomplete(self.recent_user[-1]):'''),
 ])
 
 # 11. integration stall (arrival window); statement() is gated through the base StallRule
-edit("/workspace/iris/jobs/iris-integration/iris_integration/stall.py", [
+edit(f"{PROJECT_ROOT}/jobs/iris-integration/iris_integration/stall.py", [
  ("from ._base import base_conduct\n", "from ._base import base_conduct\nfrom base_agent_beta import scaffold_toggle\n"),
  ('''        """One window per job per state. Refuses without an estimate and a basis."""
 ''', '''        """One window per job per state. Refuses without an estimate and a basis."""

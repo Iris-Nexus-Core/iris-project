@@ -1,0 +1,10 @@
+{
+  "_comment": "Master switch for the cognitive-architecture memory module (jobs/cognitive-arch/): Finding 1 ACT-R base-level activation as the method that computes memory weights, Finding 3 spreading activation (formal recall trigger), Finding 7 prediction error as the summary-keeping signal. A finding is active only when 'enabled' AND its own flag are true. Env override for the master: COGNITIVE_ARCH_ENABLED=1|0. Approved for build by Drayden, voice call 8d6121ae, 2026-11-24 about 10:00 PM MST. Even when ON, nothing is wired in: memory_weight.py, closeout.py and the live voice loop are unchanged; ON only lets the adapter's live-facing commands run. See /workspace/iris/jobs/cognitive-arch/README.md.",
+  "cognitive_arch": {
+    "enabled": false,
+    "base_level_activation": false,
+    "spreading_activation": false,
+    "prediction_error": false
+  },
+  "_set_off": "Shipped OFF 2026-11-24 (build of call 8d6121ae). Turning it on is Drayden's decision."
+}

@@ -24,6 +24,11 @@
       "recognizer_port": 18800,
       "owner": "pc_hosted_pull.py (box) pulling from pc_host.py (PC)",
       "state": "live, sole source (browser capture page on the PC)"
+    },
+    "pc_hosted_pull_speaker": {
+      "recognizer_port": 18801,
+      "owner": "pc_hosted_pull.py IRIS_PULL_PROFILE=speaker (box) pulling from pc_host.py :8791 (PC) fed by IrisCapture loopback",
+      "state": "live, parallel speaker=iris feed; never the active source; words -> /dev/shm/iris-audio/words_iris.jsonl"
     }
   },
   "browser_capture": {
@@ -46,5 +51,12 @@
     "min_accept_interval_seconds": 1.0
   },
   "_pc_hosted_pull": "Added 2026-11-27 about 6:55 PM MST (Drayden, call 7af6abd8, option 3): the PC hosts the capture page and ingest (pc_host.py on 127.0.0.1:8790 behind a PC quick tunnel) and the box DIALS OUT and pulls (pc_hosted_pull.py). OFF: enabled false, route_to_recognizer false, active_source stays pc_pipe. Address and pull ticket arrive sealed over ntfy (cortex_seal.py).",
-  "_sole_source": "2026-11-27 ~7:05 PM MST: Drayden approved (call 7af6abd8, 7:01 PM). pc_hosted_pull is the ONLY source. Recognizer reads fan port 18800 and writes the canonical /dev/shm/iris-audio/words.jsonl. Rollback: see ai-memory/topics/Audio_Cortex_Browser_Capture.md section 12."
+  "_sole_source": "2026-11-27 ~7:05 PM MST: Drayden approved (call 7af6abd8, 7:01 PM). pc_hosted_pull is the ONLY source. Recognizer reads fan port 18800 and writes the canonical /dev/shm/iris-audio/words.jsonl. Rollback: see ai-memory/topics/Audio_Cortex_Browser_Capture.md section 12.",
+  "pc_hosted_pull_speaker": {
+    "enabled": true,
+    "route_to_recognizer": true,
+    "fanout_port": 18801,
+    "speaker": "iris"
+  },
+  "_speaker": "2026-11-27 ~8:50 PM MST (Drayden, call e478032b): parallel speaker feed (Iris's own voice from the PC's default output via IrisCapture loopback). Separate host :8791, tunnel, fan port 18801, recognizer -> words_iris.jsonl. Not mixed into words.jsonl."
 }

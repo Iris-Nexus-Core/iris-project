@@ -372,6 +372,85 @@ class TestWatchdog(unittest.TestCase):
         r = fx.tick(T0 + 30)
         self.assertFalse(any(p.get("cmd") == "start" for p in fx.sent))
 
+class TestCallNoticesAreNotLive(unittest.TestCase):
+    """IRI-91 (2026-11-28): system notices, inbound notices and call-end records must not count as a live call."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fx = Fixture(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _capture(self, at, **kw):
+        rec = {"type": "item", "time": w.iso(at), "captured_at": w.iso(at),
+               "source": "search-index.db messages (in_main_chat=0)", "speaker": "agent -> voice call (reply on the relay's thread)",
+               "role": "assistant", "kind": "reply"}
+        rec.update(kw)
+        day = self.fx.capture / "day-2026-11-27.jsonl"
+        with day.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    def _search_index(self, rows):
+        import sqlite3
+        path = Path(self.tmp.name) / "search-index.db"
+        path.unlink(missing_ok=True)
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, agent_id TEXT, entry_id TEXT, role TEXT, "
+                    "timestamp_ms INTEGER, body TEXT, seq INTEGER, in_main_chat INTEGER)")
+        for i, (eid, role, at, body) in enumerate(rows):
+            con.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,0)", (i, "a", eid, role, int(at * 1000), body, i))
+        con.commit()
+        con.close()
+        self.fx.cfg["search_index"] = str(path)
+
+    def test_background_task_notice_in_live_capture_is_not_live(self):
+        self._capture(T0 - 10, entry_id="notice-254d9f0f-7e31-4f1f-9a8e-a4f6bf36f6d2", thread="notice-254d9f0f",
+                      text="A background task was stopped after 50 minutes so it would not hang.")
+        r = w.detect_live_call(self.fx.cfg, T0)
+        self.assertFalse(r["live"], r)
+        self.assertEqual(r["evidence"], [])
+
+    def test_inbound_notice_is_not_live(self):
+        self._capture(T0 - 10, entry_id="inbound-77", kind="inbound", role="user", text="[inbound] new email")
+        self._capture(T0 - 8, entry_id="t900s1", kind="reply", text="[inbound] something arrived")
+        self.assertFalse(w.detect_live_call(self.fx.cfg, T0)["live"])
+
+    def test_call_end_record_is_not_live_and_ends_a_live_call(self):
+        self.fx.set_live_relay(T0 - 60)
+        self.assertTrue(w.detect_live_call(self.fx.cfg, T0)["live"])
+        self._capture(T0 - 20, entry_id="t2823u", kind="end", role="user", text="call ended")
+        r = w.detect_live_call(self.fx.cfg, T0)
+        self.assertFalse(r["live"], r)
+        self.assertEqual(r["hangup"]["source"], "capture-end")
+        # a newer real relay (a new call) is live again
+        self.fx.set_live_relay(T0 - 5, entry="t2824u")
+        self.assertTrue(w.detect_live_call(self.fx.cfg, T0)["live"])
+
+    def test_real_relay_still_live(self):
+        self.fx.set_live_relay(T0 - 10)
+        r = w.detect_live_call(self.fx.cfg, T0)
+        self.assertTrue(r["live"])
+        self.assertEqual(r["evidence"][0]["source"], "live-capture")
+
+    def test_search_index_notice_is_not_live_but_real_message_is(self):
+        self._search_index([("notice-aaaa1111-2222", "assistant", T0 - 5, "A background task was stopped after 50 minutes so it would not hang.")])
+        self.assertFalse(w.detect_live_call(self.fx.cfg, T0)["live"])
+        self._search_index([("notice-aaaa1111-2222", "assistant", T0 - 5, "A background task was stopped after 50 minutes so it would not hang."),
+                            ("t2850u", "user", T0 - 30, "What the user said on the call: hello")])
+        r = w.detect_live_call(self.fx.cfg, T0)
+        self.assertTrue(r["live"])
+        self.assertIn("t2850u", r["evidence"][0]["detail"])
+
+    def test_notice_does_not_open_active_mode_in_tick(self):
+        fx = self.fx
+        self._capture(T0 - 5, entry_id="notice-254d9f0f", text="A background task was stopped after 50 minutes so it would not hang.")
+        fx.set_status(connected=False, packets=10, written=T0 - 5, now=T0)
+        r = fx.tick(T0 + 70)
+        self.assertFalse(r["call"]["live"])
+        self.assertFalse(fx.status_doc()["active_red"])
+
+
 class TestOutageDiagnosis(unittest.TestCase):
 
     def test_never_claims_pc_offline(self):

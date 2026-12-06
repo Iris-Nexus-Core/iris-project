@@ -116,8 +116,20 @@ def render(at=None):
     return text, scored
 
 
+def _write_stamp():
+    """core/write_stamp.py, found next to this script's tree (stamps: real MST time at write, never backdated)."""
+    import importlib.util as _u
+    for _d in Path(__file__).resolve().parents:
+        _f = _d / "core" / "write_stamp.py"
+        if _f.is_file():
+            _s = _u.spec_from_file_location("iris_write_stamp", _f); _m = _u.module_from_spec(_s); _s.loader.exec_module(_m)
+            return _m
+    raise ImportError("core/write_stamp.py not found")
+
+
 def write_focus(at=None):
     text, scored = render(at)
+    text = _write_stamp().set_file_stamp(text, "jobs/continuity/memory_weight.py write_focus", prefix="# ")
     n = cc.safe_write(cc.FOCUS, text, FOCUS_CAP)
     return n, scored
 

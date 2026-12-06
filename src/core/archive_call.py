@@ -21,9 +21,6 @@ End-of-call / periodic flow (3 steps):
   Summary:      python3 /workspace/iris/core/archive_call.py summary call-2026-11-13-01.txt < summary.txt
   Template:     python3 /workspace/iris/core/archive_call.py template
   Status:       python3 /workspace/iris/core/archive_call.py status
-  Warm:         python3 /workspace/iris/core/archive_call.py warm call-2026-11-13-01.txt warm_note.txt
-                (end-of-call step after summary: post-interaction memory capture into ai-memory/warm/;
-                 verifies the archived copy's hash, then runs post_interaction_capture.capture)
   Observe:      python3 /workspace/iris/core/archive_call.py observe call-2026-11-13-01.txt [--sidecar f.turns.jsonl]
                 (end-of-call step: observable-layer interaction record into ai-memory/observable/,
                  built read-only from the hash-verified archived copy; see observable_log.py)
@@ -323,22 +320,6 @@ def close_flag_cmd(name, call_id, ended=None):
     return 0
 
 
-def warm(name, src, turns, surface):
-    """End-of-call trigger for the post-interaction capture (warm/README.md)."""
-    note = (Path(src).read_text(encoding="utf-8") if src and src != "-" else sys.stdin.read())
-    r = secured_entry(name)
-    if not r:
-        raise SystemExit(f"REFUSED: {name} is not secured in the archive yet. Run sync/secure first.")
-    if not SUMMARIES.exists() or f"## {name} |" not in SUMMARIES.read_text(encoding="utf-8"):
-        print(f"NOTE: no SUMMARIES.md block for {name} yet; the warm note is captured anyway.")
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import post_interaction_capture as pic
-    row = pic.capture(pic.DEFAULT_WARM, ROOT / r["filename"], name, surface, note, turns)
-    print(f"WARM captured {name}: {row['turns']} turns, notes kept {row['notes_kept']}, "
-          f"rolled off {row['notes_rolled_off']} -> {pic.DEFAULT_WARM}")
-    return 0
-
-
 def observe(name, sidecar, surface):
     """End-of-call trigger for the observable-layer log (observable/README.md)."""
     r = secured_entry(name)
@@ -529,9 +510,6 @@ def main():
     s.add_argument("name"); s.add_argument("file", nargs="?", default="-")
     s = sub.add_parser("import-external", help="return path: secure a transcript from another context (append-only, hashed)")
     s.add_argument("file"); s.add_argument("--source", required=True, help="label, e.g. irisCall-apple")
-    s = sub.add_parser("warm", help="end-of-call post-interaction memory capture (Iris's short note, file or stdin)")
-    s.add_argument("name"); s.add_argument("file", nargs="?", default="-")
-    s.add_argument("--turns", type=int, default=6); s.add_argument("--surface", default="voice-pc")
     s = sub.add_parser("observe", help="end-of-call observable-layer interaction record (read-only backfill)")
     s.add_argument("name"); s.add_argument("--sidecar"); s.add_argument("--surface", default="voice-pc")
     sub.add_parser("template"); sub.add_parser("status"); sub.add_parser("guard-export")
@@ -553,8 +531,6 @@ def main():
         return summary(a.name, a.file)
     if a.cmd == "import-external":
         return import_external(a.file, a.source)
-    if a.cmd == "warm":
-        return warm(a.name, a.file, a.turns, a.surface)
     if a.cmd == "observe":
         return observe(a.name, a.sidecar, a.surface)
     if a.cmd == "guard-export":

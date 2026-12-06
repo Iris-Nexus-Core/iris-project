@@ -11,14 +11,19 @@ import tempfile
 import textwrap
 import unittest
 
-JOBS = "/workspace/iris/jobs"
+from pathlib import Path
+import importlib.util as _ilu  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+JOBS = str(PROJECT_ROOT / "jobs")
 PATHS = {
     "voice": "/workspace/voice-agent/src",
     "base_agent": f"{JOBS}/base-agent",
     "staged": f"{JOBS}/base-agent/staged-stall-rule",
     "silence": "/workspace/silence-threshold/src",
-    "beta": f"{JOBS}/base-agent-beta",
-    "pilot_base": f"{JOBS}/pilot-agent/base",
+    "beta": str(PROJECT_ROOT / "branches" / "base-agent-beta"),
+    "pilot_base": str(PROJECT_ROOT / "branches" / "pilot-agent" / "base"),
     "integration": f"{JOBS}/iris-integration",
 }
 

@@ -27,7 +27,8 @@ changing the transport name (config key api_loop_transport) and implementing Xai
 which is a separate, approved step. This module never calls the network.
 
 Files (env API_LOOP_DIR overrides the directory, used for dry runs):
-  api_loop_state/carried_state.json   the snapshot (rewritten every cycle, atomically)
+  api_loop_state/awareness_chain.json the snapshot (rewritten every cycle, atomically;
+                                     legacy name carried_state.json is still read if the new file is missing)
   api_loop_state/session.json         this session's earlier turns (reset when the session id changes)
   api_loop_state/carried_note.md      OPTIONAL hand-set note; included in the next request if present (never deleted here)
   api_loop_state/requests.jsonl       log: request (full messages), reply, state_written, error
@@ -45,6 +46,8 @@ ROOT = Path("/workspace/iris")
 CONFIG = VO / "launcher" / "config.json"
 CALL_STATE = VO / "launcher" / "call_state.json"
 DIR = Path(os.environ.get("API_LOOP_DIR", VO / "api_loop_state"))
+STATE_FILE = DIR / "awareness_chain.json"
+LEGACY_STATE_FILE = DIR / "carried_state.json"
 
 DEFAULTS = {"api_loop_transport": "grokbot_window", "api_loop_history_turns": 4,
             "api_loop_hist_user_chars": 400, "api_loop_hist_reply_chars": 600,
@@ -70,6 +73,11 @@ def _sha(obj) -> str:
 def _clip(t: str, n: int) -> str:
     t = " ".join((t or "").split())
     return t if len(t) <= n else t[: max(0, n - 1)].rstrip() + "…"
+
+
+def _plain(t: str) -> str:
+    """Whitespace-normalized, no character cap. Used for Drayden's stored words (2026-12-05 uncap, call f9cb641a)."""
+    return " ".join((t or "").split())
 
 
 def _read(p: Path, default):
@@ -113,7 +121,13 @@ def _state_body(st: dict) -> dict:
 
 
 def read_state() -> dict | None:
-    st = _read(DIR / "carried_state.json", None)
+    # 2026-12-05 rename: awareness_chain.json is the live packet file.
+    # Fall back to carried_state.json if the new name is missing so
+    # guard_write cannot treat a mid-cutover state as "no packet" and
+    # start a new chain from nothing.
+    st = _read(STATE_FILE, None)
+    if not isinstance(st, dict):
+        st = _read(LEGACY_STATE_FILE, None)
     if not isinstance(st, dict):
         return None
     st["_edited_since_write"] = st.get("sha") != _sha(_state_body(st))
@@ -141,7 +155,7 @@ def placed_sha_of(st: dict | None) -> str | None:
 
 
 def guard_write(cycle: int, session: str, his_words: str, reply: str, placed_sha: str | None):
-    """2026-12-03 ~3:59 PM MST, Drayden, voice call. Re-read carried_state.json. Write the next snapshot
+    """2026-12-03 ~3:59 PM MST, Drayden, voice call. Re-read the packet file (awareness_chain.json, with legacy fallback). Write the next snapshot
     only if its body checksum still equals the checksum of the packet actually placed in this request.
     File missing: keep today's first-cycle write from nothing (do not refuse). Checksum mismatch: do not
     write; leave the packet file untouched. Logs checksums and the reason. Does not call awareness_core_chat.
@@ -176,18 +190,18 @@ def write_state(cycle: int, session: str, his_words: str, reply: str, prev: dict
     st["chain"] = prev_sha if prev_sha else None
     st.pop("playback", None)
     thread = list(st.get("thread") or [])
-    thread.append(f"c{cycle}: he: {_clip(his_words, 90)} | me: {_clip(reply, 110)}")
+    thread.append(f"c{cycle}: he: {_plain(his_words)} | me: {_clip(reply, 110)}")
     thread = thread[-_cfg("api_loop_thread_len"):]
     st["cycle"] = cycle
     st["session"] = session
     st["written_at"] = written_at or _now()
-    st["his_last"] = _clip(his_words, _cfg("api_loop_state_user_chars"))
+    st["his_last"] = _plain(his_words)
     st["my_last"] = _clip(reply, _cfg("api_loop_state_reply_chars"))
     st["thread"] = thread
     if extra:   # 2026-12-05 (call 7e816537): optional layers supplied by the close-out (recent_raw); None = unchanged
         st.update(extra)
     st["sha"] = _sha(_state_body(st))
-    _write(DIR / "carried_state.json", st)
+    _write(STATE_FILE, st)
     return st
 
 
@@ -262,7 +276,7 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
           defer_write: bool = False) -> dict:
     """Run one cycle. Returns {ok, reply, cycle, rendered, meta, response, error, words}. Never pastes unless the transport does.
     defer_write (2026-12-03 ~5:45 PM MST, Drayden, voice call; used only by voice_loop): do everything up to and including the
-    model reply, but do NOT write carried_state.json or session.json. The caller speaks/holds the reply and then calls
+    model reply, but do NOT write awareness_chain.json or session.json. The caller speaks/holds the reply and then calls
     commit_cycle(res, text) with the text that will actually be spoken. Default False = unchanged behaviour."""
     words = user_text if raw else clean_words(user_text)
     if transport is None:
@@ -325,10 +339,10 @@ def cycle(user_text: str, transport=None, session: str | None = None, raw: bool 
 
 
 def _after_write(st: dict, meta: dict, words: str, reply: str) -> None:
-    """session.json turn + log + (off) 60 Hz hook. Runs only after carried_state.json was actually written."""
+    """session.json turn + log + (off) 60 Hz hook. Runs only after awareness_chain.json was actually written."""
     sess = _read(DIR / "session.json", {})
     turns = sess.get("turns", []) if sess.get("session") == meta["session"] else []
-    turns.append({"user": _clip(words, _cfg("api_loop_hist_user_chars")), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
+    turns.append({"user": _plain(words), "reply": _clip(reply, _cfg("api_loop_hist_reply_chars"))})
     _write(DIR / "session.json", {"session": meta["session"], "turns": turns[-_cfg("api_loop_history_turns"):]})
     _log("state_written_chars", cycle=meta["cycle"], session=meta["session"], sha=st["sha"], chars=len(render_state(st)))
     try:
@@ -402,7 +416,7 @@ def mark_unconfirmed(res: dict, reason: str) -> dict:
         th[-1] += " [playback unconfirmed]"
     new["thread"] = th
     new["sha"] = _sha(_state_body(new))
-    _write(DIR / "carried_state.json", new)
+    _write(STATE_FILE, new)
     sess = _read(DIR / "session.json", {})
     turns = sess.get("turns", []) if sess.get("session") == new.get("session") else []
     if turns:

@@ -12,7 +12,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "selfheal.py"
-LEGACY = Path("/workspace/iris/jobs/base-agent/self_heal_log.py")
+import importlib.util as _ilu  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
+LEGACY = PROJECT_ROOT / "jobs" / "base-agent" / "self_heal_log.py"
 
 
 class LoopTests(unittest.TestCase):

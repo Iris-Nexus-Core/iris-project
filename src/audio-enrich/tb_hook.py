@@ -57,7 +57,7 @@ def audio_section(blk, now, max_age=2.0):
     try:
         b = json.loads((SHM / "beats.json").read_text())
     except (OSError, ValueError):
-        return {"state": "no receiver"}
+        return {"state": "no beats source (PC feature stream retired 2026-11-27; the browser page sends PCM only)"}
     if blk.get("guest_here") is True or b.get("paused"):
         return {"state": "paused (Guest's here)"}
     if now - float(b.get("written") or 0) > max_age:

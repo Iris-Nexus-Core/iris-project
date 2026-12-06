@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""In-call search and the two-hour hot window for captured conversation.
+"""In-call search and the size-capped presence window for captured conversation.
 
 This does not change IrisCall or Grok Bot. It only reads the capture
 logs in this folder (logs\\call-YYYY-MM-DD-NN.txt) and writes context
 files under context\\.
 
 Hot window:
-  At the start of each call, the last two hours of captured conversation
-  (your words and Drayden's), by wall-clock timestamp, across however
-  many numbered logs that spans. Empty time between calls counts toward
-  the two hours. Anything older is cold archive.
+  At the start of each call, the most recent captured conversation
+  (your words and Drayden's), up to about 100 KB of spoken text.
+  This is a size cap, not a clock: there is no wall-time window.
+  Older spoken text stays on disk. A thin index of that older material
+  is included so it can be found; the text itself is reached by search
+  or lookup.
 
 In-call search:
   Search the live capture log by keyword or phrase, and return a window
   of turns around each match (what led to it and what came after), not
-  a single line. Cold archive is searched only when asked for explicitly
-  (--archive or the lookup command).
+  a single line. Spoken text outside the size-capped window is searched
+  only when asked for explicitly (--archive or the lookup command).
 
 Usage:
   python call_context.py hot
@@ -35,7 +37,7 @@ LOG_DIR = APP_DIR / "logs"
 CONTEXT_DIR = APP_DIR / "context"
 HOT_PATH = CONTEXT_DIR / "hot_window.txt"
 SEARCH_PATH = CONTEXT_DIR / "last_search.txt"
-HOT_HOURS = 2.0
+HOT_MAX_BYTES = 100 * 1024  # about 100 KB of most recent spoken text
 # Surrounding turns for a search hit: what led to it and what came after.
 TURNS_BEFORE = 8
 TURNS_AFTER = 8
@@ -164,15 +166,73 @@ def current_turns():
     return parse_log(p)
 
 
-def hot_turns(at=None, hours=HOT_HOURS):
-    """Turns whose timestamps fall in the last `hours` of wall-clock time.
+def _turn_line(t):
+    return f"{format_stamp(t['stamp'])}  {t['speaker']}: {t['text']}"
 
-    Gaps between calls are part of that window; we do not add extra
-    talk-time to make up for them.
+
+def _turn_bytes(t):
+    return len((_turn_line(t) + "\n").encode("utf-8"))
+
+
+def hot_turns(max_bytes=None):
+    """Most recent turns whose rendered text fits in about 100 KB.
+
+    Walks backward from the newest turn. A turn is kept in full or not at
+    all. There is no clock and no wall-time window. The newest turn is
+    always kept, even if it alone exceeds the cap. Older turns stay on
+    disk and are reached by search or lookup.
     """
-    at = at or now()
-    cutoff = at - timedelta(hours=hours)
-    return [t for t in all_turns() if t["stamp"] >= cutoff]
+    if max_bytes is None:
+        max_bytes = HOT_MAX_BYTES
+    turns = all_turns()
+    if not turns:
+        return []
+    selected = []
+    used = 0
+    for t in reversed(turns):
+        n = _turn_bytes(t)
+        if selected and used + n > max_bytes:
+            break
+        selected.append(t)
+        used += n
+    selected.reverse()
+    return selected
+
+
+def _thin_index(window_turns):
+    """Short index of spoken logs that are not fully in the window."""
+    in_window = {(t["logfile"], t["lineno"]) for t in window_turns}
+    by_file = {}
+    for t in all_turns():
+        by_file.setdefault(t["logfile"], []).append(t)
+    lines = [
+        "# Thin index: older spoken text on disk, not loaded above.",
+        "# Search or look it up to read it. This list is only a map.",
+    ]
+    older = False
+    for p in list_log_files():
+        fturns = by_file.get(p.name, [])
+        if not fturns:
+            continue
+        out = [t for t in fturns if (t["logfile"], t["lineno"]) not in in_window]
+        if not out:
+            continue
+        older = True
+        first, last = out[0]["stamp"], out[-1]["stamp"]
+        nbytes = sum(_turn_bytes(t) for t in out)
+        lines.append(
+            f"# {p.name}: {len(out)} turns not in this window "
+            f"({nbytes} bytes), {format_short(first)} through {format_short(last)}"
+        )
+    if not older:
+        return [
+            "# All current spoken logs fit in this window.",
+            "# Anything later that no longer fits will be listed here "
+            "and left on disk to search.",
+            "",
+        ]
+    lines.append("")
+    return lines
 
 
 def render_turns(turns, include_source=False):
@@ -186,10 +246,12 @@ def render_turns(turns, include_source=False):
     return "\n".join(lines)
 
 
-def build_hot_window_text(at=None, hours=HOT_HOURS):
-    at = at or now()
-    cutoff = at - timedelta(hours=hours)
-    turns = hot_turns(at=at, hours=hours)
+def build_hot_window_text(max_bytes=None):
+    if max_bytes is None:
+        max_bytes = HOT_MAX_BYTES
+    at = now()
+    turns = hot_turns(max_bytes=max_bytes)
+    used = sum(_turn_bytes(t) for t in turns)
     sources = []
     seen = set()
     for t in turns:
@@ -197,25 +259,27 @@ def build_hot_window_text(at=None, hours=HOT_HOURS):
             seen.add(t["logfile"])
             sources.append(t["logfile"])
     header = [
-        "# Hot window - captured conversation from the last two hours",
-        f"# Window: {format_short(cutoff)} through {format_short(at)}",
-        "# This is wall-clock time. Empty time between calls counts toward",
-        "# these two hours. Anything older is cold archive, reached only",
-        "# by an explicit lookup.",
-        f"# Sources: {', '.join(sources) if sources else '(none)'}",
+        "# Hot window - most recent captured conversation, size cap, no clock",
+        f"# Built: {format_short(at)}",
+        f"# Cap: {max_bytes} bytes (about 100 KB) of most recent spoken text.",
+        "# This is not a wall-time window. Older spoken text stays on disk,",
+        "# reached by search or lookup, and is listed in the thin index below.",
+        f"# Sources in this window: {', '.join(sources) if sources else '(none)'}",
         f"# Turns: {len(turns)}",
+        f"# Bytes: {used} of {max_bytes}",
         "# Speakers: You is Drayden, Bot (or Them) is the other side of the call.",
         "# Use this block as context before anything else in the call.",
         "",
     ]
     if not turns:
-        header.append(
-            "# No captured conversation falls inside this two-hour window."
-        )
+        header.append("# No captured conversation is available yet.")
         header.append("")
+        header.extend(_thin_index(turns))
         return "\n".join(header)
     body = render_turns(turns, include_source=len(sources) > 1)
-    return "\n".join(header) + body + "\n"
+    index = "\n".join(_thin_index(turns))
+    return "\n".join(header) + body + "\n\n" + index
+
 
 
 def _atomic_write(path: Path, text: str):
@@ -226,9 +290,9 @@ def _atomic_write(path: Path, text: str):
     return path
 
 
-def write_hot_window(at=None, hours=HOT_HOURS, path=None):
+def write_hot_window(max_bytes=None, path=None):
     path = Path(path) if path else HOT_PATH
-    text = build_hot_window_text(at=at, hours=hours)
+    text = build_hot_window_text(max_bytes=max_bytes)
     _atomic_write(path, text)
     return path, text
 
@@ -265,7 +329,6 @@ def _merge_windows(windows):
         else:
             merged.append([start, end, list(hits)])
     return [(a, b, c) for a, b, c in merged]
-
 
 
 def _expand_to_exchange(turns, start, end, hit_index, max_extra=10):
@@ -359,9 +422,9 @@ def build_search_text(query, current_only=True, archive=False):
         log = current_log_path()
         scope = f"the live capture log ({log.name if log else 'none'})"
     else:
-        # Default explicit non-archive cross-call: hot window only
+        # Default explicit non-archive cross-call: size-capped window only
         turns = hot_turns()
-        scope = "the last two hours of captured conversation (hot window)"
+        scope = "the size-capped presence window (most recent spoken text, about 100 KB)"
 
     header_bits = [
         f"# In-call search for: {q}",
@@ -380,7 +443,7 @@ def build_search_text(query, current_only=True, archive=False):
         header_bits.append(f"# No matches in {scope}.")
         if not archive:
             header_bits.append(
-                "# Older conversation is cold archive; use an explicit lookup to search it."
+                "# Older conversation is on disk; use an explicit lookup to search it."
             )
         header_bits.append("")
         return "\n".join(header_bits), 0
@@ -443,11 +506,11 @@ def main(argv=None):
         description="Hot window and in-call search for captured conversation."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("hot", help="Write and print the last two hours of captured conversation.")
+    sub.add_parser("hot", help="Write and print the most recent captured conversation, up to the size cap.")
     s = sub.add_parser("search", help="Search the live capture log; return a window around each match.")
     s.add_argument("query", nargs="+", help="Keyword or phrase")
-    s.add_argument("--archive", action="store_true", help="Explicit lookup: also search cold archive (older than two hours).")
-    s.add_argument("--hot", action="store_true", help="Search only the two-hour hot window, including prior calls in that window.")
+    s.add_argument("--archive", action="store_true", help="Explicit lookup: also search all spoken logs, including text outside the size-capped window.")
+    s.add_argument("--hot", action="store_true", help="Search only the size-capped presence window.")
     lu = sub.add_parser("lookup", help="Explicit lookup across all logs, including cold archive.")
     lu.add_argument("query", nargs="+", help="Keyword or phrase")
     args = p.parse_args(argv)

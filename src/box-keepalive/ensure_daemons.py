@@ -84,6 +84,7 @@ def stop_files_for(p):
         "shadow_watch": [p["memory_map"] / "shadow" / "WATCHER_STOP"],
         "voice_shadow_pipeline": [p["iris"] / "jobs" / "voice-ownership" / "logs" / "shadow_pipeline" / "WATCHER_STOP"],
         "qwen_closeout_shadow": [p["iris"] / "jobs" / "voice-ownership" / "context_cortex" / "shadow_logs" / "qwen_closeout" / "QWEN_SHADOW_STOP"],
+        "launch_listener": [p["iris"] / "jobs" / "voice-ownership" / "launcher" / "LISTENER_STOP"],
     }
 
 
@@ -340,6 +341,20 @@ def start_qwen_closeout_shadow(p):
     )
 
 
+def start_launch_listener(p):
+    """Box launch listener for the PC call shortcut (2026-12-01, callctl build). LISTENER_STOP is never removed here."""
+    d = p["iris"] / "jobs" / "voice-ownership" / "launcher"
+    (d / "logs").mkdir(exist_ok=True)
+    proc = subprocess.Popen([sys.executable, "-B", str(d / "box_launch_listener.py"), "run"], cwd=str(d),
+                            stdout=open(d / "logs" / "launch_listener.out", "a"), stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(1.0)
+    class R:
+        returncode = 0 if pid_alive(proc.pid) else 1
+        stdout = f"started pid {proc.pid}"
+    return R()
+
+
 def specs(p=None):
     p = p or paths()
     stops = stop_files_for(p)
@@ -381,6 +396,11 @@ def specs(p=None):
          "cmdline": "qwen_closeout_shadow.py run",
          "stop_files": stops["qwen_closeout_shadow"],
          "start": lambda: start_qwen_closeout_shadow(p)},
+        {"name": "launch_listener",
+         "pid_files": [p["iris"] / "jobs" / "voice-ownership" / "launcher" / "logs" / "launch_listener.pid"],
+         "cmdline": "box_launch_listener.py run",
+         "stop_files": stops["launch_listener"],
+         "start": lambda: start_launch_listener(p)},
     ]
 
 

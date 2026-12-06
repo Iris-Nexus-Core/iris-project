@@ -1,0 +1,19 @@
+{
+  "_doc": "ASR second pass for the MIC channel (words.jsonl), built 2026-12-01 ~3:25 PM MST (Drayden approved background work, make live ASAP). The streaming Nemotron recognizer still gives partials; at each non-empty final the utterance audio (RAM only, never written to disk) is re-decoded by Parakeet-TDT 0.6B v2 int8 (offline) and the final's text is replaced. The original is kept in the record as text_stream. Hot-reloaded at every final: set enabled=false to go back to Nemotron-only text immediately (no restart). apply_to_words_files limits it to the mic channel; Iris's speaker channel (words_iris.jsonl) is untouched. Revert fully: enabled=false, or restore stream_box.py from stream_box.py.backup-20261201-1458-asr-upgrade and restart the mic ASR.",
+  "enabled": true,
+  "engine": "parakeet_tdt_0.6b_v2_int8",
+  "model_dir": "/workspace/asr-upgrade/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+  "threads": 3,
+  "apply_to_words_files": [
+    "words.jsonl"
+  ],
+  "min_audio_s": 0.3,
+  "max_audio_s": 30.0,
+  "preroll_s": 0.2,
+  "gain_normalize": false,
+  "stream_endpoint": {
+    "rule1_min_trailing_silence": 1.2,
+    "rule2_min_trailing_silence": 0.8,
+    "rule3_min_utterance_length": 20.0
+  }
+}

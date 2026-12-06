@@ -90,3 +90,9 @@ Backups: `*.backup-2026-11-19-1609` (box), `*.backup-2026-11-19-1612` (PC folder
   real ntfy.sh (pid in `box/text_watcher.pid`, log `box/text_watcher.log`) and launched the receiver; old manual
   receiver and the idle local mock relay stopped. Real E2E (box mock --discover via ntfy.sh -> PC relay -> box):
   5/5 lines landed in order, no duplicates; 4 steady lines 138-157 ms sender-to-box, first 1151 ms (includes discovery + connect).
+
+## Update 4:18 to 4:24 PM MST: startup/recovery scripts (Drayden, call 6bf3be16)
+See `RECOVERY.md`. Box first: `box/recover_box_side.sh [--check]`; then PC: `recover_text_relay.bat [-Check|-Force]`
+(copied to the PC folder, SHA-256 verified). No autostart registered. Tested: box `--check` and real run on the live
+watcher (left alone, exit 0) plus a sandbox copy (start, idempotent re-run, off switch, give-up notice); PC `-Check`
+only (healthy, exit 0, folder and relay unchanged).

@@ -39,6 +39,10 @@ Paths can be overridden for tests:
   CORE_GATE_*          pass through to core_gate.py (manifest location)
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import hashlib
@@ -56,8 +60,8 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("America/Phoenix")
 SCHEMA = "self_heal_loop/1"
 HERE = Path(__file__).resolve().parent
-ROOT = Path("/workspace/iris")
-CORE_GATE = ROOT / "core_gate.py"
+ROOT = Path(str(PROJECT_ROOT))
+CORE_GATE = ROOT / "core" / "core_gate.py"
 LEGACY_DEFAULT = ROOT / "jobs" / "base-agent" / "self_heal_log.py"
 GENESIS = "0" * 64
 APPROVERS = {"Drayden"}          # the gate; nobody else's yes counts
@@ -291,7 +295,7 @@ def cmd_propose(a) -> int:
                       "live_sha256_at_propose": sha_file(live), "label": it.get("label", "")})
     if core_hits:
         return die("core file(s) in the changeset: " + ", ".join(core_hits)
-                   + ". Core changes go through `python3 /workspace/iris/core_gate.py propose` and need Drayden's agreement there.", 3)
+                   + ". Core changes go through `python3 /workspace/iris/core/core_gate.py propose` and need Drayden's agreement there.", 3)
     evs = load_events()
     n = 1 + sum(1 for e in evs if e["kind"] == "propose")
     eid = f"SHL-{n:03d}"

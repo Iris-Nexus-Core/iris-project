@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 /workspace/iris/hot_cache/hot_cache.py "$@"

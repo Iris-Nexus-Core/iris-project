@@ -1,7 +1,11 @@
 """Reads the master file with NO env override and shows each gated component's live state."""
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 import json, os, subprocess, sys, tempfile, textwrap
 os.environ.pop("ANTI_INTERRUPTION_SCAFFOLD_ENABLED", None); os.environ.pop("ANTI_INTERRUPTION_SCAFFOLD_CONFIG", None)
-J = "/workspace/iris/jobs"
+J = f"{PROJECT_ROOT}/jobs"
 def run(path, code):
     with tempfile.TemporaryDirectory() as t:
         env = dict(os.environ, TMPX=t, PYTHONDONTWRITEBYTECODE="1", STALL_LEDGER=t + "/l.jsonl")
@@ -22,11 +26,11 @@ print(f"enabled={s.enabled()} poll@3s basis={getattr(r,'basis',None)} (scaffold 
  ("staged stall_rule.py (PC pending)", J + "/base-agent/staged-stall-rule", "import io,contextlib,stall_rule as m\nb=io.StringIO()\nwith contextlib.redirect_stdout(b): rc=m.main(['watch','x.holds.jsonl'])\nprint(b.getvalue().strip())"),
  ("staged stall_watch_pc.py (PC pending)", J + "/base-agent/staged-stall-rule", "sys.argv=['w']\nimport io,contextlib,stall_watch_pc as m\nb=io.StringIO()\nwith contextlib.redirect_stdout(b): rc=m.main()\nprint(b.getvalue().strip())"),
  ("silence_gate.py (box copy; PC pending)", "/workspace/silence-threshold/src", "import silence_gate as g\nc,src=g.load_config('/workspace/silence-threshold/src')\nprint(f'scaffold_enabled={g.scaffold_enabled()} config.enabled={c.enabled} trim_enabled={c.trim_enabled} source={src}')"),
- ("base-agent-beta conduct.py", J + "/base-agent-beta", """
+ ("base-agent-beta conduct.py", f"{PROJECT_ROOT}/branches/base-agent-beta", """
 from base_agent_beta import conduct as c, scaffold_toggle as s
 q=c.UpdateQueue(c.DEFAULTS); q.push('x',c.ON_REQUEST)
 print(f"enabled={s.enabled()} on_request_released_at_seam={len(q.poll_unprompted(5.0,True,''))} stall_compose={c.StallRule(c.DEFAULTS).compose('s','slow',['r'],'sb')!r}")"""),
- ("pilot-agent/base conduct.py", J + "/pilot-agent/base", """
+ ("pilot-agent/base conduct.py", f"{PROJECT_ROOT}/branches/pilot-agent/base", """
 from base_agent_beta import conduct as c, scaffold_toggle as s
 q=c.UpdateQueue(c.DEFAULTS); q.push('x',c.ON_REQUEST)
 print(f"enabled={s.enabled()} on_request_released_at_seam={len(q.poll_unprompted(5.0,True,''))} stall_compose={c.StallRule(c.DEFAULTS).compose('s','slow',['r'],'sb')!r}")"""),
@@ -37,7 +41,7 @@ from iris_integration.hold import IrisHold
 from iris_integration.stall import IrisStall
 h=IrisHold(UserStore(os.environ['TMPX'],'u'),FixedClock(datetime(2026,11,18,9,36))); h.user_turn("so we've got the build and"); h.hold('r','requested_result')
 print(f"I1_setup_hold_released={len(h.at_seam(5.0,True))} arrival_window={IrisStall().arrival_window('b','run',3,5,'history')!r}")"""),
- ("BH-20 core (not gated) no_interrupt.may_emit", J + "/base-agent-beta", "from base_agent_beta.no_interrupt import may_emit\nprint(f'mid_turn={may_emit(True,False)} after_turn={may_emit(False,True)}')"),
+ ("BH-20 core (not gated) no_interrupt.may_emit", f"{PROJECT_ROOT}/branches/base-agent-beta", "from base_agent_beta.no_interrupt import may_emit\nprint(f'mid_turn={may_emit(True,False)} after_turn={may_emit(False,True)}')"),
 ]
 for name, path, code in checks:
     print(f"{name}: {run(path, code)}")

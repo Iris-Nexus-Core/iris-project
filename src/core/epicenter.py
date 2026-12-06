@@ -66,9 +66,9 @@ MEM = Path(f"{PROJECT_ROOT}/ai-memory")
 # 2026-11-28 10:20 PM MST (load-in redesign, call 77659293): 3 exchanges / 2,048 B / 280 chars -> 10 exchanges.
 MAX_ENTRIES = 20           # 10 exchanges
 MAX_BYTES = 20000          # whole file; 4,800 -> 16,000 (2:55 AM) -> 20,000 (Iris's sizing, Drayden gave her authority, call 7e816537, 2026-12-05 ~3:26 AM MST) so 10 full exchanges fit
-ENTRY_CHARS = 500          # per entry text, upper bound (Drayden)
-IRIS_CHARS = 320           # Iris: first + last sentence held to this
-HEAD_KEEP, TAIL_KEEP = 120, 370          # Drayden: first 120 + [cut] + last 370 (the ask is usually at the end)
+ENTRY_CHARS = 500          # unused for Drayden storage as of 2026-12-05 uncap (call f9cb641a); kept as a named constant
+IRIS_CHARS = 320           # Iris: first + last sentence held to this (only when IRIS_FULL is False)
+HEAD_KEEP, TAIL_KEEP = 120, 370          # unused for Drayden storage as of 2026-12-05 uncap; was first 120 + [cut] + last 370
 IRIS_HEAD, IRIS_TAIL = 120, 190
 IRIS_FULL = True          # False restores the old first+last-sentence trim (320 chars)
 IMP_LEGEND = "# imp:<level>:<kinds> inside [ ] = Iris's inference from fixed word rules (core/importance.py), never Drayden's words"
@@ -141,8 +141,9 @@ _SENT = re.compile(r"(?<=[.!?])\s+")
 
 
 def trim(text, speaker):
-    """Drayden (and Other): verbatim when <= 500 chars, else first 120 + [cut] + last 370 (the ask is usually at
-    the end). Iris: verbatim when <= 320 chars, else first and last sentences joined by [cut], held to 320."""
+    """Iris: verbatim when IRIS_FULL (default), else first and last sentences joined by [cut], held to 320.
+    Drayden (and Other): verbatim, no character cap (2026-12-05, Drayden, call f9cb641a). Whitespace is still
+    collapsed; that is normalization, not a cap."""
     text = re.sub(r"\s+", " ", text).strip()
     if speaker == "Iris":
         if IRIS_FULL:  # Drayden, call 7e816537, 2026-12-05 ~2:55 AM MST: carry Iris's full turns, no first+last trim
@@ -156,9 +157,7 @@ def trim(text, speaker):
                 return first + CUT + last
             return first[:IRIS_HEAD].rstrip() + CUT + last[-IRIS_TAIL:].lstrip()
         return text[:IRIS_HEAD].rstrip() + CUT + text[-IRIS_TAIL:].lstrip()
-    if len(text) <= ENTRY_CHARS:
-        return text
-    return text[:HEAD_KEEP].rstrip() + CUT + text[-TAIL_KEEP:].lstrip()
+    return text
 
 
 _IMP = None
@@ -505,15 +504,16 @@ def ledger_row(b, e, reason):
 
 
 def evict_and_cap(b, P):
-    """Evict past MAX_ENTRIES (20) entries to the ledger (pointer only), then hold the MAX_BYTES (4,800 B) cap: the
-    oldest entries are cut down to [see anchor] first; the newest exchange (last 2) is never cut below the trim
-    rule; only then are more of the oldest evicted."""
+    """Evict past MAX_ENTRIES (20) entries to the ledger (pointer only), then hold the MAX_BYTES (20,000 B) cap.
+    Drayden's text is never replaced with [see anchor] (2026-12-05 uncap, call f9cb641a: his words stay verbatim;
+    whole oldest entries are dropped to fit). Iris entries may still be cut to [see anchor] first. The newest
+    exchange (last 2) is never cut or evicted below the trim rule; only then are more of the oldest evicted."""
     rows = []
     while len(b["entries"]) > MAX_ENTRIES:
         rows.append(ledger_row(b, b["entries"].pop(0), "evicted"))
     protect = 2
     while len(render(b).encode("utf-8")) > MAX_BYTES:
-        cand = [e for e in b["entries"][:-protect] if e["speaker"] != "Other" and e["text"] != SEE]
+        cand = [e for e in b["entries"][:-protect] if e["speaker"] == "Iris" and e["text"] != SEE]
         if cand:
             cand[0]["text"] = SEE
             continue

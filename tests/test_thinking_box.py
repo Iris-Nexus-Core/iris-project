@@ -1173,7 +1173,7 @@ class TestSummaryAge(unittest.TestCase):
 class TestNoNetwork(unittest.TestCase):
     def test_no_network_or_model_imports(self):
         # model_client.py (10:58 PM MST) is the ONLY module allowed to reach the network
-        for f in ("thinking_box.py", "triage.py", "budget.py", "tbox.py"):
+        for f in ("thinking_box.py", "triage.py", "budget.py", "tbox.py", "solo_window.py"):
             self._check(MOD / f)
         src = (MOD / "model_client.py").read_text()
         self.assertNotIn("print(", src)

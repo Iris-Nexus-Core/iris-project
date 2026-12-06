@@ -60,7 +60,7 @@ python3 selfheal.py show SHL-001 | stats | verify-chain | render
 
 - `jobs/base-agent/self_heal_log.py` is reused, not replaced. Every apply and rollback is also recorded there with its `record` command (the before file is the backup), so the older log stays complete. Set `SELF_HEAL_LEGACY=off` to skip this (tests only).
 - That older tool has `heal --apply`, which writes non-core files at Iris's discretion without asking. That conflicts with the gate agreed on 2026-11-17. Recommendation for Drayden: retire `heal --apply`, or make it call this loop. It was not changed here, because changing it was not asked for.
-- `core_gate.py` stays the only route for core files: `python3 /workspace/opentrain/core_gate.py propose --target <file> ...`, then his approval there, then `core_gate.py apply`.
+- `core_gate.py` stays the only route for core files: `python3 /workspace/iris/core_gate.py propose --target <file> ...`, then his approval there, then `core_gate.py apply`.
 
 ## Toward earned trust (design note only; nothing is implemented)
 
@@ -90,3 +90,9 @@ A possible criterion, for Drayden to accept, change or reject later: in one cate
 - Close-out 2 of 3 after apply. The next-call load check, done at the start of this call (1:31 PM MST), already confirmed HOT_START (built 13:22, 90 lines) was read in one Read with every line shown and nothing dropped. The initial win holds.
 - This close-out rebuild: HOT_START 12,359 B raw / 13,010 rendered, under the 13,000 / 13,800 caps; 93 lines. That is close-out 2 of 3.
 - Outcome not recorded yet; record it with `selfheal.py outcome SHL-001 ...` after the third close-out. Do not run outcome now.
+
+
+### SHL-001, note added 2026-11-17 2:13 PM MST at close-out of voice call 065c1c83 (close-out 3 of 3)
+- Close-out 3 of 3 after apply. This rebuild: HOT_START 11,498 B raw / 12,142 rendered, under the 13,000 / 13,800 caps; 92 lines, all shown in one Read. freshness_gate.py OK (2 R1 warnings only; the H1 near-cap warning from close-out 2 is gone).
+- The fix has held across all three close-outs (8439a962, b06f7e52, 065c1c83) and the next-call start of b06f7e52 at 1:31 PM: full one-Read each time, caps respected, gate OK.
+- Outcome recorded 2026-11-17 2:13:21 PM MST with `selfheal.py outcome SHL-001` (seq 5): diagnosis_correct yes, fix_held yes. Chain verify OK, 5 events. event_sha256 89e7270bad91070f7b9e592ac644d5ba15fbe469047f0bc76fbd75b48f50283c.

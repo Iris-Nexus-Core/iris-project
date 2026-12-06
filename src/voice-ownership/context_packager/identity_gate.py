@@ -9,6 +9,8 @@ block is redundant on most turns, so the voice loop includes it only:
 On other turns the block is replaced by a one-line marker. Included text is never altered: the slice between the
 LOAD-TIME header and the PER-TURN header is either kept byte-for-byte or replaced whole. If the block can't be
 located in the payload, the full payload is sent (fail safe) and the reason is logged.
+packet_send_profile "api" includes the block every turn. "api_trim" includes it on the first sent turn of a
+call (and after RELOAD_IDENTITY), and omits it on later turns with no periodic refresh.
 
 Quiet blind test (default on, "identity_ab_enabled"): on a turn where (b) is due, the refresh is skipped with
 probability "identity_ab_skip_prob" (default 0.5), and re-rolled every turn after, up to "identity_max_gap_turns"
@@ -37,6 +39,14 @@ HEADER = "=== LOAD-TIME"
 PER_TURN = "\n\n=== PER-TURN ==="
 DEFAULTS = {"identity_every_n_turns": 10, "identity_ab_enabled": True, "identity_ab_skip_prob": 0.5,
             "identity_max_gap_turns": 30}
+
+
+def _profile() -> str:
+    try:
+        v = str(json.loads(CONFIG.read_text()).get("packet_send_profile") or "full").strip().lower()
+    except Exception:
+        v = "full"
+    return v if v in ("minimal", "api", "api_trim", "full") else "full"
 
 
 def _cfg(name):
@@ -94,6 +104,13 @@ def apply(payload: str, reply_id: str = "", turn_id: str = "", rng=None, now: fl
     reason, include, ab_skipped = None, True, False
     if first or last is None:
         reason = "first_turn"
+    elif _profile() == "api":
+        reason = "api_every_turn"     # API is stateless: identity + guardrails every turn
+    elif _profile() == "api_trim":
+        if flag:
+            reason = "reload_flag"    # chat compacted: resend system setup once
+        else:
+            include, reason = False, "api_trim_omit_system"
     elif flag:
         reason = "reload_flag"
     elif due:

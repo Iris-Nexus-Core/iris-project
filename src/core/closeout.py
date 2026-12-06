@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
 """Close-out driver (code review E-1; roadmap Decision 7 / Phase 3). Approved by Drayden 2026-11-24 5:05 PM MST (t2623u).
+Two-stage close-out: Drayden, live call 77659293, 2026-11-28 9:11 PM MST (t3153u).
 
 One notes file, written by Iris in one step, plus one command, replaces the ~80 model steps of a manual close-out.
-The driver takes the backups, runs every mechanical step in the required order through the existing commands,
-verifies the result, and prints a short status. It never edits a raw transcript; SUMMARIES.md, Wins, the journal,
-observations and HOT_OVERFLOW.md are only appended to (prefix hash checked after every step).
+Stage 1 (`run`) is the CRITICAL PATH at hang-up: only the steps the next call depends on, model-free, about half a
+second, run first so calls can be as close together as possible. It takes the backups, runs those steps in the
+required order through the existing commands, puts the habit-only logging steps on an on-disk queue, verifies, and
+prints a short status. Stage 2 (`drain`) applies the queued logging steps later, oldest first, with no urgency: a
+detached drain starts right after every successful stage 1, and any later close-out or `closeout.py drain` picks up
+whatever is still pending. A queued item that fails stays queued and is logged; it never fails a call's close-out.
+Nothing ever edits a raw transcript; SUMMARIES.md, Wins, the journal, observations and HOT_OVERFLOW.md are only
+appended to (prefix hash checked after every write).
 
   closeout.py run <call8> --notes notes.md                 LIVE close-out (needs config/closeout_driver.json enabled=true)
   closeout.py run <call8> --notes notes.md --scratch       SHADOW: fresh scratch copy of the tree, run there (any toggle)
   closeout.py run <call8> --notes notes.md --root DIR --shadow   SHADOW in an existing copy (never the live root)
   closeout.py run ... --resume                             continue the newest failed run of that call from its failed step
+  closeout.py run ... --drain detached|inline|off          stage 2 after a successful stage 1 (default detached;
+                                                           env CLOSEOUT_DRAIN overrides the default). inline = drain in
+                                                           this process after the critical path is timed and verified
+  closeout.py drain [--root DIR] [--max 8]                 stage 2: apply up to N pending queued steps, oldest first
+                                                           (one drain at a time; live root needs the toggle ON)
+  closeout.py queue [--root DIR]                           queue status (read-only)
   closeout.py compare --driver <run-dir> --manual <reviews/closeout-<call8>-<date>> [--manual-root DIR]
                                                            side-by-side diff of driver outputs vs a manual close-out
   closeout.py deps [--root DIR]                            dependency check (scripts, subcommands, markers); read-only
@@ -18,21 +30,39 @@ observations and HOT_OVERFLOW.md are only appended to (prefix hash checked after
   closeout.py solo-notices [--n 3] [--json]                latest solo contemplation window summaries (read-only;
                                                            mechanical records from jobs/thinking-box/solo_window.py)
 
-Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d and CLOSEOUT_NOTES.md):
+STAGE 1, critical path (in this order; the 11 real-dependency steps, plus overflow, defer and verify):
   00 preflight   toggle/mode, deps, live-call guard (refuses for real if the close-out buffer watcher or an app
-                 call record shows a live call for a different call), notes, official log secured, not closed yet
+                 call record shows a live call for a different call), notes (ALL sections validated here, including
+                 WINS and the JOURNAL open question, so a deferred item never fails on bad notes), official log
+                 secured, not closed yet. Takes the queue write lock for the whole stage (a drain never interleaves).
   01 backups     every file the run may touch -> <run>/pre-edit-copies/ (+ sha256 list); per-step copies later
   02 relay dump  relay_closeout.py dump <call8>        (app call record -> transcripts/relay/<call8>.relay.txt)
-  03 addenda     SUMMARIES_ADDENDA section, appended verbatim (append-only)
-  04 summary     archive_call.py summary <log> | relay_closeout.py summary <call8> (relay-only)
-  05 pointer     '## relay-<call8> | ...' pointer block when an official log and a relay dump both exist
-  06 close-flag  archive_call.py close-flag <log> --call-id <call8> --ended <relay end>
-  07 wins        Wins_and_Misses_Log.md append
-  08 overflow    hot_tables.py overflow add <section> (optional OVERFLOW sections; verbatim, before any trim)
-  09 where_we_are  the whole file is rewritten from the notes (live items only; no Design decisions / Philosophical tail)
-  10 present_shape (<= 2,048 B)
-  11 recap       LAST_CALL_RECAP in core/hot_tables.py (syntax and value verified)
-  12 journal     contemplation/journal.md append. With config/thinking_box.json contemplation_via_beat_loop true and a
+  03 summary     archive_call.py summary <log> | relay_closeout.py summary <call8> (relay-only)
+  04 pointer     '## relay-<call8> | ...' pointer block when an official log and a relay dump both exist
+  05 close-flag  archive_call.py close-flag <log> --call-id <call8> --ended <relay end>
+  06 overflow    hot_tables.py overflow add <section> (OVERFLOW sections and text the where_we_are scrub removed).
+                 Kept on the critical path on purpose: step 07 rewrites where_we_are.md and drops that text from the
+                 live file, so it is saved verbatim to HOT_OVERFLOW.md BEFORE the trim, and HOT_START (step 10) reports
+                 the overflow size and block count. Usually 0-2 small appends.
+  07 where_we_are  the whole file is rewritten from the notes (live items only; no Design decisions / Philosophical
+                 tail; scrub_wwa_head enforces Drayden's 2026-11-27 11:22 PM MST rule, call 36357d6c, that those live
+                 in IDENTITY_CORE Layer 2 / Layer 3)
+  08 present_shape (<= 2,048 B)
+  09 recap       LAST_CALL_RECAP in core/hot_tables.py (syntax and value verified)
+  10 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
+  11 digest      ai-memory/build_digest.py  (LAST memory write)
+  12 defer       enqueue the habit-only steps for this call in jobs/closeout-driver/queue/deferred.jsonl
+                 (core/closeout_queue.py; idempotent, one item per call and step; writes only the queue)
+  13 verify      archive_call.py digest-check, core_gate.py check, unclosed_calls.py, hot_tables.py check,
+                 context_map.py verify, self_heal_log.py check (run in parallel; all read-only), and the driver's own
+                 invariants, including "every deferred item of this call is on the queue". Verify never requires
+                 a deferred step's output.
+
+STAGE 2, deferred queue (habit-only data-gathering instruments, not cleanup; drained oldest first, no urgency):
+  addenda        SUMMARIES_ADDENDA section, appended later as its own dated block ('## addendum-<call8> | <time>'
+                 then '### Addendum ...'), after whatever is last in SUMMARIES.md; existing text is never rewritten
+  wins           Wins_and_Misses_Log.md append
+  journal        contemplation/journal.md append. With config/thinking_box.json contemplation_via_beat_loop true and a
                  running box that has the code (run/capabilities.json), the filled JOURNAL text is first walked through
                  the thinking box's beat loop, one sentence/line per beat at 60 Hz (jobs/thinking-box/contemplation_walk.py,
                  Drayden, call cab8967e, 2026-11-25 1:22 AM MST); the walked text must come back byte-identical and is
@@ -43,17 +73,16 @@ Step order (derived from the manual close-outs of 5e743237, 69468a95, 08ff8c7d a
                  language comes after the noticing (Drayden, call f73d47a4, 2026-11-25 ~11:07 PM MST). Read-only.
                  Every JOURNAL entry must end with its own open question that arose from that call, not a repeat
                  (Drayden, 2026-11-28, t3005u). The last real line must be 'Open question: ...' or
-                 '**Open question for next time.** ...'; the driver refuses otherwise, so the solo window has a
-                 fresh seed.
-  13 observations experiments/epicenter-snapshot-injection/observations.md append (optional)
-  14 (retired 2026-11-28, call 5221603d; slot unused). A leftover === WARM === block in an old notes file
-                 is tolerated: ignored with a logged warning, never run.
-  15 hot_start   hot_tables.py build (<= 13,000 B raw / 13,800 rendered; the script refuses otherwise)
-  16 epicenter   epicenter.py close --call <call8>, just before the digest. If the live epicenter holds another
-                 call's snapshot, that is recorded as a GAP and the run continues (close would refuse anyway).
-  17 digest      ai-memory/build_digest.py  (LAST write)
-  18 verify      archive_call.py digest-check, core_gate.py check, unclosed_calls.py, hot_tables.py check,
-                 context_map.py verify, self_heal_log.py check, and the driver's own invariants
+                 '**Open question for next time.** ...'; preflight refuses otherwise, so the solo window has a
+                 fresh seed (it gets it when the drain writes the entry, normally seconds after stage 1).
+  observations   experiments/epicenter-snapshot-injection/observations.md append (optional)
+  epicenter      CHECK ONLY. The epicenter daemon already closes the buffer at hang-up. If the live buffer holds
+                 this call and is already closed, nothing is run; if it holds this call and is NOT closed, it is
+                 closed (epicenter.py close); if it holds another call, or only a dated closed copy exists, nothing
+                 is run and the finding is recorded.
+Retired: the WARM step (2026-11-28, call 5221603d). A leftover === WARM === block in an old notes file is tolerated:
+ignored with a logged warning, never run (RETIRED_SECTIONS).
+A pre-two-stage FAILED run resumed with this code: any of its deferred steps already done is not queued again.
 Nothing is sent, nothing is wired into the live voice loop, and the manual close-out is unchanged and always available.
 """
 from __future__ import annotations
@@ -72,10 +101,15 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
 LIVE_ROOT: Path = Path(_PM.PROJECT_ROOT).resolve()
+# Deferred queue (two-stage close-out, 2026-11-28): the module next to this file, so a shadow run uses the same code.
+_QS = _ilu.spec_from_file_location("iris_closeout_queue", Path(__file__).resolve().parent / "closeout_queue.py")
+cq = _ilu.module_from_spec(_QS); _QS.loader.exec_module(cq)
 
 
 def _rel(p) -> Path:
@@ -160,9 +194,15 @@ SCRATCH_ENTRIES = ("paths.py", "config", str(R_CORE), str(R_MEM), "perception",
                    str(R_JOBS / "freshness-gate"), str(R_JOBS / "continuity"), str(R_JOBS / "base-agent"),
                    str(R_JOBS / "closeout-buffer"), str(R_JOBS / "closeout-driver"),
                    "experiments/epicenter-snapshot-injection", "research/wins-misses")
-STEPS = ["preflight", "backups", "relay_dump", "addenda", "summary", "pointer", "close_flag", "wins", "overflow",
-         "where_we_are", "present_shape", "recap", "journal", "observations", "hot_start", "epicenter",
-         "digest", "verify"]
+# Stage 1, the critical path (two-stage close-out, Drayden, call 77659293, 2026-11-28 9:11 PM MST, t3153u).
+STEPS = ["preflight", "backups", "relay_dump", "summary", "pointer", "close_flag", "overflow",
+         "where_we_are", "present_shape", "recap", "hot_start", "digest", "defer", "verify"]
+# Stage 2: habit-only logging steps, queued by `defer` and applied later by `drain` (oldest first, no urgency).
+DEFERRED_STEPS = cq.DEFERRED_STEPS  # ("addenda", "wins", "journal", "observations", "epicenter")
+DEFERRED_SECTION = {"addenda": "SUMMARIES_ADDENDA", "wins": "WINS", "journal": "JOURNAL", "observations": "OBSERVATIONS"}
+DEFERRED_TARGET = {"addenda": "summaries", "wins": "wins", "journal": "journal", "observations": "observations"}
+DRAIN_MAX_DEFAULT = 8  # a little more than one call's worth (at most 5 items per call), so a backlog shrinks
+WRITE_LOCK_WAIT_S = 10.0  # stage 1 waits at most this long for a drain's single append to finish
 
 
 class Refused(SystemExit):
@@ -400,7 +440,7 @@ ended: auto
 ### Personal/contentious
 ### Record
 === SUMMARIES_ADDENDA ===
-(optional; appended verbatim before the summary block, e.g. a NOTE block ending with ---)
+(optional; deferred: appended later, verbatim, as its own dated '## addendum-<call8>' block, e.g. a NOTE ending with ---)
 === WINS ===
 ## {{STAMP}} — Close-out, call {{CALL8}} / official {{LOG}} ...
 === WHERE_WE_ARE ===
@@ -518,6 +558,9 @@ def live_calls():
 
 
 # ---------------------------------------------------------------- runner
+_LOG_LOCK = threading.Lock()  # verify runs its read-only checks in threads; one commands.log writer at a time
+
+
 class Run:
     def __init__(self, call8, notes_path, root: Path, shadow: bool, run_dir: Path, args):
         self.call8, self.root, self.shadow, self.run_dir, self.args = call8, root, shadow, run_dir, args
@@ -578,7 +621,7 @@ class Run:
         cmd = [sys.executable, str(Path(env["IRIS_PROJECT_ROOT"]) / SCRIPTS[key]), *argv]
         cp = subprocess.run(cmd, cwd=str(self.root), env=env, input=stdin, capture_output=True, text=True, timeout=600)
         out = (cp.stdout + ("\n" + cp.stderr if cp.stderr.strip() else "")).strip()
-        with open(self.run_dir / "commands.log", "a", encoding="utf-8") as f:
+        with _LOG_LOCK, open(self.run_dir / "commands.log", "a", encoding="utf-8") as f:
             f.write(f"\n$ {' '.join(str(c) for c in cmd[1:])}\n# rc={cp.returncode} at {now().isoformat(timespec='seconds')}\n{out}\n")
         if ok is not None and cp.returncode not in ok:
             raise Refused(f"step command failed (rc {cp.returncode}): {SCRIPTS[key]} {' '.join(argv)}\n{out[-1500:]}")
@@ -622,17 +665,25 @@ class Run:
         if len(data) < n or sha(data[:n]) != h:
             raise Refused(f"APPEND-ONLY VIOLATION: {REL[key]} no longer starts with its pre-step bytes")
 
-    def append_text(self, key, text):
-        """Append-only write (for blocks no existing command writes): prefix verified after the write."""
-        before = self.append_guard(key)
-        p = self.p(key)
-        old_tail = p.read_bytes()[-1:] if p.is_file() else b"\n"
+    def block_for(self, key, text):
+        """The exact block append_block() will write (SUMMARIES blocks get a write stamp under their first line)."""
         if key == "summaries":  # stamp the NEW block only (append-only; older blocks are never touched)
             t = text.strip("\n").split("\n")
             text = "\n".join(t[:1] + [_write_stamp().block_stamp("core/closeout.py", prefix="# ")] + t[1:])
+        return text.strip("\n")
+
+    def append_block(self, key, block):
+        """Append-only write of an exact block: prefix verified after the write."""
+        before = self.append_guard(key)
+        p = self.p(key)
+        old_tail = p.read_bytes()[-1:] if p.is_file() else b"\n"
         with open(p, "a", encoding="utf-8") as f:
-            f.write(("" if old_tail == b"\n" else "\n") + "\n" + text.strip("\n") + "\n")
+            f.write(("" if old_tail == b"\n" else "\n") + "\n" + block + "\n")
         self.check_append(key, before)
+
+    def append_text(self, key, text):
+        """Append-only write (for blocks no existing command writes): prefix verified after the write."""
+        self.append_block(key, self.block_for(key, text))
 
     def raw_hashes(self):
         raw = self.p("raw")
@@ -794,15 +845,6 @@ class Run:
         rc, out = self.sh("relay_closeout", "dump", self.call8)
         self.results["relay_dump"] = out.splitlines()[-1] if out else "ok"
 
-    def do_addenda(self):
-        txt = self.secs.get("SUMMARIES_ADDENDA", "").strip()
-        if not txt:
-            self.results["addenda"] = "none"
-            return
-        self.step_backup("addenda", ["summaries"])
-        self.append_text("summaries", fill(txt, self.ctx))
-        self.results["addenda"] = "appended"
-
     def do_summary(self):
         self.step_backup("summary", ["summaries", "close_flag"])
         before = self.append_guard("summaries")
@@ -860,38 +902,48 @@ class Run:
             raise Refused("close flag not set: " + out[-500:])
         self.results["close_flag"] = out.splitlines()[-1]
 
-    def do_append_section(self, step, key, section, optional=False):
-        txt = self.secs.get(section, "").strip()
+    # ------------------------------------------------------------ stage 2 (deferred) steps
+    def deferred_text(self, item):
+        """Apply one queued text step (addenda, wins, journal, observations). Same text as the notes section, filled at
+        the time of THIS write (never backdated), same append-only write as before the split. Idempotent: if an earlier
+        attempt's exact block is already in the target file (a drain died between write and 'done'), nothing is
+        written again. Returns the result line."""
+        step = item["step"]
+        key = DEFERRED_TARGET[step]
+        txt = (item.get("section_text") or "").strip()
         if not txt:
-            if optional:
-                self.results[step] = "none"
-                return
-            raise Refused(f"notes section {section} empty")
-        if not self.p(key).is_file():
+            return "none"
+        p = self.p(key)
+        if not p.is_file():
             raise Refused(f"missing {REL[key]}")
-        self.step_backup(step, [key])
-        self.append_text(key, fill(txt, self.ctx))
-        self.results[step] = f"appended ({len(txt.encode())} B)"
-
-    def do_journal(self):
-        """Step 12. Same text, same append-only write as do_append_section; only the route changes when the
-        contemplation beat loop is on (the box walks the text beat by beat and hands it back unchanged)."""
-        txt = self.secs.get("JOURNAL", "").strip()
-        if not txt:
-            raise Refused("notes section JOURNAL empty")
-        if not journal_ends_with_open_question(txt):
-            raise Refused("notes section JOURNAL must end with its own open question "
-                          "(a genuine question that arose from this call, not a repeat)")
-        if not self.p("journal").is_file():
-            raise Refused(f"missing {REL['journal']}")
-        self.step_backup("journal", ["journal"])
+        have = p.read_text(encoding="utf-8", errors="replace")
+        for a in item.get("attempts") or []:
+            if a.get("block") and a["block"] in have:
+                return f"already applied by an earlier attempt at {a.get('at')} (not written again)"
         body = fill(txt, self.ctx)
-        out, note = self.contemplation_walk(body)
-        if out != body:  # belt and braces: never append anything but the notes' own text
-            self.warnings.append("beat-loop text differed from the notes; appended the notes text directly")
-            out, note = body, "beat loop: result differed, written directly"
-        self.append_text("journal", out)
-        self.results["journal"] = f"appended ({len(txt.encode())} B); {note}"
+        note = ""
+        if step == "journal":
+            if not journal_ends_with_open_question(body):
+                raise Refused("notes section JOURNAL must end with its own open question "
+                              "(a genuine question that arose from this call, not a repeat)")
+            out, note = self.contemplation_walk(body)  # outside the write lock: the walk can take seconds
+            if out != body:  # belt and braces: never append anything but the notes' own text
+                self.warnings.append("beat-loop text differed from the notes; appended the notes text directly")
+                out, note = body, "beat loop: result differed, written directly"
+            body = out
+        elif step == "addenda":
+            # Deferred: no longer lands just before the summary block, so it is its own dated block and never sits
+            # inside whichever call's block happens to be last.
+            body = (f"## addendum-{self.call8} | {self.ctx['STAMP']}\n"
+                    f"### Addendum (call {self.call8}; written {self.ctx['STAMP']} from its close-out notes by the deferred "
+                    f"queue; append-only, nothing above is edited)\n" + body)
+        block = self.block_for(key, body)
+        with cq.lock(self.root, "write"):  # short: one append; a stage-1 close-out holds this for its whole run
+            cq.mark(self.root, item["id"], "attempt", target=str(REL[key]), block=block,
+                    block_sha256=sha(block.encode()))
+            self.backup(self.run_dir / "step-backups" / f"deferred-{step}", [key])
+            self.append_block(key, block)
+        return f"appended ({len(txt.encode())} B)" + (f"; {note}" if note else "")
 
     def contemplation_walk(self, body):
         """(text, note). Hands the journal text to the live thinking box when allowed; any problem -> the same text."""
@@ -1033,53 +1085,82 @@ class Run:
                     return q
         return None
 
-    def do_epicenter(self):
+    def deferred_epicenter(self, item):
+        """CHECK ONLY (the epicenter daemon closes the buffer at hang-up). Runs epicenter.py close only when the live
+        buffer still holds this call and is not closed. Never reads or writes another call's buffer."""
         p = self.p("epicenter")
         if not p.is_file():
             copy = self._epicenter_closed_copy(self.call8)
-            if copy:
-                self.results["epicenter"] = f"closed copy {copy.name} (live file missing)"
-                return
-            self.gaps.append("no hot/epicenter.md; epicenter close skipped")
-            self.results["epicenter"] = "GAP (missing)"
-            return
+            return f"closed copy {copy.name} (live file missing)" if copy else "no hot/epicenter.md; nothing to check"
         m = EPI_RE.search(p.read_text(encoding="utf-8", errors="replace"))
         held, st = (m.group(1)[:8], m.group(2)) if m else (None, None)
+        if held == self.call8 and st == "closed":
+            return "already closed (daemon at hang-up); nothing run"
         if held != self.call8:
             copy = self._epicenter_closed_copy(self.call8)
             if copy:
-                self.results["epicenter"] = f"closed copy {copy.name} (live holds {held}, state {st})"
-                return
-            self.gaps.append(f"live epicenter still holds call {held or '?'} (state {st or '?'}), not {self.call8}; "
-                             "epicenter.py close not run (it would refuse a mismatch); no turns invented")
-            self.results["epicenter"] = f"GAP (holds {held}, state {st})"
-            return
-        self.step_backup("epicenter", ["epicenter"])
-        rc, out = self.sh("epicenter", "close", "--call", self.call8, "--quiet")
-        self.results["epicenter"] = f"closed (was {st})"
+                return f"closed copy {copy.name} (live holds {held}, state {st}); nothing run"
+            return (f"live epicenter holds call {held or '?'} (state {st or '?'}), not {self.call8}; nothing run "
+                    "(close would refuse a mismatch); no turns invented")
+        with cq.lock(self.root, "write"):
+            self.backup(self.run_dir / "step-backups" / "deferred-epicenter", ["epicenter"])
+            self.sh("epicenter", "close", "--call", self.call8, "--quiet")
+        return f"closed by the deferred check (was {st})"
 
     def do_digest(self):
         self.step_backup("digest", ["digest"])
         rc, out = self.sh("build_digest")
         self.results["digest"] = out.splitlines()[0] if out else "ok"
 
+    def do_defer(self):
+        """Step 12. Queue this call's habit-only steps (one item per call and step; idempotent; writes only the queue)."""
+        nsha = (self.state.get("notes_sha256") or fsha(self.notes_path) or "nosha")[:12]
+        ids, new, skipped = [], [], []
+        for step in DEFERRED_STEPS:
+            if step in self.state["done"]:  # a pre-two-stage FAILED run being resumed already did this step
+                skipped.append(step)
+                continue
+            section = DEFERRED_SECTION.get(step)
+            text = self.secs.get(section, "").strip() if section else ""
+            if section and not text:
+                continue  # optional section left empty (addenda, observations): nothing to queue
+            item = {"id": f"{self.call8}:{step}:{nsha}", "call8": self.call8, "step": step, "section": section,
+                    "section_text": text, "log": self.log, "shadow": self.shadow, "root": str(self.root),
+                    "run_dir": str(self.run_dir), "notes_sha256": self.state.get("notes_sha256")}
+            if cq.enqueue(self.root, item):
+                new.append(step)
+            ids.append(item["id"])
+        self.state["deferred_ids"] = ids
+        s = cq.summary(self.root)
+        self.results["defer"] = (f"{len(new)} queued ({', '.join(new) or 'none'}); {len(ids) - len(new)} already queued"
+                                 + (f"; {', '.join(skipped)} already done by the resumed run" if skipped else "")
+                                 + f"; queue pending {s['pending']} ({s['failing']} failing)")
+
     def do_verify(self):
         checks = {}
+        plan = [("digest_check", "archive_call", ("digest-check",), True), ("core_gate", "core_gate", ("check",), True),
+                ("unclosed_calls", "unclosed_calls", (), True), ("hot_tables_check", "hot_tables", ("check",), False),
+                ("context_map_verify", "context_map", ("verify",), False), ("self_heal_check", "self_heal", ("check",), False)]
 
-        def chk(name, key, *argv, required=True):
+        def chk(name, key, argv, required):
             if not self.script(key).is_file():
                 checks[name] = {"rc": None, "ok": not required, "line": "script missing"}
                 return
-            rc, out = self.sh(key, *argv, ok=None)
+            try:
+                rc, out = self.sh(key, *argv, ok=None)
+            except Exception as e:  # noqa: BLE001  (timeout, OS error): a failed check, never a hang
+                checks[name] = {"rc": None, "ok": not required, "line": f"{type(e).__name__}: {e}"[:300], "required": required}
+                return
             lines = [l for l in out.splitlines() if l.strip()]
             pick = next((l for l in reversed(lines) if re.search(r"OK|PASS|FAIL|STALE|UNCLOSED|ERROR|all entries", l)), lines[-1] if lines else "")
             checks[name] = {"rc": rc, "ok": rc == 0 or not required, "line": pick[:300], "required": required}
-        chk("digest_check", "archive_call", "digest-check")
-        chk("core_gate", "core_gate", "check")
-        chk("unclosed_calls", "unclosed_calls")
-        chk("hot_tables_check", "hot_tables", "check", required=False)
-        chk("context_map_verify", "context_map", "verify", required=False)
-        chk("self_heal_check", "self_heal", "check", required=False)
+        # The six checks are read-only and independent: run them side by side (two-stage close-out, 2026-11-28).
+        threads = [threading.Thread(target=chk, args=x, daemon=True) for x in plan]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        checks = {name: checks[name] for name, *_ in plan}  # stable order in the status
         inv = []
         flag = json.loads(self.p("close_flag").read_text(encoding="utf-8"))
         if flag.get("call_id") != self.call8:
@@ -1115,7 +1196,12 @@ class Run:
         changed = [n for n, h in rb.items() if ra.get(n) != h]
         if changed:
             inv.append("raw transcripts changed: " + ", ".join(changed[:5]))
-        checks["invariants"] = {"ok": not inv, "line": "; ".join(inv) or "close flag, digest, SUMMARIES, HOT_START, where_we_are, append-only, raw transcripts: OK"}
+        # Deferred items only have to be safely ON the queue; whether they have been applied yet is not checked.
+        queued = cq.state(self.root)
+        lost = [i for i in self.state.get("deferred_ids", []) if i not in queued]
+        if lost:
+            inv.append("deferred items missing from the queue: " + ", ".join(lost))
+        checks["invariants"] = {"ok": not inv, "line": "; ".join(inv) or "close flag, digest, SUMMARIES, HOT_START, where_we_are, append-only, raw transcripts, deferred items queued: OK"}
         self.results["verify"] = checks
         bad = [k for k, v in checks.items() if not v["ok"]]
         if bad:
@@ -1124,51 +1210,169 @@ class Run:
     # ------------------------------------------------------------ driver
     def go(self):
         order = [("preflight", self.do_preflight), ("backups", self.do_backups), ("relay_dump", self.do_relay_dump),
-                 ("addenda", self.do_addenda), ("summary", self.do_summary), ("pointer", self.do_pointer),
-                 ("close_flag", self.do_close_flag),
-                 ("wins", lambda: self.do_append_section("wins", "wins", "WINS")),
+                 ("summary", self.do_summary), ("pointer", self.do_pointer), ("close_flag", self.do_close_flag),
                  ("overflow", self.do_overflow), ("where_we_are", self.do_where_we_are),
                  ("present_shape", self.do_present_shape), ("recap", self.do_recap),
-                 ("journal", self.do_journal),
-                 ("observations", lambda: self.do_append_section("observations", "observations", "OBSERVATIONS", optional=True)),
-                 ("hot_start", self.do_hot_start), ("epicenter", self.do_epicenter),
-                 ("digest", self.do_digest), ("verify", self.do_verify)]
+                 ("hot_start", self.do_hot_start), ("digest", self.do_digest),
+                 ("defer", self.do_defer), ("verify", self.do_verify)]
         assert [n for n, _ in order] == STEPS
         self.event("start", mode="shadow" if self.shadow else "live", root=str(self.root), run_dir=str(self.run_dir))
+        t_start = time.perf_counter()
+        timings = self.state.setdefault("step_ms", {})
         try:
-            for name, fn in order:
-                if name in self.state["done"] and name not in ("preflight", "verify"):
-                    continue
-                if self.ctx:  # {STAMP}/{ISO} are the time of each write, never earlier (no backdating)
-                    t = now()
-                    self.ctx.update(STAMP=stamp_human(t), ISO=t.isoformat(timespec="seconds"))
-                fn()
-                if name == "relay_dump":
-                    self.finish_preflight()
-                if name not in self.state["done"]:
-                    self.state["done"].append(name)
-                self.event("step", step=name, result=str(self.results.get(name, "ok"))[:300])
-                self.save_state()
+            # Stage 1 holds the queue write lock for its whole run, so a drain never writes in the middle of it. A drain
+            # holds that lock only around one append, so the wait here is at most milliseconds (bounded anyway).
+            with cq.lock(self.root, "write", timeout=WRITE_LOCK_WAIT_S) as got:
+                if not got:
+                    self.warnings.append(f"queue write lock not free after {WRITE_LOCK_WAIT_S:.0f} s; ran without it "
+                                         "(append-only checks still apply)")
+                for name, fn in order:
+                    if name in self.state["done"] and name not in ("preflight", "verify"):
+                        continue
+                    if self.ctx:  # {STAMP}/{ISO} are the time of each write, never earlier (no backdating)
+                        t = now()
+                        self.ctx.update(STAMP=stamp_human(t), ISO=t.isoformat(timespec="seconds"))
+                    t1 = time.perf_counter()
+                    fn()
+                    if name == "relay_dump":
+                        self.finish_preflight()
+                    timings[name] = round((time.perf_counter() - t1) * 1000, 1)
+                    if name not in self.state["done"]:
+                        self.state["done"].append(name)
+                    self.event("step", step=name, result=str(self.results.get(name, "ok"))[:300])
+                    self.save_state()
             self.state["status"] = "OK-WITH-GAPS" if self.gaps else "OK"
         except (SystemExit, Exception) as e:  # noqa: BLE001  any failure stops the run with backups kept
             self.state["status"] = "FAILED"
             self.state["failed_step"] = next((n for n in STEPS if n not in self.state["done"]), None)
             self.state["error"] = str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
             self.event("failed", step=self.state["failed_step"], error=self.state["error"][:500])
+        self.state["critical_path_s"] = round(time.perf_counter() - t_start, 3)
         self.state["finished"] = now().isoformat(timespec="seconds")
         alias = self.state.get("root_alias")
         if alias and Path(alias).is_symlink() and os.readlink(alias) == str(self.root):
             Path(alias).unlink()  # the alias was only for this run's subprocesses
+        # Stage 2 starts only after a successful stage 1; it can never change this run's status or exit code.
+        deferred = {"queued": self.state.get("deferred_ids", []), "drain": "not started (stage 1 did not finish)"}
+        if self.state["status"].startswith("OK"):
+            deferred["drain"] = self.start_drain()
+        try:
+            deferred["queue"] = {k: v for k, v in cq.summary(self.root).items() if k != "pending_ids"}
+        except Exception as e:  # noqa: BLE001
+            deferred["queue"] = f"unreadable: {type(e).__name__}"
+        self.state["deferred"] = deferred
         self.save_state()
         self.event("end", status=self.state["status"])
         status = {"call8": self.call8, "status": self.state["status"], "mode": "shadow" if self.shadow else "live",
                   "root": str(self.root), "run_dir": str(self.run_dir), "log": self.state.get("log"),
-                  "steps_done": len(self.state["done"]), "gaps": self.gaps, "warnings": self.warnings,
+                  "steps_done": len(self.state["done"]), "critical_path_s": self.state["critical_path_s"],
+                  "gaps": self.gaps, "warnings": self.warnings,
                   "failed_step": self.state.get("failed_step"), "error": self.state.get("error"),
-                  "verify": {k: v.get("ok") for k, v in (self.results.get("verify") or {}).items()}}
+                  "verify": {k: v.get("ok") for k, v in (self.results.get("verify") or {}).items()},
+                  "deferred": deferred}
         (self.run_dir / "status.json").write_text(json.dumps(status, indent=1, ensure_ascii=False), encoding="utf-8")
         print(json.dumps(status, ensure_ascii=False))
         return 0 if self.state["status"].startswith("OK") else 1
+
+    def start_drain(self):
+        """detached (default): a separate process drains a few items and exits; this run does not wait for it.
+        inline: drain here, after the critical path was timed and verified (tests, manual use). off: leave it queued."""
+        mode = drain_mode(getattr(self.args, "drain", None))
+        if mode == "off":
+            return "off (items stay queued for a later close-out or `closeout.py drain`)"
+        if mode == "inline":
+            rep = drain(self.root, shadow=self.shadow)
+            return {"mode": "inline", **rep}
+        try:
+            logd = cq.qdir(self.root) / "drain-logs"
+            logd.mkdir(parents=True, exist_ok=True)
+            log = logd / f"drain-{now().strftime('%Y%m%d-%H%M%S')}-{self.call8}.log"
+            argv = [sys.executable, str(Path(__file__).resolve()), "drain", "--root", str(self.root)]
+            if self.shadow:
+                argv.append("--shadow")
+            with open(log, "ab") as f:
+                pr = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                                      start_new_session=True, close_fds=True, cwd=str(self.root),
+                                      env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+            return {"mode": "detached", "pid": pr.pid, "log": str(log)}
+        except Exception as e:  # noqa: BLE001  never fails the close; items stay queued
+            self.warnings.append(f"deferred drain not started ({type(e).__name__}: {e}); items stay queued")
+            return f"not started ({type(e).__name__})"
+
+
+def drain_mode(arg=None):
+    m = (arg or os.environ.get("CLOSEOUT_DRAIN") or "detached").strip().lower()
+    return m if m in ("detached", "inline", "off") else "detached"
+
+
+def _drain_run_dir(root: Path, item):
+    rd = Path(item.get("run_dir") or "")
+    if item.get("run_dir") and rd.is_dir():
+        return rd / "deferred"
+    return cq.qdir(root) / "drain-logs" / item.get("call8", "unknown")
+
+
+def drain_item(root: Path, item, shadow: bool):
+    """Apply one queued item. Returns a report dict; marks done or fail on the queue. Never raises."""
+    call8, step = item["call8"], item["step"]
+    run = Run(call8, None, root, shadow, _drain_run_dir(root, item), argparse.Namespace(resume=False))
+    t = now()
+    run.log = item.get("log")
+    run.ctx = {"STAMP": stamp_human(t), "ISO": t.isoformat(timespec="seconds"), "CALL8": call8,
+               "LOG": item.get("log") or f"relay-{call8}"}
+    rep = {"id": item["id"], "call8": call8, "step": step}
+    t0 = time.perf_counter()
+    try:
+        if step == "epicenter":
+            result = run.deferred_epicenter(item)
+        elif step in DEFERRED_TARGET:
+            result = run.deferred_text(item)
+        else:
+            raise Refused(f"unknown deferred step {step!r}")
+        cq.mark(root, item["id"], "done", result=str(result)[:500], warnings=run.warnings[:5])
+        rep.update(ok=True, result=result)
+        run.event("deferred_done", step=step, id=item["id"], result=str(result)[:300])
+    except (SystemExit, Exception) as e:  # noqa: BLE001  a failed item stays queued; the call's close is unaffected
+        err = str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        try:
+            cq.mark(root, item["id"], "fail", error=err[:1000])
+        except Exception:  # noqa: BLE001
+            pass
+        rep.update(ok=False, error=err[:500])
+        try:
+            run.event("deferred_failed", step=step, id=item["id"], error=err[:300])
+        except Exception:  # noqa: BLE001
+            pass
+    rep["ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    rep["warnings"] = run.warnings
+    alias = run.state.get("root_alias")
+    if alias and Path(alias).is_symlink() and os.readlink(alias) == str(run.root):
+        Path(alias).unlink()
+    if "contemplation_walk" in run.state:
+        rep["contemplation_walk"] = run.state["contemplation_walk"]
+    try:
+        rd = run.run_dir
+        rd.mkdir(parents=True, exist_ok=True)
+        with open(rd / "deferred.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(rep, at=now().isoformat(timespec="seconds")), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return rep
+
+
+def drain(root: Path, max_items: int = DRAIN_MAX_DEFAULT, shadow: bool | None = None):
+    """Stage 2: apply up to max_items pending items, oldest first. One drain at a time per tree."""
+    root = Path(root).resolve()
+    shadow = (root != LIVE_ROOT) if shadow is None else shadow
+    if not shadow and not driver_enabled():
+        return {"drained": 0, "note": "close-out driver is OFF; live queue left as it is"}
+    with cq.lock(root, "drain", blocking=False) as got:
+        if not got:
+            return {"drained": 0, "note": "another drain is running"}
+        items = cq.pending(root)[:max(0, int(max_items))]
+        reps = [drain_item(root, it, shadow) for it in items]
+    return {"drained": sum(1 for r in reps if r.get("ok")), "failed": sum(1 for r in reps if not r.get("ok")),
+            "items": reps, "pending_after": cq.summary(root)["pending"]}
 
 
 def _dt(s):
@@ -1230,7 +1434,8 @@ def cmd_run(a):
     r = Run(call8, a.notes, root, shadow, run_dir, a)
     if a.resume:
         old = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
-        r.state.update({k: old[k] for k in ("done", "raw_before", "log", "log_kind", "relay_start", "relay_end", "ended") if k in old})
+        r.state.update({k: old[k] for k in ("done", "raw_before", "log", "log_kind", "relay_start", "relay_end", "ended",
+                                            "deferred_ids") if k in old})
         r.state["resumed_from"] = old.get("failed_step")
         r.state["done"] = [d for d in r.state["done"] if d != "preflight"]
         # finish_preflight() only runs after relay_dump; on resume that step is skipped, so copy
@@ -1394,6 +1599,11 @@ def main(argv=None):
     r.add_argument("call8"); r.add_argument("--notes", required=True)
     r.add_argument("--root"); r.add_argument("--shadow", action="store_true"); r.add_argument("--scratch", action="store_true")
     r.add_argument("--run-dir"); r.add_argument("--resume", action="store_true")
+    r.add_argument("--drain", choices=("detached", "inline", "off"),
+                   help="stage 2 after a successful stage 1 (default: $CLOSEOUT_DRAIN or detached)")
+    dr = sp.add_parser("drain"); dr.add_argument("--root"); dr.add_argument("--max", type=int, default=DRAIN_MAX_DEFAULT)
+    dr.add_argument("--shadow", action="store_true")
+    qu = sp.add_parser("queue"); qu.add_argument("--root")
     c = sp.add_parser("compare")
     c.add_argument("--driver", required=True); c.add_argument("--manual", required=True)
     c.add_argument("--manual-root"); c.add_argument("--out")
@@ -1407,6 +1617,15 @@ def main(argv=None):
             return cmd_run(a)
         if a.cmd == "compare":
             return cmd_compare(a)
+        if a.cmd == "drain":
+            root = Path(a.root).resolve() if a.root else LIVE_ROOT
+            out = drain(root, a.max, shadow=True if a.shadow else None)
+            out["at"] = now().isoformat(timespec="seconds")
+            print(json.dumps(out, ensure_ascii=False, default=str))
+            return 0
+        if a.cmd == "queue":
+            print(json.dumps(cq.summary(Path(a.root).resolve() if a.root else LIVE_ROOT), ensure_ascii=False))
+            return 0
         if a.cmd == "deps":
             problems, notes = deps(Path(a.root).resolve() if a.root else LIVE_ROOT)
             print(json.dumps({"ok": not problems, "problems": problems, "notes": notes, "toggle_enabled": driver_enabled(),

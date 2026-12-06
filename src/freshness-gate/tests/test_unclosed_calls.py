@@ -1,5 +1,9 @@
 """Tests for unclosed_calls.py and relay_closeout.py. Temp fixtures only, except one read-only replay of the
 real Nov 17-18 miss (real MANIFEST, raw logs and relay records, the pre-close-out SUMMARIES backup)."""
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 import hashlib, io, json, os, shutil, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -11,9 +15,9 @@ import unclosed_calls as uc
 import relay_closeout as rc
 import archive_call as ac
 
-REAL_T = Path("/workspace/iris/ai-memory/transcripts")
+REAL_T = Path(f"{PROJECT_ROOT}/ai-memory/transcripts")
 REAL_RELAY = Path("/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls")
-OLD_SUMMARIES = sorted(Path("/workspace/iris/backups").glob("closeout-2026-11-18-*/SUMMARIES.md"))
+OLD_SUMMARIES = sorted(Path(f"{PROJECT_ROOT}/backups").glob("closeout-2026-11-18-*/SUMMARIES.md"))
 BASE_MS = 1795019008766  # 2026-11-18 9:23:28 AM MST
 
 

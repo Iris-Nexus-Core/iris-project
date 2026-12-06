@@ -55,6 +55,14 @@ class MockTransport:
                                  latency_s=time.monotonic() - t0,
                                  meta={"calls": len(self.sent)})
 
+    def send_request(self, messages, rendered: str = "") -> TransportResponse:
+        """api_loop: takes the complete API messages list. Offline; fake reply (canned if given)."""
+        t0 = time.monotonic()
+        self.sent.append(messages)
+        text = self.canned.pop(0) if self.canned else f"[mock reply, request had {len(messages)} messages]"
+        return TransportResponse(text=text, transport=self.name, latency_s=time.monotonic() - t0,
+                                 meta={"calls": len(self.sent)})
+
     def health(self) -> dict[str, Any]:
         return {"ok": True, "transport": self.name, "detail": "offline mock"}
 
@@ -111,6 +119,18 @@ class GrokBotWindowTransport:
         return TransportResponse(text=out, transport=self.name, latency_s=lat,
                                  meta={"raw_reply": reply, "conscious_pass": cp.get("decision"), "reasons": cp.get("reasons")})
 
+    def send_request(self, messages, rendered: str = "") -> TransportResponse:
+        """api_loop (2026-12-03): paste the rendered request, read the reply back. NOTHING else: no triage, no
+        review (voice_loop does those after). Strippable: delete this method with the window and implement the
+        same signature on XaiApiTransport, which sends `messages` as-is."""
+        G = self._win()
+        before = G.read_assistant()
+        t0 = time.monotonic()
+        G.paste_send(rendered)
+        reply = G.read_new(before, rendered)
+        return TransportResponse(text=(reply or "").strip(), transport=self.name, latency_s=time.monotonic() - t0,
+                                 meta={"rendered_chars": len(rendered)})
+
     def health(self) -> dict[str, Any]:
         try:
             G = self._win()
@@ -139,6 +159,11 @@ class XaiApiTransport:
 
     def send(self, packaged) -> TransportResponse:
         raise NotImplementedError("XaiApiTransport is a stub; enabling it is a later, approved step.")
+
+    def send_request(self, messages, rendered: str = "") -> TransportResponse:
+        # api_loop slot: would POST `messages` unchanged to /chat/completions. Not implemented; the API bills
+        # separately from SuperGrok and needs Drayden's explicit OK first.
+        raise NotImplementedError("XaiApiTransport.send_request is a stub; enabling it is a later, approved step.")
 
     def health(self) -> dict[str, Any]:
         return {"ok": False, "transport": self.name, "detail": "stub, not implemented",

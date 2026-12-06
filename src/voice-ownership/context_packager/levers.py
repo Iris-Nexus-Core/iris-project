@@ -256,7 +256,9 @@ def _src_or_disk(sources: dict, key: str) -> str:
 
 def main_thread_end_text(main_text: str) -> str:
     keep = [l for l in (main_text or "").splitlines() if l.startswith(("Main thread:", "Next:"))]
-    return (">>> MAIN THREAD (repeat; carried-forward state)\n" + "\n".join(keep)) if keep else ""
+    m = re.search(r"last carried (\d{4}-\d\d-\d\d \d{1,2}:\d\d [AP]M MST)", main_text or "")     # 2026-12-01: never read as current
+    tag = f"carried forward from the last close-out, last carried {m.group(1)}; NOT current" if m else "carried-forward state; NOT current"
+    return (f">>> MAIN THREAD (repeat; {tag})\n" + "\n".join(keep)) if keep else ""
 
 
 def per_turn_sections_v2(levers: dict, sources: dict[str, str]) -> list[Piece]:

@@ -1,0 +1,7 @@
+{
+  "_comment": "Master switch for the anti-interruption scaffold (the layer stacked on top of the mic loop). true = on, false = off. Code is kept in place either way. Env override: ANTI_INTERRUPTION_SCAFFOLD_ENABLED=1|0. Not gated: never talk over the user while he speaks (BH-20) and the cut-off restate rule. Requested by Drayden, voice call 2de6b802, 2026-11-18 9:25 AM MST. See /workspace/iris/jobs/anti-interruption-toggle/README.md.",
+  "anti_interruption_scaffold": {
+    "enabled": false
+  },
+  "_set_off": "Set to false 2026-11-18 per Drayden (voice, 9:26 AM MST): built, backed up, tested both ways, then switched off. Flip back to true to re-enable."
+}

@@ -154,7 +154,8 @@ def merge_turns(lines: list[Speech], gap_s: float = 4.0, chars: int = 360) -> li
     res = []
     for s in out:
         t = s.text
-        if len(t) > chars:
+        # 2026-12-05 uncap (call f9cb641a): Drayden's lines are never clipped here. Iris still uses `chars`.
+        if s.who != "Drayden" and len(t) > chars:
             h = int(chars * 0.45)
             t = t[:h].rstrip() + " [cut] " + t[-(chars - h - 7):].lstrip()
         res.append(Speech(s.t, s.who, t))
@@ -389,7 +390,7 @@ def resolve_epicenter(epi_text: str, items: list[dict], now_t: float, call_start
                 key = am.group(1) if am else ""
                 hit = by_id.get(key) or next((v for k, v in by_id.items() if key and k.startswith(key)), None)
                 if hit:
-                    txt = _clip(hit["text"], c["epicenter_text_chars"]) if hit["kind"] == "relay" else re.sub(r"\s+", " ", hit["text"]).strip()  # Iris full (2026-12-05)
+                    txt = re.sub(r"\s+", " ", hit["text"]).strip()  # 2026-12-05: relay (his) uncapped; Iris already full
                     ln = ln.replace('"[see anchor]"', ('"' + txt + '"') if hit["kind"] == "relay" else ('spoken "' + txt + '"')).replace('spoken spoken', 'spoken')
         out_body.append(ln)
     if c["fresh_entries"]:
@@ -401,7 +402,7 @@ def resolve_epicenter(epi_text: str, items: list[dict], now_t: float, call_start
             if exclude_from is not None and it["t"] >= exclude_from - 1:
                 continue
             kind = "relay" if it["kind"] == "relay" else "reply"
-            txt = _clip(it["text"], c["epicenter_text_chars"]) if kind == "relay" else re.sub(r"\s+", " ", it["text"]).strip()  # Iris full (2026-12-05)
+            txt = re.sub(r"\s+", " ", it["text"]).strip()  # 2026-12-05: relay (his) uncapped; Iris already full
             n += 1
             out_body.append(f'Ep-live-{n:02d} {it["who"]} {fmt_clock(it["t"])} [{kind} {it["thread"]}] '
                             + ('"' + txt + '"' if kind == "relay" else 'spoken "' + txt + '"')
@@ -481,7 +482,7 @@ def epicenter_from_conversation(epi_text: str, speech: list[Speech], call_start:
     ents = ents[-c["epicenter_max_entries"]:]
     body = []
     for n, s in ents:
-        txt = _clip(s.text, c["epicenter_text_chars"])
+        txt = s.text if s.who == "Drayden" else _clip(s.text, c["epicenter_text_chars"])
         if s.who == "Drayden":
             body.append(f'Ep-loop-{n} Drayden {fmt_clock(s.t)} [asr t{n}] "{txt}"')
         else:
@@ -516,7 +517,7 @@ def epicenter_from_loop(epi_text: str, ex: list[dict], call_start: float | None,
            f"# The saved epicenter file (call {call.group(1) if call else '?'}, updated {when}) is stale and left out."]
     body = []
     for e in ents:
-        txt = _clip(e["text"], c["epicenter_text_chars"])
+        txt = e["text"] if e["who"] == "Drayden" else _clip(e["text"], c["epicenter_text_chars"])
         body.append(f'Ep-loop-{e["turn"]} {e["who"]} {fmt_clock(e["t"])} [' + ("asr" if e["who"] == "Drayden" else "reply")
                     + f' t{e["turn"]}] ' + ('"' + txt + '"' if e["who"] == "Drayden" else 'spoken "' + txt + '"'))
     return "\n".join(hdr + body)

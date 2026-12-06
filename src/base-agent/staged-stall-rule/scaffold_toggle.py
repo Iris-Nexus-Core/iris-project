@@ -23,7 +23,25 @@ from pathlib import Path
 KEY = "anti_interruption_scaffold.enabled"
 ENV_VALUE = "ANTI_INTERRUPTION_SCAFFOLD_ENABLED"
 ENV_PATH = "ANTI_INTERRUPTION_SCAFFOLD_CONFIG"
-MASTER_PATH = Path("/workspace/iris/config/anti_interruption_scaffold.json")
+def _iris_project_root():
+    """Project root from paths.py (2026-11-24, code review Stage 2). Returns None when this copy
+    runs outside the project or paths.py cannot be loaded; the line below then falls back to this
+    module's own folder or config search, so a copied module keeps working."""
+    try:
+        import importlib.util as _ilu, pathlib as _pl
+        for _d in _pl.Path(__file__).resolve().parents:
+            if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir():
+                _s = _ilu.spec_from_file_location("iris_paths", _d / "paths.py")
+                _m = _ilu.module_from_spec(_s)
+                _s.loader.exec_module(_m)
+                return _pl.Path(_m.PROJECT_ROOT)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+PROJECT_ROOT = _iris_project_root()
+MASTER_PATH = (PROJECT_ROOT / "config" / "anti_interruption_scaffold.json") if PROJECT_ROOT else None  # None: config/ folder search below
 FILE_NAME = "anti_interruption_scaffold.json"
 DISABLED_MESSAGE = "anti-interruption scaffold disabled (anti_interruption_scaffold.enabled = false)"
 

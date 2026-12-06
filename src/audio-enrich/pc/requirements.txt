@@ -1,0 +1,7 @@
+# Iris audio enrichment, PC side. Installed 2026-11-24 ~11:49 PM MST into audio-features\.venv ONLY
+# (Drayden approved the build; the call-capture venv was not touched):
+numpy>=1.21        # 2.5.5 installed
+sounddevice>=0.4   # 0.5.6
+av>=12             # 19.0.2 (libopus inside) - Opus encoder for the audio door
+websockets>=13     # 17.4 - doors server
+# Not needed: scipy, any model, speech-to-text.

@@ -125,8 +125,17 @@ def same_title(seen: str, want: str) -> bool:
 
 
 def header_title() -> str:
-    # the header pill floats over chat text; the selected-bot label under the big sidebar avatar is stable
-    txt, _ = ocr("selected") if "selected" in CFG["regions_rel"] else ocr("header")
+    # 2026-12-03 3:39 PM MST: sidebar is icons only; the "selected" label region OCRs blank, which crashed
+    # voice_loop on the opener (PermissionError header ''). Prefer the selected label when it actually reads;
+    # otherwise fall back to the header name pill. Guard still requires the title to match send_target (Iris).
+    txt = ""
+    if "selected" in CFG["regions_rel"]:
+        txt, _ = ocr("selected")
+        words = [w for w in re.findall(r"[A-Za-z0-9][\w' -]*", txt) if w.strip() and w.strip().lower() != "share"]
+        if not " ".join(w.strip() for w in words).strip():
+            txt, _ = ocr("header")
+    else:
+        txt, _ = ocr("header")
     words = [w for w in re.findall(r"[A-Za-z0-9][\w' -]*", txt) if w.strip() and w.strip().lower() != "share"]
     return " ".join(w.strip() for w in words).strip()
 

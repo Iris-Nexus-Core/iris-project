@@ -1,0 +1,4 @@
+# OwnedAppCaptureSource.windows - installed into iris-capture\.venv ONLY (never the audio-features or call-capture venvs)
+numpy>=1.21
+soundcard>=0.4.3      # WASAPI mic + loopback (pure Python/cffi; 0.4.3+ works with numpy 2)
+websockets>=13        # same library the audio pipe already uses (17.4 on the box)

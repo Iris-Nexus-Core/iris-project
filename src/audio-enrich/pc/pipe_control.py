@@ -20,7 +20,7 @@ import uuid
 
 NTFY_BASE = "https://ntfy.sh"
 MAX_AGE_S = 300
-CMDS = ("start", "status")
+CMDS = ("start", "status", "call_end")
 
 
 def _k(token, label):

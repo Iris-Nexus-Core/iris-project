@@ -142,6 +142,11 @@ def segments(lines: list[dict]) -> list[dict]:
     for ln in lines:
         sid = ln["source"].get("stretch") if ln["surface"] == "chat" else None
         tag = ("chat", sid) if ln["surface"] == "chat" else ("call", None)
+        if (cur is None and ln.get("kind") == "turn" and segs and segs[-1]["_tag"] == tag and segs[-1]["ended_by"]
+                and _epoch_safe(ln["time"]) - _epoch_safe(segs[-1]["ended_by"]["time"]) <= 120):
+            segs[-1]["lines"] += 1           # a literal turn timed just after the end notice belongs to that call
+            segs[-1]["peak_weight"] = max(segs[-1]["peak_weight"], ln["weight"]["weight"])
+            continue
         if cur is None or cur["_tag"] != tag:
             cur = {"_tag": tag, "surface": ln["surface"], "stretch": sid, "from": ln["time"], "to": ln["time"],
                    "first_n": ln["n"], "last_n": ln["n"], "lines": 0, "peak_weight": 0, "ended_by": None}
@@ -240,7 +245,8 @@ def write_meta_view(lines: list[dict], packet: dict, source_rows: int | None = N
     view_lines, retro = with_overlays(ordered)
     segs = segments(ordered)
     ends = [r for r in ordered if r["kind"] == "end"]
-    last_call = next((r for r in reversed(ordered) if r["surface"] == "call"), None)
+    # literal call-file turns can carry a time a moment after the capture's end notice; they never reopen a call
+    last_call = next((r for r in reversed(ordered) if r["surface"] == "call" and r.get("kind") != "turn"), None)
     last_chat = next((r for r in reversed(ordered) if r["surface"] == "chat"), None)
     bm = C.read_json(C.CHAT_ARCHIVE / "bookmark.json", {}) or {}
     ep = C.EPICENTER.read_bytes() if C.EPICENTER.exists() else b""
@@ -268,6 +274,8 @@ def write_meta_view(lines: list[dict], packet: dict, source_rows: int | None = N
               "weighted_lines": sum(1 for r in lines if r["weight"]["level"]),
               "landed_live": sum(1 for r in lines if r.get("landed") == "live"),
               "landed_reconcile": sum(1 for r in lines if r.get("landed") == "reconcile"),
+              "literal_turns": sum(1 for r in lines if r.get("fidelity") == "literal"),
+              "superseded_relays": len(((C.read_json(C.SUPERSEDES, {}) or {}).get("supersedes") or {})),
               "retro": retro, "bytes": C.WARM.stat().st_size if C.WARM.exists() else 0}
     meta = {"schema": 2, "built_at": C.now_s(), "built_by": f"thread holder demon ({mode})",
             "warm_thread": str(C.WARM), "warm_thread_sha256": body_sha,
@@ -284,13 +292,16 @@ def write_meta_view(lines: list[dict], packet: dict, source_rows: int | None = N
                         "tap_spool": str(C.TAP_SPOOL)}}
     C.write_json(C.WARM_META, meta)
     tail = view_lines[-60:]
+    superseded = set(((C.read_json(C.SUPERSEDES, {}) or {}).get("supersedes") or {}).keys())
     v = [f"# Warm thread — held from the inside (updated {meta['built_at']}, {mode})",
          f"Chain cycle {pointer['chain_cycle']} sha {pointer['chain_sha']} (prev {pointer['chain_prev']}), "
          f"written {pointer['chain_written_at']}, session {pointer['chain_session']}.",
          f"Last call end: {pointer['last_call_end']}. Last chat line: {pointer['last_chat_line']}.",
          f"{counts['lines']} lines verbatim ({counts['by_surface']}), {counts['weighted_lines']} carried weight on landing, "
          f"{counts['landed_live']} landed live. Relay lines are the call agent's account of Drayden's words, not his "
-         "literal words. Iris lines are her written replies on the call (the spoken text is not visible on the box).", "",
+         "literal words; where the official call record was readable, his exact words land as {literal} turns and the relay "
+         "row is marked {superseded by literal}. Iris lines are her written replies on the call, plus her spoken turns "
+         "({literal}, variant spoken) from the official record when it exists.", "",
          "## Last 60 lines, verbatim (time order)"]
     for r in tail:
         w = f" {{imp:{r['weight']['level']} {'+'.join(r['weight']['kinds'])}}}" if r["weight"]["level"] else ""
@@ -301,6 +312,10 @@ def write_meta_view(lines: list[dict], packet: dict, source_rows: int | None = N
             w += f" {{mark:{'+'.join(mk)}}}"
         if r.get("late"):
             w += " {late}"
+        if r.get("fidelity") == "literal":
+            w += " {literal}"
+        if r["key"] in superseded:
+            w += " {superseded by literal}"
         v.append(f"- [{r['n']}] {r['time']} {r['surface']} {r['role']}{w}: {r['text']}")
     C.atomic_write(C.WARM_VIEW, ("\n".join(v) + "\n").encode("utf-8"))
     return meta

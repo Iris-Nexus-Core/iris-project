@@ -60,24 +60,25 @@ class Base(unittest.TestCase):
 
 class TestSizeAndEviction(Base):
     def test_six_entries_max_and_ledger_has_pointers_only(self):
-        for i in range(5):
+        # 2026-11-28 load-in redesign: 20 entries (10 exchanges), was 6
+        for i in range(12):
             self.turn(f"question number {i} about the pipe", prev_reply=f"answer number {i} on the pipe")
         es = self.entries()
-        self.assertEqual(len(es), 6)
+        self.assertEqual(len(es), ep.MAX_ENTRIES)
         rows = [json.loads(l) for l in self.ledger.read_text().splitlines()]
-        self.assertEqual(len(rows), 10 - 6)  # 5 replies + 5 questions
+        self.assertEqual(len(rows), 24 - ep.MAX_ENTRIES)  # 12 replies + 12 questions
         for r in rows:
             self.assertNotIn("text", r)
             self.assertEqual(r["reason"], "evicted")
             self.assertIn("anchor", r)
             for v in r.values():
                 self.assertNotIn("question number", json.dumps(v))
-        self.assertTrue(es[-1]["text"].startswith("question number 4"))
+        self.assertTrue(es[-1]["text"].startswith("question number 11"))
 
     def test_byte_cap_trims_oldest_to_pointer_first_newest_intact(self):
-        long = lambda tag: (tag + " ") * 60  # ~300+ chars each
+        long = lambda tag: (tag + " ") * 60  # ~540 chars each (2026-11-28: 6 exchanges to pass the 4,800 B cap)
         self.turn(long("drayden0"))
-        for i in range(1, 3):
+        for i in range(1, 6):
             self.turn(long(f"drayden{i}"), prev_reply=long(f"iris{i}"))
         self.run_ep("focus", "--call", "cccccccc", "--quiet", "--topic", "t" * 80, "--open", "o" * 120,
                     "--waiting", "w" * 120, "--owed", "x" * 80)
@@ -148,9 +149,10 @@ class TestMergeAndTrim(Base):
             self.assertTrue(m.called)
 
     def test_truncation_drayden_first60_last200(self):
-        t = "A" * 100 + "M" * 100 + "Z" * 200
+        # 2026-11-28 load-in redesign: first 120 + [cut] + last 370 above 500 chars (was 60/200 above 280)
+        t = "A" * 200 + "M" * 100 + "Z" * 400
         out = ep.trim(t, "Drayden")
-        self.assertEqual(out, "A" * 60 + " [cut] " + "Z" * 200)
+        self.assertEqual(out, "A" * 120 + " [cut] " + "Z" * 370)
         self.assertLessEqual(len(out), ep.ENTRY_CHARS)
         self.assertEqual(ep.trim("short", "Drayden"), "short")
         x = "y" * 280
@@ -339,7 +341,7 @@ class TestRealRelayDryRun(Base):
         self.run_ep("turn", "--relay", str(REAL_RELAY), "--quiet")
         self.assertEqual(REAL_RELAY.read_bytes(), before)
         es = self.entries()
-        self.assertEqual(len(es), 6)
+        self.assertEqual(len(es), ep.MAX_ENTRIES)   # 2026-11-28: 20 (was 6)
         self.assertLessEqual(len(self.buf.read_bytes()), ep.MAX_BYTES)
         self.assertTrue(all(e["anchor"].startswith("relay-437dc851#L") for e in es))
 

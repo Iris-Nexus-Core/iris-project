@@ -60,14 +60,71 @@ def is_repeat(text: str, history: list[str] | None, min_overlap: int = 4, ratio:
     return False
 
 
+# Active-rules overlay (context cortex evaluate-and-adjust loop, Drayden, live call 77659293, 2026-11-28 10:54 PM
+# MST). Weights and EXTRA literal phrases adopted between calls from live_cortex/adjustments/active_rules.json.
+# Built-in patterns are never removed; any error -> the fixed rules above, unchanged.
+_ARM = {"m": None, "tried": False, "rx": {}}
+
+
+def _active_rules():
+    if not _ARM["tried"]:
+        _ARM["tried"] = True
+        try:
+            import importlib.util as _u
+            import os as _os
+            f = _os.environ.get("IRIS_ACTIVE_RULES_MODULE") or \
+                "/workspace/iris/jobs/voice-ownership/live_cortex/active_rules.py"
+            sp = _u.spec_from_file_location("iris_active_rules_imp", f)
+            m = _u.module_from_spec(sp); sp.loader.exec_module(m)
+            _ARM["m"] = m
+        except Exception:
+            _ARM["m"] = None
+    return _ARM["m"]
+
+
+def weights() -> dict:
+    w = dict(WEIGHT)
+    try:
+        m = _active_rules()
+        if m:
+            for k, v in m.overrides("importance.WEIGHT.").items():
+                if k in w:
+                    w[k] = v
+    except Exception:
+        return dict(WEIGHT)
+    return w
+
+
+def _extra_rx(kind: str):
+    try:
+        m = _active_rules()
+        phrases = tuple(m.get(f"importance.extra_phrases.{kind}", []) or []) if m else ()
+    except Exception:
+        return None
+    if not phrases:
+        return None
+    key = (kind, phrases)
+    if key not in _ARM["rx"]:
+        _ARM["rx"][key] = re.compile(r"(?i)\b(" + "|".join(re.escape(x.strip()) for x in phrases) + r")\b")
+    return _ARM["rx"][key]
+
+
+def _hit(kind: str, text: str) -> bool:
+    if _R[kind].search(text):
+        return True
+    rx = _extra_rx(kind)
+    return bool(rx and rx.search(text))
+
+
 def score(text: str, speaker: str = "Drayden", history: list[str] | None = None) -> dict:
     """{'level': 'high'|'medium'|None, 'kinds': [...], 'weight': int, 'label': LABEL}. Iris lines -> level None."""
     if speaker != "Drayden" or not (text or "").strip():
         return {"level": None, "kinds": [], "weight": 0, "label": LABEL}
-    kinds = [k for k in ORDER if k != "repeat" and _R[k].search(text)]
+    kinds = [k for k in ORDER if k != "repeat" and _hit(k, text)]
     if is_repeat(text, history):
         kinds.append("repeat")
-    w = max((WEIGHT[k] for k in kinds), default=0)
+    wt = weights()
+    w = max((wt[k] for k in kinds), default=0)
     lvl = "high" if w >= 3 else ("medium" if w == 2 else None)
     return {"level": lvl, "kinds": kinds, "weight": w, "label": LABEL}
 

@@ -50,7 +50,8 @@ class Overflow(unittest.TestCase):
         h.overflow_append("X", "y")
         t = h.render()
         self.assertIn("- overflow: AM:hot/HOT_OVERFLOW.md (", t)
-        self.assertLess(t.find("- overflow:"), t.find("## PRESENT SHAPE"))      # in START HERE
+        # in START HERE (2026-11-28 load-in redesign: present shape is no longer embedded; START HERE still precedes the rest)
+        self.assertLess(t.find("- overflow:"), t.find("## STANDING RULES"))
 
     def test_move_wwa_is_verbatim_and_removes_source_line(self):
         h.move_wwa("Open threads", "move me")

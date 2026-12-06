@@ -56,7 +56,7 @@
  },
  "packet_profile": "v2",
  "packet_levers_v2": {
-  "_doc": "Load-in redesign (Drayden, live call 77659293, 2026-11-28 10:08 PM MST; built 10:20 PM MST). layout v2: load-time identity_core + GUARDRAILS (unchanged), then main_thread (MAIN THREAD + OPEN ASKS), pinned, epicenter (10 exchanges; recent_turns folded in), recent_raw (newest raw lines of the last closed calls; filler, trimmed first, newest kept), main_thread_end (repeat at the bottom). where_we_are, recent_turns, present_shape, rolling_summary are not in v2 (files stay on disk; close-out keeps writing them). Used by the per-turn SHADOW packet only (transport is mock; nothing reaches the voice model). The legacy 'packet_levers' stays the baseline() the Qwen cortex/close-out shadow compare against.",
+  "_doc": "Load-in redesign (Drayden, live call 77659293, 2026-11-28 10:08 PM MST; built 10:20 PM MST). layout v2: load-time identity_core + GUARDRAILS (unchanged), then main_thread (MAIN THREAD + OPEN ASKS), pinned, epicenter (10 exchanges; recent_turns folded in), recent_raw (newest raw lines of the last closed calls; filler, trimmed first, newest kept), main_thread_end (repeat at the bottom). where_we_are, recent_turns, present_shape, rolling_summary are not in v2 (files stay on disk; close-out keeps writing them). Used by the per-turn SHADOW packet only (transport is mock; nothing reaches the voice model). The legacy 'packet_levers' stays the baseline() the Qwen cortex/close-out shadow compare against. Package fixes 2026-12-01 (Drayden t3307s): live_tail (last ~120 s of raw speech before the turn), recent_raw now carries THIS call's own raw turns (previous call's end only as marked continuity while the call is young), epicenter stubs '[see anchor]' resolved and newer relayed requests/replies appended from the live capture (max 20 entries), epicenter cap 1300 -> 1500. Implemented in context_packager/live_context.py and wired in shadow_pipeline/shadow_watcher.py; legacy packet_levers untouched.",
   "layout": "v2",
   "recent_words_tokens": 0,
   "pinned_notes": {
@@ -74,7 +74,11 @@
    },
    "epicenter": {
     "include": true,
-    "cap_tokens": 1300
+    "cap_tokens": 1500
+   },
+   "live_tail": {
+    "include": true,
+    "cap_tokens": 300
    },
    "recent_raw": {
     "include": true,
@@ -93,6 +97,18 @@
    "include": false,
    "cap_tokens": 0
   },
-  "total_cap_tokens": 8000
+  "total_cap_tokens": 8000,
+  "live_context": {
+   "enabled": true,
+   "tail_window_s": 120,
+   "tail_cap_tokens": 300,
+   "line_chars": 360,
+   "current_call_min_span_s": 90,
+   "continuity_tokens": 250,
+   "epicenter_max_entries": 20,
+   "epicenter_text_chars": 260,
+   "fresh_entries": true,
+   "resolve_anchors": true
+  }
  }
 }

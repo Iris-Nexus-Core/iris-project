@@ -95,12 +95,14 @@ class Env(unittest.TestCase):
         return self.spawn([str(ROOT / "box/text_receiver.py"), "--connect", url, "--token-file", str(self.tmp / "box"),
                            "--out", str(self.out), "--pid-file", str(self.tmp / "rc.pid")], "recv-connect")
 
-    def relay(self, port=None):
+    def relay(self, port=None, announce=False):
         port = port or free_port()
-        cfg = self.tmp / "cfg.json"; cfg.write_text(json.dumps({"port": port}))
+        cfg = self.tmp / "cfg.json"
+        cfg.write_text(json.dumps({"port": port, "publish_url_via_ntfy": bool(announce)}))
+        extra = ["--announce-url", f"ws://127.0.0.1:{port}"] if announce else []
         p = self.spawn([str(ROOT / "pc-staged/pc_relay.py"), "--token-file", str(self.tmp / "box"),
                         "--phone-token-file", str(self.tmp / "phone"), "--config", str(cfg),
-                        "--run-dir", str(self.tmp / "relay-run")], "relay")
+                        "--run-dir", str(self.tmp / "relay-run"), *extra], "relay")
         wait_port(port); return port, p
 
 
@@ -263,6 +265,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
     def do_GET(self):
         self.send_response(200); self.end_headers()
+        if "poll=1" in self.path:                      # one-shot poll: return cached messages and close
+            for m in list(Handler.msgs):
+                if self.path.startswith("/" + m["topic"] + "/json"):
+                    self.wfile.write((json.dumps(m) + "\n").encode())
+            return
         sent = 0; end = time.time() + 2
         while time.time() < end:
             for m in Handler.msgs[sent:]:
@@ -305,6 +312,133 @@ class HandoffTests(Env):
             for p in self.procs:
                 p.terminate()
             srv.shutdown()
+
+
+class PhoneDiscoveryTests(Env):
+    """Sealed ntfy hand-off for the phone (approved 2026-11-19). Local fake ntfy only; nothing leaves 127.0.0.1."""
+    def setUp(self):
+        super().setUp()
+        self.srv = FakeNtfy(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        os.environ["TEXTLINK_NTFY_BASE"] = self.base
+
+    def tearDown(self):
+        os.environ.pop("TEXTLINK_NTFY_BASE", None)
+        super().tearDown()
+        self.srv.shutdown()
+
+    def raw_topic(self, token):
+        return [m["message"] for m in Handler.msgs if m["topic"] == tl.topic(token)]
+
+    def wait_ann(self, token, n, t=10):
+        end = time.time() + t
+        while time.time() < end:
+            a = tl.fetch_announcements(token)
+            if len(a) >= n:
+                return a
+            time.sleep(0.1)
+        return tl.fetch_announcements(token)
+
+    def test_relay_publishes_both_sealed_messages_and_stops(self):
+        port, relay = self.relay(announce=True)
+        box = self.wait_ann(self.box_tok, 1); ph = self.wait_ann(self.phone_tok, 1)
+        self.assertEqual(len(box), 1); self.assertEqual(len(ph), 1)
+        self.assertEqual(box[0]["url"], f"ws://127.0.0.1:{port}/down")
+        self.assertEqual(ph[0]["url"], f"ws://127.0.0.1:{port}/up")
+        self.assertEqual(box[0]["session"], ph[0]["session"])
+        self.assertNotEqual(tl.topic(self.box_tok), tl.topic(self.phone_tok))
+        # nothing readable on the wire: no URL, port, session or token in either topic's raw payloads
+        for raw in self.raw_topic(self.box_tok) + self.raw_topic(self.phone_tok):
+            for needle in (str(port), "/up", "/down", "relay-", self.box_tok, self.phone_tok, "start"):
+                self.assertNotIn(needle, raw)
+        self.assertEqual(tl.current_start(ph)["url"], f"ws://127.0.0.1:{port}/up")
+        (self.tmp / "relay-run" / "STOP").touch(); relay.wait(15)
+        ph = self.wait_ann(self.phone_tok, 2); box = self.wait_ann(self.box_tok, 2)
+        self.assertEqual([o["type"] for o in ph], ["start", "stop"])
+        self.assertEqual([o["type"] for o in box], ["start", "stop"])
+        self.assertIsNone(tl.current_start(ph), "a stopped relay is not offered to the phone")
+
+    def test_wrong_token_cannot_unseal(self):
+        self.relay(announce=True)
+        self.wait_ann(self.phone_tok, 1)
+        phone_raw = self.raw_topic(self.phone_tok); box_raw = self.raw_topic(self.box_tok)
+        self.assertTrue(phone_raw and box_raw)
+        stranger = secrets.token_hex(32)
+        for raw in phone_raw:
+            self.assertIsNone(tl.unseal(self.box_tok, raw, tl.PHONE_MAX_AGE_S))
+            self.assertIsNone(tl.unseal(stranger, raw, tl.PHONE_MAX_AGE_S))
+            tampered = raw[:30] + ("A" if raw[30] != "A" else "B") + raw[31:]
+            self.assertIsNone(tl.unseal(self.phone_tok, tampered, tl.PHONE_MAX_AGE_S))
+        for raw in box_raw:
+            self.assertIsNone(tl.unseal(self.phone_tok, raw, tl.PHONE_MAX_AGE_S))
+        self.assertEqual(tl.fetch_announcements(stranger), [])
+        # a foreign token posting into the phone topic is ignored, not followed
+        Handler.msgs.append({"id": "x", "event": "message", "topic": tl.topic(self.phone_tok),
+                             "message": tl.seal(stranger, {"type": "start", "url": "wss://evil.example/up",
+                                                           "session": "evil", "t": time.time() + 5})})
+        self.assertNotEqual(tl.current_start(tl.fetch_announcements(self.phone_tok))["session"], "evil")
+
+    def test_current_start_rules(self):
+        t = time.time()
+        a = [{"type": "start", "url": "wss://a/up", "session": "A", "t": t - 30},
+             {"type": "start", "url": "wss://b/up", "session": "B", "t": t - 20}]
+        self.assertEqual(tl.current_start(a)["session"], "B")
+        self.assertEqual(tl.current_start(a + [{"type": "stop", "session": "B", "t": t - 10}])["session"], "A")
+        self.assertIsNone(tl.current_start(a + [{"type": "stop", "session": "B", "t": t - 10},
+                                                {"type": "stop", "session": "A", "t": t - 5}]))
+        old = tl.seal(self.phone_tok, {"type": "start", "url": "wss://o/up", "session": "O", "t": t - 14 * 3600})
+        self.assertIsNone(tl.unseal(self.phone_tok, old, tl.PHONE_MAX_AGE_S))
+        mid = tl.seal(self.phone_tok, {"type": "start", "url": "wss://m/up", "session": "M", "t": t - 3600})
+        self.assertIsNotNone(tl.unseal(self.phone_tok, mid, tl.PHONE_MAX_AGE_S))
+        self.assertIsNone(tl.unseal(self.phone_tok, mid), "box watcher keeps the 5-minute freshness rule")
+
+    def test_watcher_and_discovering_mock_end_to_end(self):
+        # box watcher (copy with the test token) starts before the relay, like the real deploy
+        box = self.tmp / "boxcopy"
+        shutil.copytree(ROOT / "box", box, ignore=shutil.ignore_patterns("*.pid", "*.log", "*.out", "token", "__pycache__", "*.backup-*"))
+        (box / "token").write_text(self.box_tok); os.chmod(box / "token", 0o600)
+        os.symlink(ROOT / "vendor", self.tmp / "vendor"); os.symlink(ROOT / "pc-staged", self.tmp / "pc-staged")
+        lf = open(self.tmp / "watcher.log", "a")
+        w = subprocess.Popen([PY, "-u", str(box / "text_watcher.py"), "--out", str(self.out), "--pid-file", str(self.tmp / "w-r.pid")],
+                             stdout=lf, stderr=subprocess.STDOUT, cwd=str(self.tmp))
+        lf.close(); self.procs.append(w)
+        time.sleep(0.5)
+        port, relay = self.relay(announce=True)
+        r = subprocess.run([PY, str(ROOT / "mock/mock_phone_sender.py"), "--discover", "--discover-poll", "1",
+                            "--token-file", str(self.tmp / "phone"), "--session", "disc",
+                            "--text", "one", "--text", "two", "--text", "three", "--text", "four", "--text", "five",
+                            "--interval", "0.05", "--timeout", "30"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((st["produced"], st["acked"], st["discoveries"]), (5, 4, 1))
+        L = wait_lines(self.out, "disc", 5, t=20)
+        self.assertEqual([l["text"] for l in L], ["one", "two", "three", "four", "five"])
+        self.assertTrue(all(l["via"] == "relay" for l in L))
+        self.assertIn("launched", (self.tmp / "watcher.log").read_text().replace("text receiver pid", "launched"))
+        self.assertIn("box receiver connected", (self.tmp / "relay.log").read_text())
+        (box / "WATCHER_OFF").touch()
+
+    def test_mock_rediscovers_after_relay_restart(self):
+        port1, relay1 = self.relay(announce=True)
+        self.receiver_connect(f"ws://127.0.0.1:{port1}/down")
+        p = subprocess.Popen([PY, "-u", str(ROOT / "mock/mock_phone_sender.py"), "--discover", "--discover-poll", "1",
+                              "--rediscover-after", "2", "--token-file", str(self.tmp / "phone"), "--session", "redisc",
+                              "--stdin", "--timeout", "40"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(p)
+        p.stdin.write("before restart\n"); p.stdin.flush()
+        self.assertEqual(len(wait_lines(self.out, "redisc", 1)), 1)
+        (self.tmp / "relay-run" / "STOP").touch(); relay1.wait(15)
+        time.sleep(1.1)                                  # new relay session name (seconds resolution)
+        port2, relay2 = self.relay(announce=True)        # new port = new "tunnel URL"
+        self.receiver_connect(f"ws://127.0.0.1:{port2}/down")
+        out, _ = p.communicate(input="after restart\n", timeout=45)
+        st = json.loads(out.strip().splitlines()[-1])
+        self.assertGreaterEqual(st["discoveries"], 2, out)
+        L = wait_lines(self.out, "redisc", 2, t=20)
+        self.assertEqual([l["text"] for l in L], ["before restart", "after restart"])
 
 
 if __name__ == "__main__":

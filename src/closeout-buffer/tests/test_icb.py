@@ -3,6 +3,10 @@
 No pytest.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import hashlib
 import json
@@ -16,21 +20,21 @@ import traceback
 import unittest
 from pathlib import Path
 
-JOB = Path("/workspace/iris/jobs/closeout-buffer")
+JOB = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer")
 sys.path.insert(0, str(JOB))
 
 import icb_lib as icb  # noqa: E402
 
 ARCHIVED_EPICENTER = Path(
-    "/workspace/iris/backups/closeout-20c4ad4d-2026-11-19-1655/od-post/epicenter.md"
+    f"{PROJECT_ROOT}/backups/closeout-20c4ad4d-2026-11-19-1655/od-post/epicenter.md"
 )
-ARCHIVED_RELAY = Path("/workspace/iris/ai-memory/transcripts/relay/20c4ad4d.relay.txt")
+ARCHIVED_RELAY = Path(f"{PROJECT_ROOT}/ai-memory/transcripts/relay/20c4ad4d.relay.txt")
 ARCHIVED_APP = Path(
     "/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls/"
     "call-20c4ad4d-d695-4050-9fb4-6d6a12f61e67.json"
 )
 # Official raw log — read-only, never written
-ARCHIVED_RAW = Path("/workspace/iris/ai-memory/transcripts/raw/call-2026-11-19-13.txt")
+ARCHIVED_RAW = Path(f"{PROJECT_ROOT}/ai-memory/transcripts/raw/call-2026-11-19-13.txt")
 
 
 def file_sha(path: Path) -> str:
@@ -283,7 +287,7 @@ class ICBTest(unittest.TestCase):
     def test_turn_path_does_not_write_chunks(self):
         """A relayed-turn stub can finish without a chunk write (watcher is separate)."""
         # prove the library is not imported by epicenter.py and we do not call it
-        epi = Path("/workspace/iris/epicenter.py").read_text(encoding="utf-8")
+        epi = Path(f"{PROJECT_ROOT}/core/epicenter.py").read_text(encoding="utf-8")
         self.assertNotIn("closeout-buffer", epi)
         self.assertNotIn("icb_lib", epi)
         self.assertNotIn("jobs/closeout-buffer", epi)
@@ -346,7 +350,7 @@ class ICBTest(unittest.TestCase):
         r = self.buf.commit_next("digest_work", payload_d)
         self.assertEqual(r.status, "accepted")
         # must not have written the live canonical digest
-        canonical = Path("/workspace/iris/ai-memory/hot/near_field_digest.txt")
+        canonical = Path(f"{PROJECT_ROOT}/ai-memory/hot/near_field_digest.txt")
         # we only assert we did not write through the library to that path
         self.assertNotEqual(Path(r.path).resolve(), canonical.resolve())
 
@@ -431,7 +435,7 @@ class Replay20c4ad4d(unittest.TestCase):
                 meta = (p.stat().st_mtime_ns, p.stat().st_size, file_sha(p))
                 self.assertEqual(meta, before[str(p)], f"archive was modified: {p}")
             # replay lived only in the temp root, not the live buffer root
-            live = Path("/workspace/iris/ai-memory/closeout-buffer/20c4ad4d")
+            live = Path(f"{PROJECT_ROOT}/ai-memory/closeout-buffer/20c4ad4d")
             self.assertFalse(live.exists(), "replay must not write the live 20c4ad4d buffer")
         finally:
             shutil.rmtree(td, ignore_errors=True)

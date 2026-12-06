@@ -1,0 +1,6 @@
+{
+  "_comment": "Perception split switch. true (default) = perception data (mic-side echo of the agent's own voice, turn/hold sidecars, audio pointers, capture labels) lives only in /workspace/iris/perception/ and is pulled on demand with perception.py; the context path does not ingest it. false = the old path: mic-side lines go into last_turns / the near-field digest as before. Code for both paths is kept. Env override: PERCEPTION_SPLIT_ENABLED=1|0. Requested by Drayden, voice call 2de6b802, 2026-11-18 9:30 AM MST. See /workspace/iris/perception/README.md.",
+  "perception_split": {
+    "enabled": true
+  }
+}

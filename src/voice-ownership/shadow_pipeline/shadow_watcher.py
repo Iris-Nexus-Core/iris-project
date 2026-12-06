@@ -45,6 +45,7 @@ from context_packager import levers as LV    # noqa: E402
 from context_packager import Piece, est_tokens, FORMATTERS, sha256_text  # noqa: E402
 from context_packager import echo_guard as EG   # noqa: E402  TTS-echo suppression (2026-12-01)
 from context_packager import live_context as LC   # noqa: E402  live tail / current-call turns / epicenter freshness (2026-12-01)
+from context_packager import mic_source as MS     # noqa: E402  2026-12-03: ONE mic words file (box ASR default, or PC text)
 from shadow_pipeline import fast_lane         # noqa: E402
 sys.path.insert(0, str(VO.parent.parent / "core"))
 import briefing_builder as BB                 # noqa: E402  one builder, full mode (2026-11-28, call f509a432)
@@ -52,8 +53,23 @@ import briefing_builder as BB                 # noqa: E402  one builder, full mo
 TZ = ZoneInfo("America/Phoenix")
 ROOT = Path("/workspace/iris")
 SHM = Path(os.environ.get("SHADOW_SHM", "/dev/shm/iris-audio"))
-WORDS = SHM / "words.jsonl"
+WORDS_BOX = SHM / "words.jsonl"            # 2026-12-03: was WORDS; WORDS is now resolved per use (mic_words / __getattr__)
+WORDS_PC = SHM / "words_pc.jsonl"          # PC text channel (jobs/audio-cortex/text-channel); used only when the flag says so
 WORDS_IRIS = SHM / "words_iris.jsonl"
+
+
+def mic_words(watcher: bool = False) -> Path:
+    """Drayden's words file. Default (flag off / any error) is words.jsonl, exactly as before 2026-12-03."""
+    try:
+        return MS.path(SHM, MS.watcher_source() if watcher else MS.consumer_source())
+    except Exception:
+        return WORDS_BOX
+
+
+def __getattr__(name):            # keeps W.WORDS working for voice_loop.py without editing it
+    if name == "WORDS":
+        return mic_words()
+    raise AttributeError(name)
 SUP_STATUS = SHM / "audio_supervisor_status.json"
 LIVE_CAPTURE = Path("/workspace/voice-monitor/live-capture")
 EPI_HEART = ROOT / "jobs/epicenter-daemon/state/heartbeat.json"
@@ -133,7 +149,7 @@ def last_user_activity(now: float | None = None, lookback_s: float = 30.0, near_
 
     iris_t = [t for _, t, _ in times(WORDS_IRIS)]
     best = 0.0
-    for _, t, _txt in times(WORDS):
+    for _, t, _txt in times(mic_words()):
         if any(abs(t - it) <= near_iris_s for it in iris_t):
             continue
         best = max(best, t)
@@ -470,14 +486,15 @@ class Watcher:
 
     def step(self, now: float, backfill: bool = False, flush: bool = False) -> int:
         n = 0
+        mic = mic_words(watcher=True)        # one file for this whole step
         try:
-            self.raw.ingest(WORDS, WORDS_IRIS)
+            self.raw.ingest(mic, WORDS_IRIS)
             if now - self._raw_trim_at > 600:
                 self._raw_trim_at = now
                 self.raw.trim(now)
         except Exception as e:
             self.health["raw_log_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-        finals = read_finals(WORDS)
+        finals = read_finals(mic)
         iris = read_finals(WORDS_IRIS)
         finals = EG.filter_finals(finals, iris)      # 2026-12-01: drop TTS echo (mic hearing Iris) before turn segmentation
         for t in segment_turns(finals, iris, self.st["asr_after"], now, flush=flush,

@@ -60,7 +60,9 @@ DEFAULTS = {
     "awareness_live_words": True,
     "awareness_live_words_path": "/dev/shm/iris-audio/words.jsonl",
     "awareness_depth_max": 3,
-    "awareness_dive_cooldown_steps": 4,
+    "awareness_dive_cooldown_steps": 20,
+    "awareness_dive_term_memory_seconds": 300.0,
+    "awareness_dive_path_novelty": True,
     "awareness_thin_min_candidates": 3,
     "awareness_thin_min_strength": 2,
     "awareness_thin_min_novelty": 0.5,
@@ -127,6 +129,9 @@ class Awareness:
         self.last_dive_step = -10 ** 9
         self.dives = 0
         self.last_dive = None
+        self.dived_terms = {}       # anchor term -> time it last dived (cleared on a new anchor)
+        self.dived_paths = set()    # (seed, first hop) already dived under the current anchor
+        self.dives_skipped = 0
         self.spikes = []
         self._last_step = None
         self._last_decay = None
@@ -170,7 +175,9 @@ class Awareness:
                 "anchor": {"set_at": _fmt(a["set_at"]) if a.get("set_at") else None, "keys": a.get("keys"),
                            "terms": a.get("terms"), "drayden": (a.get("drayden") or "")[:240], "iris": (a.get("iris") or "")[:240]},
                 "graph": {"terms": len(self.graph), "turns": self.n_docs},
-                "steps": self.steps, "dives": self.dives, "last_dive": self.last_dive,
+                "steps": self.steps, "dives": self.dives, "dives_skipped": self.dives_skipped, "last_dive": self.last_dive,
+                "dive_memory": {"terms": {k: _fmt(v) for k, v in self.dived_terms.items()},
+                                "paths": [list(x) for x in sorted(self.dived_paths)]},
                 "drift_chain": self.chain[-self.p["awareness_chain_keep"]:],
                 "composite": self.composite(12),
                 "threads": [{"id": t["id"], "weight": round(t["weight"], 4), "active": t["active"],
@@ -244,6 +251,7 @@ class Awareness:
         terms = ranked[: self.p["awareness_anchor_terms"]]
         self.anchor = {"keys": keys, "terms": terms, "drayden": drayden, "iris": iris, "set_at": now}
         self.rot = 0
+        self.dived_terms, self.dived_paths = {}, set()  # new exchange: dive memory starts fresh
         self._feed_threads(terms, tf, now)
         self._dirty = True
         if self.log:
@@ -348,15 +356,17 @@ class Awareness:
     def _novelty(self, w):
         return 1.0 / (1.0 + self.visits.get(w, 0.0))
 
-    def _best_next(self, frm, exclude):
+    def _ranked(self, frm, exclude):
         nb = self.graph.get(frm) or {}
         cands = [(w, s) for w, s in nb.items() if w not in exclude]
+        cands.sort(key=lambda ws: (-(ws[1] * self._novelty(ws[0]) * (1.0 + self._hum(ws[0]))), ws[0]))
+        return cands
+
+    def _best_next(self, frm, exclude):
+        cands = self._ranked(frm, exclude)
         if not cands:
             return None, 0, 0, 0.0
-        def score(ws):
-            w, s = ws
-            return (s * self._novelty(w) * (1.0 + self._hum(w)), w)
-        w, s = max(cands, key=score)
+        w, s = cands[0]
         return w, s, len(cands), self._novelty(w)
 
     def step(self):
@@ -392,8 +402,23 @@ class Awareness:
         if nov < P["awareness_thin_min_novelty"]:
             thin_why.append(f"novelty {nov:.2f}")
         dove = False
+        first = None
         if thin_why and self.steps - self.last_dive_step > P["awareness_dive_cooldown_steps"] and P["awareness_depth_max"] > 1:
-            cur, seen = hop, anchor_set | {seed, hop}
+            # Iris's rule (9:26 AM MST): the repetition is re-diving walked ground, not the clock.
+            t_last = self.dived_terms.get(seed)
+            if t_last is not None and now - t_last < P["awareness_dive_term_memory_seconds"]:
+                self.dives_skipped += 1  # this term already dived under this anchor: stay at one hop
+            else:
+                for w, _s in self._ranked(seed, anchor_set):
+                    if not P["awareness_dive_path_novelty"] or (seed, w) not in self.dived_paths:
+                        first = w
+                        break
+                if first is None:
+                    self.dives_skipped += 1  # every path from this thin term is spent: thin surface stays thin
+        if first is not None:
+            if first != hop:
+                path = [seed, first]
+            cur, seen = first, anchor_set | {seed, first}
             while len(path) - 1 < P["awareness_depth_max"]:
                 nxt, s2, n2, _ = self._best_next(cur, seen)
                 if nxt is None:
@@ -407,11 +432,15 @@ class Awareness:
                 dove = True
                 self.last_dive_step = self.steps + 1
                 self.dives += 1
+                self.dived_terms[seed] = now
+                self.dived_paths.add((seed, path[1]))
+            else:
+                path = [seed, hop]  # nowhere deeper to go: plain one-hop step
         depth = len(path) - 1
         for w in path[1:]:
             self.visits[w] += 1.0
         if dove:
-            text = (f"The surface felt thin at '{hop}' ({', '.join(thin_why)}), so I went {depth} deep: "
+            text = (f"The surface felt thin at '{path[1]}' ({', '.join(thin_why)}), so I went {depth} deep: "
                     + " -> ".join(path) + "; now I come back up to what we just said.")
             self.last_dive = {"at": _fmt(now), "step": self.steps + 1, "depth": depth, "path": path, "why": thin_why}
             if self.log:

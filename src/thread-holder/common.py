@@ -34,9 +34,15 @@ QUARANTINE = STATE / "quarantine.jsonl"
 TAP_SPOOL = STATE / "tap_spool.jsonl"           # written only by tap.py add (flock); read by the demon
 ALIASES = WARM_DIR / "aliases.json"             # alias hook: alias key -> landed key (no supersede logic active)
 RECONCILE = WARM_DIR / "reconcile"
+# call-files supersede (Dec 5, 2026 ~6:35 PM MST; Drayden's go on call 88d947f4)
+VOICE_CALLS = Path(os.environ.get("TH_VOICE_CALLS") or
+                   "/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/voice-calls")  # READ-ONLY (app writes it)
+CALLFILE_INBOX = HOME / "callfiles-inbox"        # READ-ONLY to the demon: official-format records Iris copies in herself
+CALLFILES_STATE = STATE / "callfiles.json"       # per-call processing record (landed, superseded, unmatched)
+SUPERSEDES = WARM_DIR / "supersedes.json"        # relay key -> literal keys that supersede it (append-only record)
 LOG = LOGS / "thread_holder.log.jsonl"
 MIRROR = HOME / "mirror-stage"
-for _d in (STATE, WARM_DIR, LOGS, MIRROR, RECONCILE):
+for _d in (STATE, WARM_DIR, LOGS, MIRROR, RECONCILE, CALLFILE_INBOX):
     _d.mkdir(parents=True, exist_ok=True)
 
 _GUARD = {CHAIN.resolve(), (VO / "api_loop_state" / "carried_state.json").resolve(), EPICENTER.resolve()}

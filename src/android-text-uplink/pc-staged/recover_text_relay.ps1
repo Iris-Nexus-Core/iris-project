@@ -89,9 +89,9 @@ Say ("text-uplink PC relay recovery ({0})" -f $(if ($Check) { 'check only' } els
 
 # ---------- status ----------
 $relay = Get-RelayProc
-$cfs = Get-TextCloudflared
-$lis = Get-Listener
-$lines = Read-LogLines
+$cfs = @(Get-TextCloudflared)
+$lis = @(Get-Listener)
+$lines = @(Read-LogLines)
 $state = Get-LogState $lines
 $relayOk = [bool]$relay
 $portOk = $relayOk -and (@($lis | Where-Object { $_.OwningProcess -eq $relay.ProcessId }).Count -gt 0)
@@ -130,12 +130,12 @@ if ($relayOk) {
     } else { Say 'relay exited cleanly' }
 }
 Start-Sleep -Seconds 2
-foreach ($c in Get-TextCloudflared) {
+foreach ($c in @(Get-TextCloudflared)) {
     Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
     Say "stopped leftover cloudflared pid $($c.ProcessId) (127.0.0.1:$Port only)"
 }
 Start-Sleep -Seconds 1
-$lis = Get-Listener
+$lis = @(Get-Listener)
 if ($lis.Count) {
     Say "ABORT: port $Port is still held by pid $(($lis | Select-Object -First 1).OwningProcess), which is not ours to kill. Nothing started."
     exit 1
@@ -143,7 +143,7 @@ if ($lis.Count) {
 foreach ($f in @($PidFile, $StopFile)) { if (Test-Path $f) { Remove-Item -LiteralPath $f -Force; Say "removed stale $(Split-Path $f -Leaf)" } }
 
 # ---------- start ----------
-$before = (Read-LogLines).Count
+$before = @(Read-LogLines).Count
 Say 'starting start_text_relay.bat'
 & cmd.exe /c "`"$(Join-Path $Dir 'start_text_relay.bat')`"" | Out-Null
 $deadline = (Get-Date).AddSeconds(45)

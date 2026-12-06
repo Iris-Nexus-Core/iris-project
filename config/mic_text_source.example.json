@@ -1,0 +1,4 @@
+{
+  "_doc": "Which file is Drayden's words for the voice loop and shadow watcher. Built 2026-12-03 ~6:10 PM MST (Drayden's OK on the open call ~5:58 PM). source=box_asr (DEFAULT): /dev/shm/iris-audio/words.jsonl from the box recognizer on the audio wave, exactly as before. source=pc_text: /dev/shm/iris-audio/words_pc.jsonl from the PC text channel (jobs/audio-cortex/text-channel). Exactly ONE file is ever used, never both, so his words cannot be doubled. pc_text only takes effect for consumers after a shadow watcher running the new code has acknowledged it (logs/shadow_pipeline/mic_source_active.json); an older watcher keeps everyone on box_asr. Flip only between calls. The speaker channel (words_iris.jsonl, echo guard) and the audio path are not affected by this flag.",
+  "source": "box_asr"
+}

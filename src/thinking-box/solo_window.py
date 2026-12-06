@@ -10,7 +10,9 @@ What it does
     (every solo_interval_minutes, counted from the end of quiet hours; never inside solo_quiet_start..solo_quiet_end),
     or when `tbox.py solo now [SECONDS]` asks, the box opens one session of solo_duration_minutes.
   * The session is anchored on a SEED read verbatim from contemplation/journal.md: the latest "Open question" line
-    (fallback: the latest "## " heading). The seed is input text that already exists; nothing is written about it.
+    (fallback: the latest "## " heading). If that same seed was used in the last 3 consecutive runs, it is skipped
+    and the next-newest different open question is used (then the heading fallback); the skip is logged. The seed
+    is input text that already exists; nothing is written about it. Recent seeds are stored in state/solo.json.
   * It runs a private copy of the awareness loop (awareness_loop.Awareness: anchor, one-hop drift, depth dives,
     decaying threads, rhyme spikes) around that anchor. The live awareness loop's own state is never touched.
   * It records NON-LANGUAGE notice records only, to ai-memory/contemplation/solo/YYYY-MM-DD.jsonl: timestamps, the
@@ -170,32 +172,117 @@ class guarded:
 
 # ----------------------------------------------------------------- seed + journal context (read only)
 OPEN_RE = re.compile(r"^\s*\**\s*open questions?(?: for (?:next time|later|tomorrow))?\s*[:.]\s*\**\s*(.+)$", re.I)
+SEED_REPEAT_LIMIT = 3
+SEED_HISTORY_KEEP = 30
 
 
-def read_seed(journal_path):
-    """Latest 'Open question' line (fallback: latest '## ' heading), verbatim. None when the journal is unreadable."""
+def _journal_lines(journal_path):
     try:
-        lines = Path(journal_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        return Path(journal_path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
+
+
+def _last_heading(lines):
     last_head = None
     for i, ln in enumerate(lines):
         if ln.startswith("## "):
             last_head = (i + 1, ln[3:].strip())
+    return last_head
+
+
+def _heading_at(lines, i):
+    return next(((j + 1, lines[j][3:].strip()) for j in range(i, -1, -1) if lines[j].startswith("## ")), None)
+
+
+def _heading_seed(last_head):
+    if not last_head:
+        return None
+    return {"text": last_head[1], "source": "latest_heading", "journal_line": last_head[0], "under_heading": last_head[1],
+            "under_heading_line": last_head[0], "latest_heading": last_head[1], "latest_heading_line": last_head[0],
+            "latest_entry_has_open_question": False}
+
+
+def _norm_seed_text(t):
+    return " ".join((t or "").split())
+
+
+def list_open_questions(journal_path, lines=None):
+    """All 'Open question' lines, newest first. Empty list if the journal is unreadable or has none."""
+    if lines is None:
+        lines = _journal_lines(journal_path)
+    if lines is None:
+        return []
+    last_head = _last_heading(lines)
+    out = []
     for i in range(len(lines) - 1, -1, -1):
         m = OPEN_RE.match(lines[i])
         if m and m.group(1).strip():
-            head = next(((j + 1, lines[j][3:].strip()) for j in range(i, -1, -1) if lines[j].startswith("## ")), None)
-            return {"text": m.group(1).strip(), "source": "open_question", "journal_line": i + 1,
-                    "under_heading": head[1] if head else None, "under_heading_line": head[0] if head else None,
-                    "latest_heading": last_head[1] if last_head else None,
-                    "latest_heading_line": last_head[0] if last_head else None,
-                    "latest_entry_has_open_question": bool(head and last_head and head[0] == last_head[0])}
-    if last_head:
-        return {"text": last_head[1], "source": "latest_heading", "journal_line": last_head[0], "under_heading": last_head[1],
-                "under_heading_line": last_head[0], "latest_heading": last_head[1], "latest_heading_line": last_head[0],
-                "latest_entry_has_open_question": False}
+            head = _heading_at(lines, i)
+            out.append({"text": m.group(1).strip(), "source": "open_question", "journal_line": i + 1,
+                        "under_heading": head[1] if head else None, "under_heading_line": head[0] if head else None,
+                        "latest_heading": last_head[1] if last_head else None,
+                        "latest_heading_line": last_head[0] if last_head else None,
+                        "latest_entry_has_open_question": bool(head and last_head and head[0] == last_head[0])})
+    return out
+
+
+def read_seed(journal_path):
+    """Latest 'Open question' line (fallback: latest '## ' heading), verbatim. None when the journal is unreadable."""
+    lines = _journal_lines(journal_path)
+    if lines is None:
+        return None
+    qs = list_open_questions(journal_path, lines=lines)
+    if qs:
+        return qs[0]
+    return _heading_seed(_last_heading(lines))
+
+
+def repeated_seed_text(recent_texts, limit=SEED_REPEAT_LIMIT):
+    """The normalized text of the last `limit` seeds if they are all the same and non-empty; else None."""
+    if not recent_texts or len(recent_texts) < limit or limit < 1:
+        return None
+    last = [_norm_seed_text(t) for t in list(recent_texts)[-limit:]]
+    if last[0] and all(t == last[0] for t in last):
+        return last[0]
     return None
+
+
+def choose_seed(journal_path, recent_texts=None, repeat_limit=SEED_REPEAT_LIMIT):
+    """Pick a seed with repeat protection.
+
+    Same as read_seed, unless that exact text (whitespace-normalized) was used in the last
+    `repeat_limit` consecutive runs: then skip it and use the next-newest different open
+    question, or the latest heading if that differs. If nothing else is available, the
+    repeated seed is kept and skip_failed is set. Extra keys when a skip is attempted:
+    skipped_repeat, skip_reason, skip_failed.
+    """
+    lines = _journal_lines(journal_path)
+    if lines is None:
+        return None
+    skipped = repeated_seed_text(recent_texts, repeat_limit)
+    qs = list_open_questions(journal_path, lines=lines)
+    last_head = _last_heading(lines)
+    chosen = qs[0] if qs else _heading_seed(last_head)
+    if chosen is None:
+        return None
+    if not skipped:
+        return chosen
+
+    def with_skip(seed, used_alt):
+        out = dict(seed)
+        out["skipped_repeat"] = skipped
+        out["skip_reason"] = f"same seed used in last {repeat_limit} consecutive runs"
+        out["skip_failed"] = not used_alt
+        return out
+
+    for q in qs:
+        if _norm_seed_text(q["text"]) != skipped:
+            return with_skip(q, True)
+    heading = _heading_seed(last_head)
+    if heading and _norm_seed_text(heading["text"]) != skipped:
+        return with_skip(heading, True)
+    return with_skip(chosen, False)
 
 
 def journal_docs(journal_path, n):
@@ -429,12 +516,20 @@ class SoloWindow:
 
     def _start(self, c, cfg, aw_params, window_turns, base_threads, reason, seconds, perceive, slot):
         now = self.clock()
-        seed = read_seed(c["solo_journal_path"])
+        recent = [(r.get("text") if isinstance(r, dict) else r) for r in (self.state.get("recent_seeds") or [])]
+        seed = choose_seed(c["solo_journal_path"], recent_texts=recent)
         if seed is None:
             with GUARD.lock:
                 GUARD.active = max(0, GUARD.active - 1)
             self._info("SOLO not started: no seed (journal unreadable or empty)")
             return False
+        if seed.get("skipped_repeat"):
+            if seed.get("skip_failed"):
+                self._info("SOLO seed skip wanted (%s) but no alternative; keeping line %s",
+                           seed.get("skip_reason"), seed["journal_line"])
+            else:
+                self._info("SOLO seed skipped: %r used in last %d runs; using %s line %s",
+                           seed["skipped_repeat"], SEED_REPEAT_LIMIT, seed["source"], seed["journal_line"])
         a = aw.Awareness(self.tokens, None, None, clock=self.clock)  # private copy: no state file, no box log lines
         a.p = dict(aw_params)
         a.p["_live_words_cfg"] = aw_params.get("awareness_live_words") is True
@@ -466,15 +561,22 @@ class SoloWindow:
                      "audio": Counter(), "audio_live": [], "guest_seen": False, "blocked0": GUARD.blocked,
                      "model_denied0": GUARD.model_denied, "seed_thread": seed_thread["id"] if seed_thread else None,
                      "threads_start": self._threads(a)}
+        seed_keys = ("text", "source", "journal_line", "under_heading", "latest_heading",
+                     "latest_entry_has_open_question", "skipped_repeat", "skip_reason", "skip_failed")
         self._rec("session_start", reason=reason, slot=_fmt(slot) if slot else None, planned_seconds=round(seconds, 1),
-                  seed={k: seed.get(k) for k in ("text", "source", "journal_line", "under_heading", "latest_heading",
-                                                  "latest_entry_has_open_question")},
+                  seed={k: seed.get(k) for k in seed_keys if k in seed or k in ("text", "source", "journal_line",
+                                                                              "under_heading", "latest_heading",
+                                                                              "latest_entry_has_open_question")},
                   seed_note="verbatim journal input, not generated", anchor_terms=a.anchor["terms"],
                   graph={"terms": len(a.graph), "docs": a.n_docs, "journal_entries": len(docs),
                          "window_turns": len(window_turns or [])},
                   seed_thread=self.sess["seed_thread"], threads=self.sess["threads_start"],
                   model_enabled_in_config=bool(cfg.get("model_enabled")), label_kind=MECH, note=NOTE)
         self.state["active"] = {"session": sid, "started": _fmt(now), "until": _fmt(now + seconds), "reason": reason}
+        hist = list(self.state.get("recent_seeds") or [])
+        hist.append({"text": seed["text"], "source": seed["source"], "journal_line": seed["journal_line"],
+                     "used": _fmt(now), "skipped_repeat": seed.get("skipped_repeat")})
+        self.state["recent_seeds"] = hist[-SEED_HISTORY_KEEP:]
         if slot:
             self._mark_slot(slot, "run", c)
         self._save()

@@ -54,7 +54,7 @@ def cfg():
         "logs": Path(os.environ.get("EPICD_LOG_DIR", HERE / "logs")),
         "voice": [Path(x) for x in voice.split(":") if x],
         "poll": float(os.environ.get("EPICD_POLL", "2")),
-        "seed": int(os.environ.get("EPICD_SEED", "12")),
+        "seed": int(os.environ.get("EPICD_SEED", "20")),  # 10 exchanges since the 2026-11-28 load-in redesign (was 12)
         "gap_s": float(os.environ.get("EPICD_GAP_S", str(45 * 60))),
         "end_wait_s": float(os.environ.get("EPICD_END_WAIT_S", "360")),
         "idle_end_s": float(os.environ.get("EPICD_IDLE_END_S", "900")),

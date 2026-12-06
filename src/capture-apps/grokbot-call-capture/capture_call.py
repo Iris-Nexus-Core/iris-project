@@ -897,9 +897,26 @@ class CallLog:
                 pass
         status(f"LOG  {line}")
 
+    def write_end_marker(self):
+        """Write a close line when the call ends, then flush. Safe to call once."""
+        with self._lock:
+            if getattr(self, "_ended", False) or self._f.closed:
+                return
+            self._f.write(f"# Ended {stamp()}\n")
+            self._f.flush()
+            try:
+                os.fsync(self._f.fileno())
+            except OSError:
+                pass
+            self._ended = True
+
     def close(self):
         with self._lock:
-            self._f.close()
+            try:
+                if not self._f.closed:
+                    self._f.close()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -1337,8 +1354,9 @@ def run(target_exe=None, append_log=None):
             pass
 
     write_pid()
-    # Inject the last two hours of captured conversation before this
-    # session's own audio or log lines. Failure here must not block capture.
+    # Inject the size-capped presence window (most recent spoken text,
+    # about 100 KB, no clock) before this session's own audio or log
+    # lines. Failure here must not block capture.
     try:
         import call_context
         hw_path, _hw_text = call_context.write_hot_window()
@@ -1515,6 +1533,10 @@ def run(target_exe=None, append_log=None):
             # Give in-flight transcription a moment
             time.sleep(0.5)
             transcriber.stop()
+        try:
+            call_log.write_end_marker()
+        except Exception:
+            pass
         try:
             call_log.close()
         except Exception:

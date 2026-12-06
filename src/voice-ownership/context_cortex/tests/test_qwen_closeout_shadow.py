@@ -181,8 +181,10 @@ class DryRunOnce(unittest.TestCase):
         # Seed only 5221603d, one turn, no llama.
         Q.discover_new_closeouts(root)
         Q.enqueue_closed_call("5221603d", source="test", root=root)
-        rc = Q.waiter_loop(root, caller=Q.mock_caller_from_sources, max_turns=1,
-                           once=True, skip_server=True, confirm_s=0, seeds=())
+        # legacy line-picking role, forced (the live role is evaluate_adjust since 2026-11-28 ~11:05 PM MST)
+        with mock.patch.object(Q, "between_call_role", return_value="line_picking"):
+            rc = Q.waiter_loop(root, caller=Q.mock_caller_from_sources, max_turns=1,
+                               once=True, skip_server=True, confirm_s=0, seeds=())
         self.assertEqual(rc, 0)
         summary = Q.read_json(root / "summaries" / "5221603d.json", {})
         self.assertEqual(summary.get("n_turns"), 1)
@@ -194,6 +196,30 @@ class DryRunOnce(unittest.TestCase):
         # processed and dropped from queue
         pending = Q.pending_calls(root)
         self.assertEqual(pending, [])
+
+
+class EvalAdjRole(unittest.TestCase):
+    """evaluate_adjust role through the waiter with the mock model: writes only under the temp root."""
+    def test_waiter_once_evaladj_mock_isolated(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        live_active = VO / "live_cortex" / "adjustments" / "active_rules.json"
+        before = live_active.read_bytes() if live_active.exists() else None
+        Q.discover_new_closeouts(root)
+        Q.enqueue_closed_call("5221603d", source="test", root=root)
+        with mock.patch.object(Q, "between_call_role", return_value="evaluate_adjust"):
+            rc = Q.waiter_loop(root, caller=Q.mock_caller_from_sources, max_turns=1,
+                               once=True, skip_server=True, confirm_s=0, seeds=())
+        self.assertEqual(rc, 0)
+        summary = Q.read_json(root / "summaries" / "5221603d.evaladj.json", {})
+        self.assertEqual(summary.get("role"), "evaluate_adjust")
+        self.assertEqual(summary.get("status"), "done")
+        self.assertTrue((root / "evaladj_mock" / "proposals.jsonl").exists())
+        self.assertEqual(Q.pending_calls(root), [])
+        after = live_active.read_bytes() if live_active.exists() else None
+        self.assertEqual(before, after, "mock run must not touch the live active-rules file")
+        self.assertNotIn("ACTIVE_RULES_PATH", {k for k in os.environ if os.environ.get(k, "").startswith(str(root))})
 
 
 if __name__ == "__main__":

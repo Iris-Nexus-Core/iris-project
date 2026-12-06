@@ -147,3 +147,9 @@ A drop during a live voice call is a red-flag failure, not a quiet log line. A d
 ## Update 2026-11-27, about 5:20 PM MST (call 7af6abd8): unified maintenance system
 
 The watchdog, auto-recovery, reconnect reset, keepalive tuning and the diagnostic taps are now one maintenance system. Single config: `/workspace/iris/config/audio_pipe_maintenance.json` (components, one owner per recovery action, timing values, TEMPORARY diagnostics). The watchdog reads PC start (30 s), RED (60 s) and the resend gap from it. New: `pipe_maintenance.py` (`audit`, `status`), `pipe_watchdog.py maint`, `tests/test_pipe_maintenance.py`. Doc: `ai-memory/topics/Audio_Pipe_Maintenance_System.md`. The receiver, recognizer and PC files were not changed.
+
+## 2026-11-27 8:45 PM MST cleanup (call e478032b, Drayden)
+
+- **Beats are live again, derived on the box.** `beats_from_fan.py` (start: `start_beats_from_fan.sh`; stop: touch `state/BEATS_STOP`) is one more localhost client of the pc_hosted_pull fan-out (127.0.0.1:18800). It runs the same DSP and writes `/dev/shm/iris-audio/beats.json` (30 Hz, last 3 s: t, level dBFS, speech, f0 Hz). No raw audio to disk; pauses and clears when `audio_enrich.guest_here` is true. Log: `logs/beats_from_fan.log`.
+- **The ambient "weather" feed is RETIRED.** It came from `features-box-*.jsonl` written by the retired `audio_receiver.py`. Nothing writes `incoming/` any more, so `ingest.py run` (pid 1750043) was stopped. `state/ambient_state.json` (last written 7:03 PM MST), `state/status.json` and `incoming/` are FROZEN HISTORY, not live. `tb_hook.py` already reports ambient as stale after `stale_seconds`. Do not read those files as current. Bringing weather back would need the baseline logic in `weather.py` fed from the fan; not built.
+- `audio_receiver.py`, `features_poller.py` stay as rollback code only.

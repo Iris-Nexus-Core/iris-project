@@ -33,6 +33,9 @@ not start the job meanwhile. It never falls back to the system python and never 
 Alerts: every drop and every restart opens a RED alert /workspace/iris/alerts/active/audio_pipe_sup_<stamp>_<job>.json
 (the routine's audio_pipe_*.json glob), a line in alerts.log, and a notice in call_open.txt. It is resolved (moved to
 alerts/resolved/) after resolve_after_s of health. One alert per episode, not one per retry.
+PC-feed alerts (pc_mic / pc_speaker) also auto-resolve with how='call ended; feed not expected' once no call has been
+live for call_end_resolve_grace_s (90 s). A drop during a live call still opens and stays RED until the feed recovers
+or that post-hang-up grace has elapsed. The supervisor still does not judge PC flow while idle; it only closes leftover flags.
 No audio is read or written by this program. No token, ticket or URL is logged.
 
   python3 audio_supervisor.py run [--stop-file F]
@@ -74,7 +77,7 @@ STOP_FILE = STATE_DIR / "SUPERVISOR_STOP"
 DEFAULTS = {
     "enabled": True, "active_poll_s": 0.25, "idle_poll_s": 30.0, "pull_status_stale_s": 10.0, "words_stall_s": 30.0,
     "beats_stale_s": 10.0, "pc_stall_s": 0.2, "pc_stall_s_by_feed": {"pc_mic": 3.0, "pc_speaker": 0.2}, "pull_recycle_start_grace_s": 5.0, "call_start_grace_s": 45.0, "asr_startup_grace_s": 90.0,
-    "pull_startup_grace_s": 20.0, "resolve_after_s": 15.0, "backoff_s": [0, 5, 10, 20, 40, 80, 120],
+    "pull_startup_grace_s": 20.0, "resolve_after_s": 15.0, "call_end_resolve_grace_s": 90.0, "backoff_s": [0, 5, 10, 20, 40, 80, 120],
     "backoff_reset_after_s": 120.0, "max_restarts_per_10min": 6, "kill_grace_s": 5.0, "tunnel_probe_every_s": 20.0,
     "pc_request_min_interval_s": 60.0, "pc_request_max_per_hour": 10, "pc_request_retries": 3, "ntfy_quota_reserve": 20,
     "restart_idle_jobs": True, "alerts_dir": "/workspace/iris/alerts", "shm": "/dev/shm/iris-audio",
@@ -734,16 +737,44 @@ class Supervisor:
         self.st["jobs"].get(key, {}).pop("gave_up", None)
         return str(dest)
 
+    def _maybe_resolve_after_call_end(self, now):
+        """Close leftover PC-feed REDs once the call has been over long enough that a feed is not expected.
+
+        These alerts only resolve on 'PC feed flowing again' while a call is live (the PC-side loop is
+        skipped when idle), so without this they stay open from hang-up until the next call. A drop
+        during a live call is unchanged: the flag stays RED. Job / venv alerts are not touched here
+        because they can still resolve on their own evidence while idle.
+        """
+        ended = float(self.st.get("call_ended_at") or 0)
+        grace = float(self.cfg.get("call_end_resolve_grace_s") or 90.0)
+        if not ended or now - ended < grace:
+            return []
+        resolved = []
+        ep = self.st.get("episodes") or {}
+        for key in ("pc_mic", "pc_speaker"):
+            if key in ep:
+                dest = self._resolve(key, now, "call ended; feed not expected")
+                if dest:
+                    resolved.append(dest)
+        return resolved
+
     # ---- one pass
     def tick(self, now=None):
         now = now if now is not None else self.clock()
         live, evidence = self.call_fn(now)
-        if live and self.call_since is None:
-            self.call_since = now
-            log(f"call live ({evidence}); active mode", now)
-        if not live and self.call_since is not None:
-            log("call no longer live; idle mode", now)
-            self.call_since = None
+        if live:
+            self.st.pop("call_ended_at", None)
+            if self.call_since is None:
+                self.call_since = now
+                log(f"call live ({evidence}); active mode", now)
+        else:
+            if self.call_since is not None:
+                log("call no longer live; idle mode", now)
+                self.call_since = None
+                self.st["call_ended_at"] = now
+            else:
+                self.st.setdefault("call_ended_at", now)
+            self._maybe_resolve_after_call_end(now)
         out = {"at": iso(now), "call_live": live, "jobs": {}, "pc": {}, "actions": []}
         if self.guest_paused():
             out["paused"] = "GUEST_HERE"

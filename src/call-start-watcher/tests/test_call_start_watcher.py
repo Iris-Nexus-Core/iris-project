@@ -8,6 +8,10 @@ which case it starts and then stops a throwaway call id and deletes
 the test artifacts.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import json
 import os
@@ -21,7 +25,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-JOB = Path("/workspace/iris/jobs/call-start-watcher")
+JOB = Path(f"{PROJECT_ROOT}/jobs/call-start-watcher")
 sys.path.insert(0, str(JOB))
 import call_start_watcher as csw  # noqa: E402
 
@@ -400,16 +404,16 @@ def run_integration() -> int:
     """Optional: call the real start_buffer.sh with a throwaway id, then clean up."""
     print("== integration (real start_buffer.sh, cleaned up after) ==")
     call8 = "00a11e57"
-    buf = Path("/workspace/iris/ai-memory/closeout-buffer") / call8
-    sealed = Path("/workspace/iris/ai-memory/closeout-buffer/sealed") / call8
-    log = Path("/workspace/iris/jobs/closeout-buffer/logs") / f"watcher-{call8}.log"
-    pidf = Path("/workspace/iris/jobs/closeout-buffer/run") / f"{call8}.pid"
+    buf = Path(f"{PROJECT_ROOT}/ai-memory/closeout-buffer") / call8
+    sealed = Path(f"{PROJECT_ROOT}/ai-memory/closeout-buffer/sealed") / call8
+    log = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer/logs") / f"watcher-{call8}.log"
+    pidf = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer/run") / f"{call8}.pid"
     tmp = Path(tempfile.mkdtemp(prefix="csw-int-"))
     try:
         fx = fixture(tmp)
         # point start_buffer at the real command
         fx["cfg"]["start_buffer_cmd"] = [str(csw.START_BUFFER_SH)]
-        fx["cfg"]["buffer_root"] = "/workspace/iris/ai-memory/closeout-buffer"
+        fx["cfg"]["buffer_root"] = f"{PROJECT_ROOT}/ai-memory/closeout-buffer"
         w = new_watcher(fx)
         w.bootstrap_seen()
         w.state["bootstrapped"] = True
@@ -426,7 +430,7 @@ def run_integration() -> int:
         check("integration call_start_auto.json exists", auto.is_file())
         # stop the real closeout watcher
         stop = subprocess.run(
-            ["/workspace/iris/jobs/closeout-buffer/stop_buffer.sh", call8],
+            [f"{PROJECT_ROOT}/jobs/closeout-buffer/stop_buffer.sh", call8],
             capture_output=True,
             text=True,
         )
@@ -435,7 +439,7 @@ def run_integration() -> int:
         # cleanup test artifacts; do not touch other call dirs
         try:
             subprocess.run(
-                ["/workspace/iris/jobs/closeout-buffer/stop_buffer.sh", call8],
+                [f"{PROJECT_ROOT}/jobs/closeout-buffer/stop_buffer.sh", call8],
                 capture_output=True,
                 text=True,
             )
@@ -448,7 +452,7 @@ def run_integration() -> int:
             if p.exists():
                 p.unlink()
         # current_call should not be left pointing at the test id
-        cur = Path("/workspace/iris/jobs/closeout-buffer/run/current_call")
+        cur = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer/run/current_call")
         if cur.is_file() and cur.read_text().strip() == call8:
             cur.unlink()
         shutil.rmtree(tmp, ignore_errors=True)

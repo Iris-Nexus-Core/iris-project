@@ -497,7 +497,7 @@ class BrowserCaptureSource(CaptureSource):
 
     def _process_request(self, conn, request):
         path = request.path.split("?", 1)[0]
-        if path == "/ws" or (path == "/pull" and self.pull_handler):
+        if path == "/ws" or (path in ("/pull", "/play") and self.pull_handler):   # /play: 2026-12-01 return line
             origin, host = request.headers.get("Origin"), request.headers.get("Host")
             if origin and host and origin.split("://", 1)[-1] != host:
                 return conn.respond(HTTPStatus.FORBIDDEN, "cross-origin websocket refused\n")
@@ -538,8 +538,8 @@ class BrowserCaptureSource(CaptureSource):
         return r
 
     async def _handler(self, ws):
-        if ws.request.path.split("?", 1)[0] == "/pull" and self.pull_handler:
-            return await self.pull_handler(ws)
+        if ws.request.path.split("?", 1)[0] in ("/pull", "/play") and self.pull_handler:
+            return await self.pull_handler(ws, play=ws.request.path.split("?", 1)[0] == "/play")
         # 1. auth
         try:
             raw = await asyncio.wait_for(ws.recv(), 5)

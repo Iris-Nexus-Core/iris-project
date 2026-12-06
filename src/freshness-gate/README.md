@@ -17,7 +17,7 @@ names exactly what is stale and why (exit 1 or 2).
 - **Secured call log**: a call log recorded in `ai-memory/transcripts/MANIFEST.jsonl`.
 
 ## Usage
-    python3 -B /workspace/opentrain/jobs/freshness-gate/freshness_gate.py            # real check, exit 0/1/2
+    python3 -B /workspace/iris/jobs/freshness-gate/freshness_gate.py            # real check, exit 0/1/2
     python3 -B .../freshness_gate.py --dry-run                                       # report only, always exit 0
     python3 -B .../freshness_gate.py --pc-copy F | --expect-sha S --expect-size N     # optional byte match against a second copy
 All paths can be overridden (`--digest`, `--hot-start`, `--manifest`, `--summaries`, `--last-closed`, `--pc-copy`).
@@ -43,7 +43,7 @@ fixture files are byte- and mtime-identical after a run, and another scans the s
 Run with `python3 -B` to avoid writing a `.pyc` cache.
 
 ## Tests
-    cd /workspace/opentrain/jobs/freshness-gate && python3 -B -m unittest discover -s tests -v
+    cd /workspace/iris/jobs/freshness-gate && python3 -B -m unittest discover -s tests -v
 24 tests, temp fixtures only (fresh, stale-by-sequence, the Nov 15 replay, behind SUMMARIES, partial newer
 log, numeric 99/100 order, missing, malformed, missing HOT_START, wrong pointer, absent pointer, cap,
 hash/size mismatch, built-before-call-end, future Built, dry run, read-only).
@@ -51,7 +51,7 @@ hash/size mismatch, built-before-call-end, future Built, dry run, read-only).
 ## Other files
 - `eval_existing_digest_check.py` / `eval_existing_output.txt`: read-only probe of the existing
   `archive_call.py digest-check` against the same scenarios.
-- `dry_run_2026-11-17.txt`: dry-run report against the real `/workspace/opentrain` state.
+- `dry_run_2026-11-17.txt`: dry-run report against the real `/workspace/iris` state.
 
 ## Not wired
 Nothing calls this gate yet. Wiring it into close-out is proposed in
@@ -60,16 +60,16 @@ Nothing calls this gate yet. Wiring it into close-out is proposed in
 ## Unclosed-calls check and relay-only close-out (added 2026-11-18, Drayden's chat request 9:51 AM MST)
 
 Four calls (4dc4af9c, f1bb41f1, b9504860, 2de6b802) went unclosed overnight on Nov 17-18. Two tools close that gap.
-Backups of the files beside them: /workspace/opentrain/backups/closeout-safeguard-2026-11-18-0958/. No core file changed.
+Backups of the files beside them: /workspace/iris/backups/closeout-safeguard-2026-11-18-0958/. No core file changed.
 
 - `unclosed_calls.py` (read-only; config `unclosed_calls.json`). Run at the start of any call or build:
-  `python3 /workspace/opentrain/jobs/freshness-gate/unclosed_calls.py [--strict] [--pc-list names.txt] [--json]`
+  `python3 /workspace/iris/jobs/freshness-gate/unclosed_calls.py [--strict] [--pc-list names.txt] [--json]`
   Lists every app relay call (voice-calls JSON) and every secured PC final log since `since` that has no SUMMARIES.md
   close-out; exit 1 if any. `--pc-list` (PC `Get-ChildItem logs -Name` output) also fails on PC logs not yet secured.
   Listed but not failing unless `--strict`: LIVE (partial only), FRAGMENT (no agent line and no app call overlapping),
   PENDING (relay-only block not yet topped up). Waivers live in the config and print on every run.
 - `relay_closeout.py` (append-only): `dump <id8> [--from-file f]` -> transcripts/relay/<id8>.relay.txt (read-only, hashed);
-  `summary <id8> f|-` -> `## relay-<id8> |` block marked "relay-only, PC log pending" (same four fields; sets the close flag);
+  `summary <id8> f|-` -> `## relay-<id8> |` block marked "relay-only, PC log pending" (same fields as archive_call.py template, including Feel of the call and Side conversations; sets the close flag);
   `topup <id8> <pc-log> [note|-]` after `archive_call.py sync` -> `## <pc-log> |` block with "- Top-up of relay-<id8>:";
   `pending` lists relay blocks still waiting.
 - Tests: `python3 -B -m unittest tests/test_unclosed_calls.py -v` (15 tests, incl. a read-only replay that proves the

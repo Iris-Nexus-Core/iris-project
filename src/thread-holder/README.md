@@ -57,3 +57,25 @@ Go-ahead: Drayden, app call b889e97c (~5:41 PM MST, as relayed). Design + build 
 
 ## Reframed (2026-12-05, about 6:29 PM MST, call 88d947f4)
 Per CG-20261205-007, IDENTITY_CORE item 5 now holds the thread holder as a named living collection under the Awareness Core, not the core itself: an idea we hold and build toward, with this running build as its current form. The section above is kept as written at the time.
+
+## Call-files supersede (2026-12-05, about 6:35-6:41 PM MST, call 88d947f4)
+
+Go-ahead: Drayden, call 88d947f4 (~6:28 PM MST, as relayed). Code: callfiles.py (new); changes in intake.py
+(SUPERSEDE_ENABLED = True, kind "turn", batch aliases, WAL op callfile_intake), weighted_bridge.py (group-aware bumps),
+reconcile.py (callfile live-only class), thread_holder.py (scan in the intake tick), warm_thread.py (view tags, counts,
+literal turns never reopen a call), common.py (paths). Backups: *.backup-2026-12-05-1834 and
+/workspace/iris/jobs/backup/thread-holder-pre-callfiles-supersede-2026-12-05-1834/.
+- Sources (read-only): the official records in voice-calls/ (C.VOICE_CALLS) and callfiles-inbox/ (official-format
+  records Iris copies in herself). Scanned every 5 s; a record is processed once readable and 10 s past endedAtMs.
+- Every turn lands verbatim: key callfile:<callId>:<turnId>, kind turn, fidelity literal, role drayden or iris
+  (variant spoken), time = atMs, weighted at landing (call-local history), tagged late. Append-only, WAL-protected.
+- Each to-main nudge is the exact text of one relay row (55/55 on call 8fa7c205). Drayden's turns since the previous
+  nudge supersede that relay row; turns after the last nudge supersede the wrap-up row. Recorded in warm/aliases.json
+  (literal key -> relay key) and warm/supersedes.json (relay key -> literal keys). Relay rows are never touched.
+- Map bumps: a relay row and its literal turns are one group per entry; first counted wins (both orders tested).
+- A call with an unmatched nudge is re-scanned (forced in the same tick when rows land) for 30 min, so a late relay row
+  is superseded before the map pass sees it. No end row is ever landed from a record.
+- Backfill floor: calls that ended before 2026-12-05 00:00 MST are not backfilled (TH_SUPERSEDE_FROM; older days on
+  Drayden's word).
+- Status: python3 callfiles.py | state/callfiles.json. Tests: python3 tests/test_callfiles.py (21 checks).
+- Source status today: no official records for today's Iris calls exist on the box; see

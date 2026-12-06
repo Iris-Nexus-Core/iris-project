@@ -1,7 +1,7 @@
 """awareness_core_chat: chat-side receive/commit for THIS Iris's Awareness Core (IRI-144, 2026-12-03, Drayden t3722u).
 
 The Awareness Core is the chain of the carried packet as it progresses. It is NOT this file, NOT IDENTITY_CORE.md,
-NOT the 60 Hz window. The packet lives in api_loop_state/carried_state.json (written only by api_loop.write_state).
+NOT the 60 Hz window. The packet lives in api_loop_state/awareness_chain.json (written only by api_loop.write_state; legacy name carried_state.json is still read if the new file is missing).
 This helper is how a typed-chat turn of the Iris agent 4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82 takes the packet in and,
 only if it truly received it, writes the changed packet back.
 
@@ -19,6 +19,8 @@ Never: sends/pastes anything, calls api_loop.cycle, starts voice_loop, touches a
 Grok Bot app. Log: <state dir>/awareness_core_chat.jsonl (sha + reason only, never the packet body).
 Env API_LOOP_DIR (read by api_loop at import) points a dry run at another dir.
 CLI: python3 awareness_core_chat.py receive | commit --sha SHA --his "words" --reply "text"
+Chat-into-chain (2026-12-05, Drayden t4110u): receive() also returns a read-only `chat_carry` status (bookmark, pending
+stretches); commit() takes optional chat_* layers from chat_closeout.py. See CHAT_CLOSEOUT_README.md.
 """
 from __future__ import annotations
 
@@ -144,7 +146,7 @@ def status() -> dict:
     lk = lock()
     if not st:
         return {"packet": None, "sha": None, "locked": lk["locked"], "lock_why": lk["why"],
-                "rendered": AL.render_state(None), "note": "no carried_state.json: nothing to receive; chat must not invent one"}
+                "rendered": AL.render_state(None), "note": "no awareness_chain.json: nothing to receive; chat must not invent one"}
     return {"packet": True, "sha": _body_sha(st), "cycle": st.get("cycle"), "session": st.get("session"),
             "written_at": st.get("written_at"), "edited_since_write": bool(st.get("_edited_since_write")),
             "locked": lk["locked"], "lock_why": lk["why"], "rendered": AL.render_state(st),
@@ -157,8 +159,31 @@ def receive() -> dict:
         r.update(locked=None, lock_why=None, rendered=None, result="refused")
         return r
     r = status()
-    _log("receive", sha=r["sha"], cycle=r.get("cycle"), session=r.get("session"), locked=r["locked"],
-         result="packet" if r["packet"] else "none")
+    # 2026-12-05 (Drayden, call 7e816537): two-way linkage check. A mismatch is a visible flag
+    # only; it never refuses the receive. Pre-link state is "unlinked", not a mismatch.
+    link = {"linkage": "unlinked", "linkage_flag": None}
+    try:
+        _core = str(Path(AL.ROOT) / "core")
+        if _core not in sys.path:
+            sys.path.insert(0, _core)
+        import epicenter_closeout as EC
+        link = EC.check_linkage(AL.read_state() if r.get("packet") else None)
+    except Exception as e:  # noqa: BLE001
+        link = {"linkage": "check_failed", "linkage_flag": "linkage check failed: " + repr(e)[:160]}
+    r["linkage"] = link.get("linkage")
+    if link.get("linkage_flag"):
+        r["linkage_flag"] = link["linkage_flag"]
+    # 2026-12-05 (Drayden t4110u): read-only chat-carry status (bookmark, pending/queued stretches). Never writes.
+    try:
+        from context_packager import chat_closeout as CCO
+        r["chat_carry"] = CCO.status_brief()
+    except Exception as e:  # noqa: BLE001
+        r["chat_carry"] = {"error": "chat carry status failed: " + repr(e)[:160]}
+    log_kw = dict(sha=r["sha"], cycle=r.get("cycle"), session=r.get("session"), locked=r["locked"],
+                  result="packet" if r["packet"] else "none", linkage=r["linkage"])
+    if r.get("linkage_flag"):
+        log_kw["linkage_flag"] = r["linkage_flag"]
+    _log("receive", **log_kw)
     return r
 
 
@@ -187,7 +212,11 @@ def require_packet() -> dict:
     return {"ok": True, "packet_read": True, "receive": r}
 
 
-def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
+def commit(received_sha: str | None, his_words: str, reply: str, layers: dict | None = None) -> dict:
+    """layers (2026-12-05 ~2:35 PM MST, Drayden t4110u, chat-into-chain build): optional extra packet layers from
+    chat_closeout.py (e.g. chat_carry). Only keys that start with "chat_" are accepted; anything else refuses before
+    any read or write. They are added to the same write as recent_raw. Default None = unchanged behaviour. The rule
+    is unchanged: authorized, received sha given, no live call, sha still matches."""
     def refuse(reason, **kw):
         _log("refuse", reason=reason, received_sha=received_sha, **kw)
         return {"ok": False, "written": False, "reason": reason, **kw}
@@ -195,6 +224,10 @@ def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
         return _unauthorized("commit")
     if not received_sha:
         return refuse("no received sha: chat did not receive a packet this turn; chat never starts a chain")
+    if layers is not None:
+        bad = [k for k in (layers or {}) if not str(k).startswith("chat_")] if isinstance(layers, dict) else ["(not a dict)"]
+        if bad:
+            return refuse("extra layers must be a dict of chat_* keys only; refused " + ", ".join(map(str, bad))[:160])
     AL.DIR.mkdir(parents=True, exist_ok=True)
     with (AL.DIR / ".awareness_core_chat.lock").open("w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
@@ -212,17 +245,22 @@ def commit(received_sha: str | None, his_words: str, reply: str) -> dict:
         # recent_raw section in the packet. Runs only here, after the auth, lock and sha checks above, inside the write
         # lock. A failure never blocks the commit: the packet is written without the new section (old one carries on).
         extra, ep_note = None, "not refreshed"
+        stamp = AL._now()  # one shared stamp for the epicenter back-pointer and the packet written_at
         try:
             _core = str(Path(AL.ROOT) / "core")
             if _core not in sys.path:
                 sys.path.insert(0, _core)
             import epicenter_closeout as EC
-            extra = {"recent_raw": EC.build_for_packet(his_words, reply, cyc)}
+            extra = {"recent_raw": EC.build_for_packet(his_words, reply, cyc, prev_sha=received_sha, stamp=stamp)}
             ep_note = f"refreshed sha={extra['recent_raw']['epicenter_sha']} bytes={extra['recent_raw']['epicenter_bytes']}"
         except Exception as e:  # noqa: BLE001
             ep_note = "epicenter refresh failed: " + repr(e)[:160]
-        st = AL.write_state(cyc, CHAT_SESSION, his_words, reply, cur, extra=extra)
-        _log("write", received_sha=received_sha, new_sha=st["sha"], cycle=st["cycle"], session=CHAT_SESSION, epicenter=ep_note)
+        if layers:
+            extra = dict(extra or {})
+            extra.update(layers)
+        st = AL.write_state(cyc, CHAT_SESSION, his_words, reply, cur, extra=extra, written_at=stamp)
+        _log("write", received_sha=received_sha, new_sha=st["sha"], cycle=st["cycle"], session=CHAT_SESSION, epicenter=ep_note,
+             layers=sorted(layers) if layers else None)
         return {"ok": True, "written": True, "cycle": st["cycle"], "sha": st["sha"], "prev_sha": received_sha}
 
 

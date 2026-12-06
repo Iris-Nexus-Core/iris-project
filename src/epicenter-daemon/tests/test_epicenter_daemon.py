@@ -90,13 +90,18 @@ class T(unittest.TestCase):
         del before
 
     def test_cap_and_three_exchanges(self):
+        # 2026-11-28 load-in redesign: 10 exchanges (20 entries) and a 4,800 B cap (was 3 exchanges / 2,048 B)
         for i in range(8):
             self.row("relay", f"Request number {i} " + "x" * 400, i * 20, f"t{i}")
             self.row("reply", f"Answer number {i}. " + "y" * 400, i * 20 + 5, f"t{i}")
         self.tick()
+        for i in range(8, 12):
+            self.row("relay", f"Request number {i} " + "x" * 400, i * 20, f"t{i}")
+            self.row("reply", f"Answer number {i}. " + "y" * 400, i * 20 + 5, f"t{i}")
+        self.tick()
         b = self.read()
-        self.assertLessEqual(len(b["entries"]), 6)
-        self.assertLessEqual(len(self.buf.read_bytes()), 2048)
+        self.assertLessEqual(len(b["entries"]), 20)
+        self.assertLessEqual(len(self.buf.read_bytes()), 4800)
         self.assertTrue((self.d / "warm/led.jsonl").exists())
 
     def test_redaction(self):

@@ -30,12 +30,16 @@ class TestScrub(unittest.TestCase):
     def test_pointer_added_once_right_under_title(self):
         clean, _ = C.scrub_wwa_head(HEAD)
         lines = clean.split("\n")
-        self.assertEqual(clean.count(C.GUARD_POINTER), 1); self.assertEqual(lines[1], C.GUARD_POINTER)
+        self.assertEqual(clean.count(C.GUARD_POINTER), 1)
+        self.assertEqual(clean.count(C.LAYER_POINTER), 1)
+        self.assertEqual(lines[1], C.GUARD_POINTER)
+        self.assertEqual(lines[2], C.LAYER_POINTER)
 
     def test_duplicate_pointers_collapsed_and_idempotent(self):
-        twice = HEAD.replace("### Next call", C.GUARD_POINTER + "\n" + C.GUARD_POINTER + "\n### Next call")
+        twice = HEAD.replace("### Next call", C.GUARD_POINTER + "\n" + C.GUARD_POINTER + "\n" + C.LAYER_POINTER + "\n### Next call")
         clean, _ = C.scrub_wwa_head(twice)
         self.assertEqual(clean.count(C.GUARD_POINTER), 1)
+        self.assertEqual(clean.count(C.LAYER_POINTER), 1)
         again, gone = C.scrub_wwa_head(clean)
         self.assertEqual(again, clean); self.assertEqual(gone, [])
 
@@ -51,8 +55,34 @@ class TestScrub(unittest.TestCase):
         self.assertEqual(C.GUARD_POINTER, "Guardrails and Guest's consent: ai-memory/GUARDRAILS.md (locked, load-time).")
 
     def test_template_documents_it(self):
-        t = C.template("abcd1234")
-        self.assertIn("GUARDRAILS.md", t); self.assertIn("Why:", t)
+        tmpl = C.template("abcd1234")
+        self.assertIn("GUARDRAILS.md", tmpl)
+        self.assertIn("Why:", tmpl)
+        self.assertIn("IDENTITY_CORE.md Layer 2", tmpl)
+        self.assertIn("rewrites the WHOLE file", tmpl)
+        self.assertNotIn("the rest of where_we_are.md is kept", tmpl)
+
+    def test_legacy_design_and_philo_sections_removed(self):
+        sample = HEAD + "### Design decisions\n- Brevity of voice updates (437dc851): short status.\n### Philosophical threads\n- The being is what stays behind the gate.\n"
+        clean, gone = C.scrub_wwa_head(sample)
+        self.assertNotIn("### Design decisions", clean)
+        self.assertNotIn("### Philosophical threads", clean)
+        self.assertIn("- Check the timer.", clean)
+        joined = "\n".join(gone)
+        self.assertIn("### Design decisions", joined)
+        self.assertIn("Brevity of voice updates", joined)
+        self.assertIn("The being is what stays behind the gate.", joined)
+
+    def test_live_file_is_live_items_only(self):
+        wwa = (ROOT / "ai-memory" / "hot" / "where_we_are.md").read_text(encoding="utf-8")
+        self.assertNotIn("### Design decisions", wwa)
+        self.assertNotIn("### Philosophical threads", wwa)
+        self.assertEqual(wwa.count(C.GUARD_POINTER), 1)
+        self.assertEqual(wwa.count(C.LAYER_POINTER), 1)
+        clean, gone = C.scrub_wwa_head(wwa)
+        self.assertEqual(gone, [])
+        self.assertEqual(clean, wwa)
+
 
 
 if __name__ == "__main__":

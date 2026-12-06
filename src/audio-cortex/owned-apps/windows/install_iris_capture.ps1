@@ -15,7 +15,7 @@
 #      unless -NoStart. The app then sits in standby: it opens no device until the box selects owned_app.windows.
 #
 # Usage (from this folder):  powershell -NoProfile -ExecutionPolicy Bypass -File .\install_iris_capture.ps1 [-NoStart]
-param([switch]$NoStart)
+param([switch]$NoStart, [switch]$NoTask)   # -NoTask (2026-11-27): the PC helper (IrisAudioPipeHelper) starts and keeps the app alive; no second task
 $ErrorActionPreference = "Stop"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Here
@@ -53,6 +53,7 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) { throw "selftest failed" }
 
 # 3) logon task
+if ($NoTask) { Write-Host "-NoTask: no IrisOwnedCapture task registered; the PC helper starts the app"; Write-Host "status: $Here\status.json   log: $Here\iris_capture.log"; exit 0 }
 $taskName = "IrisOwnedCapture"
 $pyw = Join-Path $Here ".venv\Scripts\pythonw.exe"
 $action = New-ScheduledTaskAction -Execute $pyw -Argument "-B `"$Here\iris_capture_app.py`" run" -WorkingDirectory $Here

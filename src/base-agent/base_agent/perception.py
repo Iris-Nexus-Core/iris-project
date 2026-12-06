@@ -69,6 +69,32 @@ def assert_window_intact(context: str, window: PerceptiveWindow) -> None:
                 "or altered in the context.")
 
 
+PINNED_HEADER = "## Pinned interruption layer (front of awareness)"
+PINNED_MAX_BYTES = 6144
+
+
+def build_context_with_pinned(variant: str, window, state_map, relationship_map,
+                              current, pinned: str | None) -> str:
+    """Item 3 (layered context for interruption recovery, built 2026-11-16).
+
+    Puts a pinned interruption layer at the FRONT of the context, ahead of the
+    normal variant output. It only adds: the variant's own context, with every
+    own prior reply in full, follows unchanged, and the perceptive-window
+    invariant is enforced on the result. An oversized layer is refused rather
+    than allowed to crowd the window.
+    """
+    ctx = build_context(variant, window, state_map, relationship_map, current)
+    if not pinned or not pinned.strip():
+        return ctx
+    if len(pinned.encode("utf-8")) > PINNED_MAX_BYTES:
+        raise ValueError(f"pinned layer exceeds {PINNED_MAX_BYTES} bytes")
+    full = f"{PINNED_HEADER}\n{pinned.strip()}\n\n{ctx}"
+    assert_window_intact(full, window)
+    if not full.endswith(ctx):
+        raise ProtectedInvariantError("Pinned layer altered the base context.")
+    return full
+
+
 def build_context(variant: str, window, state_map, relationship_map, current) -> str:
     if variant not in VARIANTS:
         raise KeyError(f"unknown variant {variant!r}")

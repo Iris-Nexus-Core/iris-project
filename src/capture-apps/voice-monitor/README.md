@@ -140,3 +140,6 @@ To see a summary of the capture, run this command.
     python3 /workspace/voice-monitor/voice_monitor.py capture-status
 
 The start, stop, and status commands have not changed. The monitor's start line in `monitor.log` now shows `capture=2.5s`, and a CAPTURE-START line follows it.
+
+## Always-on (added 2026-11-08)
+The box has no boot service manager (process 1 is tini), so nothing can start the monitor at boot. Two layers keep it up instead: (1) Iris runs the start command at the first relay of every voice call, which loses nothing because the start backfills from the search index; (2) ~/.bashrc starts it whenever an interactive terminal opens on the box. Drayden chose no time-based monitor check (2026-11-08). Cause of the Nov 6-8 outage: a box restart around 8:09 PM MST on Nov 6, with no auto-start and no alive check.

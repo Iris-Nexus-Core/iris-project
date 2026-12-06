@@ -48,9 +48,11 @@ KSTOP = ROOT / "jobs/box-keepalive/state/KEEPALIVE_STOP"
 MSTOP = Path("/workspace/voice-monitor/MONITOR_STOP")
 SUPERVISOR = Path("/dev/shm/iris-audio/audio_supervisor_status.json")
 CODE_FILES = ["jobs/voice-ownership/shadow_pipeline/shadow_watcher.py", "jobs/voice-ownership/shadow_pipeline/fast_lane.py",
-              "jobs/voice-ownership/context_packager/__init__.py", "jobs/voice-ownership/context_packager/levers.py"]
+              "jobs/voice-ownership/context_packager/__init__.py", "jobs/voice-ownership/context_packager/levers.py",
+              "jobs/voice-ownership/context_packager/live_context.py", "jobs/voice-ownership/shadow_pipeline/fast_lane_words.json"]
 EXPECTED = {"legacy": ["identity_core", "guardrails", "pinned", "epicenter", "recent_turns", "where_we_are"],
-            "v2": ["identity_core", "guardrails", "main_thread", "pinned", "epicenter", "recent_raw", "main_thread_end"]}
+            "v2": ["identity_core", "guardrails", "main_thread", "pinned", "epicenter", "live_tail", "recent_raw", "main_thread_end"]}
+OPTIONAL_SECTIONS = {"live_tail"}   # absent legitimately when nothing was said in the 120 s before the turn (first turn of a call)
 
 
 def fsha(p) -> str | None:
@@ -80,13 +82,24 @@ def load_rows() -> list[dict]:
     return rows
 
 
+SPLIT_GAP_S = 2400   # a gap this long inside one call id is a different call (stale epicenter heartbeats keep an id alive)
+
+
 def group_calls(rows):
     g = collections.OrderedDict()
     prev = None
+    cur = {}                                           # base label -> label of the segment being filled
     for r in rows:
         lab = L.call_label(r)
         if lab == "unknown" and prev and r["unix"] - prev["unix"] <= 120:
             lab = L.call_label(prev)               # an unlabeled row right after a call's last packet belongs to that call
+        base = lab
+        last = g.get(cur.get(base, base))
+        if last and r["unix"] - last[-1]["unix"] > SPLIT_GAP_S:
+            lab = base + "~" + datetime.fromtimestamp(r["unix"], L.TZ).strftime("%m%d-%H%M")
+            cur[base] = lab
+        else:
+            lab = cur.get(base, base)
         g.setdefault(lab, []).append(r)
         prev = r
     return g
@@ -140,9 +153,10 @@ def call_end_status(label, rows, quiet_min, next_first=None):
 
 
 # ---------------------------------------------------------------- baseline
-def pin_baseline(force=False):
+def pin_baseline(force=False, reason=None, approval=None, metrics_file=None):
     if BASELINE.exists() and not force:
         sys.exit("baseline.json exists; refusing to overwrite (use --force only with Drayden's approval)")
+    prior = read_json(BASELINE, None) if BASELINE.exists() else None
     obs = [json.loads(l) for l in open(OBS)] if OBS.exists() and OBS.stat().st_size else []
     cfg = read_json(CONFIG, {})
     last = [o for o in obs if o["mechanics"].get("identity_sha")]
@@ -184,6 +198,21 @@ def pin_baseline(force=False):
                        "fast_zero_hit_warn": 0.45, "short_turn_warn": 0.30, "tokens_mean_shift_warn": 0.10,
                        "health_stale_s": 900, "logging_gap_relays": 3, "logging_gap_minutes": 5},
     }
+    if prior is not None:                                    # re-pin: keep the history of what was replaced and why
+        hist = list(prior.get("repin_history") or [])
+        hist.append({"pinned_at": prior.get("pinned_at"), "pinned_by": prior.get("pinned_by"), "source": prior.get("source"),
+                     "profile": prior.get("profile"), "code": prior.get("code"), "metrics": prior.get("metrics")})
+        b["repin_history"] = hist
+        b["repinned_at"] = L.fmt_mst(now_s())
+        b["repinned_by"] = approval or "Iris"
+        b["repin_reason"] = reason or "unspecified"
+    if metrics_file:
+        m = read_json(metrics_file, {}) or {}
+        b["metrics_pre_change"] = b.pop("metrics")
+        b["metrics"] = {**b["metrics_pre_change"], **(m.get("metrics") or {})}
+        b["metrics_basis"] = m.get("basis")
+        if m.get("thresholds"):
+            b["thresholds"] = {**b["thresholds"], **m["thresholds"]}
     BASELINE.write_text(json.dumps(b, indent=1) + "\n")
     print("pinned", BASELINE)
 
@@ -205,7 +234,7 @@ def mechanical(label, rows, base):
             a = None
         prof = m.get("profile", "legacy")
         present = [s for s in EXPECTED[prof] if s in (r.get("sections") or {})]
-        missing = [s for s in EXPECTED[prof] if s not in present]
+        missing = [s for s in EXPECTED[prof] if s not in present and s not in OPTIONAL_SECTIONS]
         ident_ok = m.get("identity_sha") == base["identity"]["packed_section_sha256"]
         guard_ok = m.get("guardrails_sha") == base["guardrails"]["packed_section_sha256"]
         flags = []
@@ -545,7 +574,8 @@ if __name__ == "__main__":
             p.add_argument("--call"); p.add_argument("--auto", action="store_true"); p.add_argument("--force-open", action="store_true")
     p = sp.add_parser("judge"); p.add_argument("--call", required=True)
     p = sp.add_parser("pin-baseline"); p.add_argument("--force", action="store_true")
+    p.add_argument("--reason"); p.add_argument("--approval"); p.add_argument("--metrics-file")
     sp.add_parser("status")
     a = ap.parse_args()
     {"detect": cmd_detect, "run": cmd_run, "judge": cmd_judge, "status": cmd_status,
-     "pin-baseline": lambda a: pin_baseline(a.force)}[a.cmd](a)
+     "pin-baseline": lambda a: pin_baseline(a.force, a.reason, a.approval, a.metrics_file)}[a.cmd](a)

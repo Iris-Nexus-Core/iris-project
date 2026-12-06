@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +40,9 @@ QUEUE_FRAMES = 250          # 5 s of 20 ms frames per stream
 STATUS_EVERY_S = 5.0
 FLAG_POLL_S = 1.0
 CALL_OPEN_MAX_AGE_S = 4 * 3600
+# 2026-11-27 11:41 PM MST (call 36357d6c): keep devices open this long after the host stops accepting,
+# while CALL_OPEN is present, so a box-pull recycle of a second or two does not release the mic.
+DEVICE_HOLD_S = 20.0
 
 
 def load_config(app_dir):
@@ -46,7 +50,9 @@ def load_config(app_dir):
     cfg = {"ingest_url": None, "ticket_file": "ingest_ticket.txt", "outbound_enabled": True,
            "outbound_url": None, "outbound_same_ingest": False, "require_call_open": False,
            "guest_flag_paths": ["GUEST_HERE", r"C:\Users\<PC_USER>\GrokBot-CallCapture\audio-features\GUEST_HERE"],
-           "capture_rate": 48000}
+           "capture_rate": 48000,
+           # echo cancel (aec_stage.py, wraps echo_cancel.py): subtract the loopback ("outbound") stream from the mic. Off by default.
+           "echo_cancel": False, "echo_cancel_strength": 8.0, "echo_cancel_floor": 0.03, "echo_cancel_linear": False}
     try:
         cfg.update(json.loads(p.read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -66,13 +72,31 @@ class StreamPipe:
         self.dropped = 0
         self.seq = 0
         self.open = False      # gate: blocks arriving while closed are discarded
+        self.aec = None        # AecStage on the mic pipe when echo_cancel is on (mic -> stage -> framer)
+        self.ref_sink = None   # on the loopback pipe: the AecStage's add_ref (reference tap, after resample)
+        self.flock = threading.Lock()
 
     def on_block(self, block, rate, t_first):
         if not self.open:
             return
         if self.res is None or self.res.in_rate != rate:
             self.res = Resampler(rate)
-        frames = self.framer.push(self.res.process(to_mono(block)), t_first)
+        x16 = self.res.process(to_mono(block))
+        if self.ref_sink is not None:
+            self.ref_sink(x16, t_first)
+        if self.aec is not None:
+            self.aec.add_mic(x16, t_first)        # frames come out of the AEC worker via emit_clean
+            return
+        frames = self.framer.push(x16, t_first)
+        if frames:
+            self.loop.call_soon_threadsafe(self._enqueue, frames)
+
+    def emit_clean(self, t_first, x16):
+        """AEC worker -> framer (same framer, same 20 ms frames, same queue as the no-AEC path)."""
+        with self.flock:
+            if not self.open:
+                return
+            frames = self.framer.push(x16, t_first)
         if frames:
             self.loop.call_soon_threadsafe(self._enqueue, frames)
 
@@ -91,7 +115,10 @@ class StreamPipe:
         self.seq = 0
         while not self.q.empty():
             self.q.get_nowait()
-        self.framer.reset()
+        if self.aec is not None:
+            self.aec.reset()
+        with self.flock:
+            self.framer.reset()
         self.res = None
 
 
@@ -119,7 +146,8 @@ class CaptureApp:
 
     def url_for(self, stream):
         if stream == "mic":
-            return self.cfg.get("ingest_url")
+            # mic_enabled false = speaker-only (2026-11-27: the Brave page held the mic link on the live call)
+            return self.cfg.get("ingest_url") if self.cfg.get("mic_enabled", True) else None
         if not self.cfg.get("outbound_enabled", True):
             return None
         if self.cfg.get("outbound_url"):
@@ -156,8 +184,19 @@ class CaptureApp:
         if self.guest_here():
             return "paused"
         srv = self.server.get(stream) or {}
+        held = getattr(self, "lost_accept_at", None)
+        if held is None:
+            self.lost_accept_at = held = {}
         if not srv.get("accepting"):
+            if self.cfg.get("require_call_open") and self.call_open():
+                t0 = held.get(stream)
+                if t0 is None:
+                    held[stream] = time.time()
+                    t0 = held[stream]
+                if time.time() - t0 < DEVICE_HOLD_S:
+                    return "capturing"   # hold devices through a short pull drop
             return "standby"
+        held.pop(stream, None)
         if self.cfg.get("require_call_open") and not self.call_open():
             return "idle"
         return "capturing"
@@ -219,7 +258,8 @@ class CaptureApp:
                 "streams": {s: {"state": self.state.get(s), "frames": p.frames, "dropped": p.dropped,
                                 "queued": p.q.qsize(), "link": self.links.get(s, "down"), "fatal": self.fatal.get(s),
                                 "server_reason": (self.server.get(s) or {}).get("reason"),
-                                "device": getattr(self.backends.get(s), "device_name", None)}
+                                "device": getattr(self.backends.get(s), "device_name", None),
+                                **({"aec": p.aec.stats()} if p.aec is not None else {})}
                             for s, p in self.pipes.items()},
                 "frame_format": {"codec": "pcm_s16le", "sample_rate": 16000, "channels": 1, "frame_ms": 20}}
 
@@ -269,6 +309,7 @@ class CaptureApp:
         clock = wire.Clock()
         sent = 0
         announced = False
+        announced_aec = False
 
         async def reader():
             async for msg in ws:
@@ -294,11 +335,12 @@ class CaptureApp:
         try:
             while not rtask.done():
                 capturing = self.state.get(stream) == "capturing"
-                if capturing and not announced:
+                aec_now = bool(pipe.aec is not None and pipe.aec.active)    # truthful: false after a canceller error
+                if capturing and (not announced or aec_now != announced_aec):
                     b = self.backends.get(stream)
-                    await ws.send(wire.capture(getattr(b, "rate", 48000), aec=False, ns=False, agc=False,
+                    await ws.send(wire.capture(getattr(b, "rate", 48000), aec=aec_now, ns=False, agc=False,
                                                source=self.source, stream=stream))
-                    announced = True
+                    announced, announced_aec = True, aec_now
                 elif not capturing and announced:
                     await ws.send(wire.capture_stop())
                     announced = False
@@ -320,10 +362,29 @@ class CaptureApp:
                 pass
         return sent
 
+    def _setup_aec(self):
+        """echo_cancel on: mic pipe -> AecStage, fed by the loopback pipe. Needs both streams; otherwise stays off (logged)."""
+        if not self.cfg.get("echo_cancel"):
+            return
+        mic, ref = self.pipes.get("mic"), self.pipes.get("outbound")
+        if mic is None or ref is None:
+            self.log("echo_cancel is on but needs both the mic and the loopback stream; leaving it off")
+            return
+        try:
+            from .aec_stage import AecStage
+            stage = AecStage(self.cfg, mic.emit_clean, self.log)
+        except Exception as e:
+            self.log(f"echo_cancel unavailable ({type(e).__name__}: {e}); mic is sent unprocessed, aec=false")
+            return
+        mic.aec, ref.ref_sink = stage, stage.add_ref
+        self.log(f"echo_cancel ON strength={self.cfg.get('echo_cancel_strength')} floor={self.cfg.get('echo_cancel_floor')} "
+                 f"linear={self.cfg.get('echo_cancel_linear')} (loopback stream is the reference; caveat: may clip words on double-talk)")
+
     async def run(self, until=None):
         loop = asyncio.get_running_loop()
         for s in self.streams():
             self.pipes[s] = StreamPipe(s, loop)
+        self._setup_aec()
         self.log(f"start {self.source} v{APP_VERSION} streams={','.join(self.streams()) or 'none (no ingest_url)'}")
         tasks = [asyncio.ensure_future(self._control_loop())] + [asyncio.ensure_future(self._link(s))
                                                                  for s in self.streams()]
@@ -340,4 +401,6 @@ class CaptureApp:
             self.backends.clear()
             for p in self.pipes.values():
                 p.close()
+                if p.aec is not None:
+                    p.aec.stop()
             self.log("exit")

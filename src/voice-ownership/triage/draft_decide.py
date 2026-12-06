@@ -93,3 +93,25 @@ def record(rid: str, turn_id: str, final: str, **extra) -> dict:
         return rec
     except Exception as e:
         return {"error": repr(e)}
+
+
+def record_box(rid: str, turn_id: str, raw: str, output: str, decision: str, reasons=None,
+               sorter_kind: str | None = None, **extra) -> dict:
+    """Log a box-side pass/edit/rewrite (chat-window reply). Never raises. Writes reply_decisions.jsonl."""
+    try:
+        raw, output = (raw or "").strip(), (output or "").strip()
+        decision = (decision or "").strip().lower()
+        mapped = "repeat" if decision == "pass" else decision
+        sim = round(difflib.SequenceMatcher(None, raw, output).ratio(), 3) if raw else None
+        rec = {"reply_id": rid, "turn_id": turn_id, "ts": time.strftime("%Y-%m-%d %H:%M:%S MST"),
+               "unix": round(time.time(), 3), "draft": raw or None, "final": output,
+               "decision": decision if decision in ("pass", "edit", "rewrite") else ("unreported" if not decision else "invalid:" + decision[:20]),
+               "why": ("; ".join(reasons or []) or extra.pop("why", ""))[:120],
+               "similarity": sim, "tag_check": tag_check(mapped, sim) if mapped in TAGS else "unknown",
+               "source": "box", "sorter_kind": sorter_kind, **extra}
+        DECISIONS.parent.mkdir(parents=True, exist_ok=True)
+        with DECISIONS.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+    except Exception as e:
+        return {"error": repr(e)}

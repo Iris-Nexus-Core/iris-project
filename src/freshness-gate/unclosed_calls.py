@@ -50,6 +50,8 @@ BOT_LINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} (?:AM|PM) MST\
 HEADER_RE = re.compile(r"^## (\S+) \|", re.M)
 PENDING_TAG = "relay-only, PC log pending"
 TOPUP_RE = re.compile(r"^- Top-up of relay-([0-9a-f]{8}):", re.M)
+ID8_RE = re.compile(r"^[0-9a-f]{8}$")
+ID8_TOKEN_RE = re.compile(r"\b[0-9a-f]{8}\b")  # an 8-hex token standing alone as a word (\b on both sides)
 
 
 def parse_stamp(s):
@@ -110,6 +112,9 @@ def check(config, relay_dir, transcripts, pc_list=None):
     summaries_path = Path(transcripts) / "summaries" / "SUMMARIES.md"
     text = summaries_path.read_text(encoding="utf-8") if summaries_path.exists() else ""
     headers = set(HEADER_RE.findall(text))
+    # One pass over SUMMARIES.md for every 8-hex token (two-stage close-out, 2026-11-28, call 77659293): same matches as the
+    # old per-call re.search(rf"\b{id8}\b", text), which ran ~140 times over the 1.1 MB file (~0.8 s of the 1.0 s check).
+    named_ids = set(ID8_TOKEN_RE.findall(text))
     relays = load_relays(relay_dir)
     rows = load_manifest(transcripts)
     res = {"since": cfg["since"], "unclosed_relay": [], "unclosed_log": [], "not_secured": [], "live": [],
@@ -123,7 +128,7 @@ def check(config, relay_dir, transcripts, pc_list=None):
             continue
         if r["id8"] in relay_waivers:
             res["waived"].append(f"relay {r['id8']}: {relay_waivers[r['id8']]}")
-        elif not re.search(rf"\b{r['id8']}\b", text):
+        elif not (r["id8"] in named_ids if ID8_RE.match(r["id8"]) else re.search(rf"\b{re.escape(r['id8'])}\b", text)):
             res["unclosed_relay"].append({"id8": r["id8"], "start": fmt(r["start"]), "end": fmt(r["end"]),
                                           "turns": r["turns"], "ending": r["ending"]})
 

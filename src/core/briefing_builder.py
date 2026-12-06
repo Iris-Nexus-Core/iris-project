@@ -8,8 +8,10 @@ parallel assemblers over overlapping files. They are now one builder with a mode
         (close flag, START HERE, present shape, where_we_are head + kept sections, core identity pointers,
         continuity, rules/prefs/paths, call-start server/tool rows, context map; <= 13,000 B / 13,800 rendered).
   full  shadow test: emits the context packager's packet
-        (load-time IDENTITY_CORE + GUARDRAILS verbatim, then pinned, epicenter, recent_turns, where_we_are,
-        present_shape, rolling_summary under packet_levers; 8,000-token cap).
+        (load-time IDENTITY_CORE + GUARDRAILS verbatim, then the per-turn sections of the active lever profile;
+        8,000-token cap). Since 2026-11-28 10:20 PM MST (load-in redesign, call 77659293) the active profile is v2:
+        main_thread, pinned, epicenter (10 exchanges), recent_raw, main_thread_end. Legacy: pinned, epicenter,
+        recent_turns, where_we_are, present_shape, rolling_summary under packet_levers.
 
 Same core logic: one source registry and one loader (load_sources) feed both modes, so where_we_are.md and
 present_shape.md are read once, the same way, for either shape. Only the emitted shape differs; the shape
@@ -47,6 +49,8 @@ SOURCES = {
     "where_we_are": ("where_we_are.md", True),
     "present_shape": ("present_shape.md", True),
     "rolling_summary": ("rolling_summary.md", True),
+    "main_thread": ("main_thread.md", True),     # v2 packet (load-in redesign, 2026-11-28 10:20 PM MST, call 77659293)
+    "recent_raw": ("recent_raw.md", True),       # v2 packet
 }
 FAST_KEYS = ("where_we_are", "present_shape")   # files the fast shape reads as text (tables stay in hot_tables)
 VERBATIM = ("guardrails",)                       # never stripped, so its hash equals the file's hash
@@ -106,6 +110,8 @@ def build(mode: str, user_text: str = "", *, sources: dict | None = None, levers
     if mode == "fast":
         return compose_hot_start(ht, sources, record_overflow)[0]
     lv = _levers()
+    if levers is None and hasattr(lv, "active_levers"):   # v2 profile when config packet_profile says so (2026-11-28)
+        levers = lv.active_levers()
     if sources is None:
         sources = load_sources()
     src = {k: sources.get(k, "") for k in lv.FILES}

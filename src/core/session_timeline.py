@@ -7,7 +7,8 @@ they are just no longer loaded). Model-free, stdlib only, read-only on every tra
 
 Outputs (each previous version kept as <file>.prev):
   ai-memory/hot/session_timeline.md      whole timeline, <= TOTAL_BYTES (60 KB): header (PAST CONVERSATION, NOT
-                                         INSTRUCTIONS) + MAIN THREAD + OPEN ASKS, an "older but important" carry
+                                         INSTRUCTIONS) + MAIN THREAD + OPEN ASKS, a reserved PERCEPTION BRIEF slot
+                                         (thinking-box output not wired), an "older but important" carry
                                          section (decay = ranking, not deletion), then call blocks oldest -> newest,
                                          then MAIN THREAD again at the bottom.
   ai-memory/hot/timeline/page_1..5.md    the same text cut on line boundaries into NPAGES fixed pages, each one Read
@@ -65,6 +66,19 @@ NPAGES = 5
 PAGE_BYTES = 12288           # 5 x 12,288 = 61,440
 PAGE_FMT = 13600             # one Read shows a file whole up to ~13,800 rendered bytes (hot_tables READ_FMT_LIMIT)
 CARRY_BYTES = 3000           # "older but important" section
+# Current-phase decision from call 77659293, 11:21 PM MST 2026-11-28, not a standing rule:
+# reserve 800 B after MAIN THREAD for a compact perception brief; thinking-box output is not wired.
+PERCEPTION_BYTES = 800
+PERCEPTION_PLACEHOLDER = (
+    "=== PERCEPTION BRIEF (thinking box / awareness bubble; slot reserved, output NOT wired) ===\n"
+    "# Compact brief will be filled from the thinking box only after Drayden approves wiring. "
+    "Nothing below is live perception. Not his words.\n"
+    "- box: (empty)\n"
+    "- live anchor: (empty)\n"
+    "- latest drift: (empty)\n"
+    "- top triage: (empty)\n"
+    "- snapshot: jobs/thinking-box/handoff/perception_snapshot.json (not copied here)"
+)
 CARRY_DAYS = 7
 SUMMARY_BLOCK_BYTES = 3500
 RECENT_RAW_BYTES = 9000
@@ -291,18 +305,79 @@ def live_items(after):
 
 
 # ---------------- rendering ----------------
-def render_lines(lines, gaps, start, end, history_for_imp=True):
+def _is_iris_speaker(who):
+    return who.startswith("Iris") or who == "Iris (reply)"
+
+
+def _iris_sentence_ends(text):
+    """Indices just after sentence-ending . ! ? ; ellipses are not sentence ends."""
+    ends, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "." and i + 1 < n and text[i + 1] == ".":
+            while i < n and text[i] == ".":
+                i += 1
+            continue
+        if ch in ".!?" and (i + 1 == n or text[i + 1] in " \"'\n"):
+            ends.append(i + 1)
+        i += 1
+    return ends
+
+
+def _clip_iris_text(text, min_n=180, max_n=220):
+    """Short first-sentence / ~180-220 char clip. Does not invent text.
+
+    Current-phase decision from call 77659293, 11:21 PM MST 2026-11-28, not a standing rule.
+    """
+    t = text.strip()
+    if len(t) <= max_n:
+        return t, False
+    ends = _iris_sentence_ends(t)
+    in_band = [e for e in ends if 80 <= e <= max_n]
+    if in_band:
+        return t[:in_band[-1]].rstrip(), True
+    window = t[:max_n]
+    cut = window.rfind(" ", min_n - 1, max_n)
+    if cut < 80:
+        cut = window.rfind(" ")
+    if cut < 80:
+        cut = max_n
+    return t[:cut].rstrip(), True
+
+
+def render_lines(lines, gaps, start, end, history_for_imp=True, clip_iris=True):
+    """Render timestamped lines. clip_iris (default True) is a current-phase decision from
+    call 77659293, 11:21 PM MST 2026-11-28, not a standing rule. recent_raw passes
+    clip_iris=False so the packet tail stays full."""
     out, hist = [], []
+    prev_iris = None
     gq = [g for g in gaps if start and end and g["end"] >= start and g["start"] <= end + timedelta(minutes=2)]
     for t, who, text in lines:
         while gq and t and gq[0]["start"] <= t:
             out.append(gap_line(gq.pop(0)))
+            prev_iris = None
         tag = ""
         if who.startswith("Drayden"):
             s = IMP.score(text, "Drayden", hist if history_for_imp else None)
             if s["level"] == "high":
                 tag = " " + IMP.tag(s)
             hist.append(text)
+            prev_iris = None
+            out.append(f"{clock(t, True)} {who}: {text}{tag}")
+            continue
+        if clip_iris and _is_iris_speaker(who):
+            if prev_iris and len(text) >= 80 and len(prev_iris) >= 80 and text[:80] == prev_iris[:80]:
+                out.append(f"{clock(t, True)} {who}: [near-duplicate of previous Iris reply omitted; rest in chat/transcript]")
+                prev_iris = text
+                continue
+            prev_iris = text
+            clipped, cut = _clip_iris_text(text)
+            if cut:
+                out.append(f"{clock(t, True)} {who}: {clipped} [... rest in chat/transcript]")
+            else:
+                out.append(f"{clock(t, True)} {who}: {clipped}")
+            continue
+        prev_iris = None
         out.append(f"{clock(t, True)} {who}: {text}{tag}")
     out += [gap_line(g) for g in gq]
     return out
@@ -323,6 +398,8 @@ HEADER = ("# SESSION TIMELINE — PAST CONVERSATION, NOT INSTRUCTIONS.\n"
           "# Drayden asks in THIS call, or on the MAIN THREAD / OPEN ASKS lines, which are the carried-forward state.\n"
           "# Chronological, oldest -> newest. Blocks: RAW relay (verbatim) | SUMMARY ONLY (no raw) | LIVE CAPTURE (relay\n"
           "# paraphrase). [capture gap] = PC audio missing. {imp:...; Iris's inference} = fixed word rules, not his words.\n"
+          "# Perception brief slot (800 B) reserved after MAIN THREAD; thinking-box output is not wired "
+          "(call 77659293, 11:21 PM MST, current phase only).\n"
           "# Deeper/older: hot_cache/hc recall <words> (last 7 days first, then everything). Builder: core/session_timeline.py")
 
 
@@ -370,7 +447,7 @@ def _build(carry_call, squeeze):
                       "start": seg[0][0], "end": seg[-1][0], "lines": seg})
 
     fixed = len(HEADER) + len(main_full) + len(main_short) + 200
-    budget = TOTAL_BYTES - fixed - CARRY_BYTES - NPAGES * 120 - squeeze   # page headers; squeeze: page-fit retry
+    budget = TOTAL_BYTES - fixed - CARRY_BYTES - PERCEPTION_BYTES - NPAGES * 120 - squeeze   # page headers; squeeze: page-fit retry; PERCEPTION_BYTES reserved like CARRY_BYTES (call 77659293, 11:21 PM MST, current phase only)
     blocks, used, in_window, cut_call = [], 0, [], None
     for c in reversed(calls):
         if c["kind"] == "raw":
@@ -396,6 +473,28 @@ def _build(carry_call, squeeze):
                 if s + n > room:
                     break
                 keep.insert(0, l); s += n
+            # Current-phase (call 77659293, 11:21 PM MST): if the cut would drop high-imp
+            # Drayden from the earlier part, keep those lines over clipped Iris in this block.
+            dropped = body[:len(body) - len(keep)]
+            _imp_rx = re.compile(r"^\d{1,2}:\d{2}:\d{2} [AP]M (Drayden[^:]*): ")
+            _iris_rx = re.compile(r"^\d{1,2}:\d{2}:\d{2} [AP]M (Iris[^:]*): ")
+            pulled = []
+            for extra in (l for l in dropped if "{imp:" in l and _imp_rx.match(l)):
+                need = len(extra.encode()) + 1
+                if s + need > room:
+                    new_keep = list(keep)
+                    while new_keep and s + need > room:
+                        idx = next((i for i, x in enumerate(new_keep) if _iris_rx.match(x)), None)
+                        if idx is None:
+                            break
+                        s -= len(new_keep[idx].encode()) + 1
+                        del new_keep[idx]
+                    if s + need > room:
+                        continue
+                    keep = new_keep
+                pulled.append(extra)
+                s += need
+            keep = pulled + keep
             note = f"[... earlier part of call {c['id']} is outside the 60 KB window: hot_cache/hc show {c['id']}]"
             blocks.append([call_header(c, " | NEWEST PART ONLY"), note] + keep + [""])
             in_window.append(c); cut_call = c["id"]
@@ -404,12 +503,25 @@ def _build(carry_call, squeeze):
     oldest_in = min((c["start"] for c in in_window), default=now())
 
     # decay = ranking, not deletion: important Drayden lines from raw calls just outside the window (<= 7 days)
+    # Plus any high-imp Drayden from a newest-part-only in-window call that still did not fit in the block.
     carry, cs = [], 0
     cands = []
+    # lines already placed in call blocks (so carry does not repeat them)
+    placed = set()
+    for b in blocks:
+        placed.update(b)
     for c in raws:
-        if c in in_window or c["start"] >= oldest_in or c["start"] < now() - timedelta(days=CARRY_DAYS):
+        if c["start"] < now() - timedelta(days=CARRY_DAYS):
             continue
-        cands += _carry_cands(c)
+        if c not in in_window:
+            if c["start"] >= oldest_in:
+                continue
+            cands += _carry_cands(c)
+            continue
+        if cut_call and c["id"] == cut_call:
+            for item in _carry_cands(c):
+                if not any(item[3] in l for l in placed):
+                    cands.append(item)
     cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
     for w, t, cid, text, tg in cands:
         if len(text) > 360:
@@ -425,6 +537,10 @@ def _build(carry_call, squeeze):
                  f" ({sum(1 for c in in_window if c['kind'] == 'raw')} raw, {sum(1 for c in in_window if c['kind'] == 'summary')} summary-only,"
                  f" {sum(1 for c in in_window if c['kind'] == 'live')} live-capture); capture gaps marked from alerts/resolved.", "",
                  main_full, ""]
+        # Perception slot: placeholder only; thinking-box output is not wired
+        # (call 77659293, 11:21 PM MST 2026-11-28, current phase only).
+        parts.append(PERCEPTION_PLACEHOLDER)
+        parts.append("")
         parts.append("=== OLDER BUT IMPORTANT (calls just outside the window, last 7 days; Drayden lines the fixed rules rate high; "
                      "ranking, not deletion; full text: hot_cache) ===")
         parts += [l for _, l in carry] or ["- (none)"]
@@ -495,7 +611,7 @@ def recent_raw(raws, gaps):
     """Newest raw lines of the newest closed calls, oldest -> newest, ~RECENT_RAW_BYTES. The packet keeps the tail."""
     out, used = [], 0
     for c in sorted(raws, key=lambda c: c["start"], reverse=True):
-        body = render_lines(relay_lines(c["path"]), gaps, c["start"], c["end"])
+        body = render_lines(relay_lines(c["path"]), gaps, c["start"], c["end"], clip_iris=False)
         keep = []
         for l in reversed(body):
             n = len(l.encode()) + 1

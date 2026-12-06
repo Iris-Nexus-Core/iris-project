@@ -14,6 +14,10 @@ What it searches (read-only; no raw audio, no writes to memory files):
   pinned notes (hot/pinned.md + warm/rolling/pinned_all.jsonl), epicenter (live + closed copies),
   journals (Iris_Pivotal_Exchange_Journal.md, contemplation/journal.md), design docs (ai-memory/design,
   jobs/voice-ownership/design) -- added 2026-11-28, call f509a432
+  research/ text files (.md/.txt, folder and file names and cited URLs searchable) and the typed-chat archive
+  (ai-memory/chat_archive/stretches/*.jsonl, one doc per message + stretch summaries) -- added 2026-12-05, call
+  88d947f4, generic indexing with a 0.75 area prior so curated rows still lead. Roll back with index_research /
+  index_chat_archive = false in config/memory_search.json. `recall.py` (same folder) is the everyday front door.
 
 Query features: Porter stemming, a small alias/nickname table, date-phrase
 parsing, and a same-call / recent-call boost when the question is a
@@ -988,6 +992,132 @@ def _extra_fact_documents() -> list[dict]:
             if ".backup" in p.name or ".bak" in p.name:
                 continue
             docs += _section_docs(area, f"{relbase}/{p.name}", p)
+    # research files and typed-chat archive (added 2026-12-05, call 88d947f4: generic "where memory items live"
+    # indexing; no per-item rules). Roll back with "index_research": false / "index_chat_archive": false in
+    # config/memory_search.json.
+    cfg = load_config()
+    if cfg.get("index_research", True):
+        docs += _research_documents()
+    if cfg.get("index_chat_archive", True):
+        docs += _chat_archive_documents()
+    return docs
+
+
+AREA_PRIOR = {"research": 0.75, "chat": 0.75}
+RESEARCH_SKIP_DIRS = {"videos", "video-transcripts", "frames", "clips", "audio", "raw", "__pycache__", "node_modules", ".git",
+                      "source-video", "ai-interviewer-clips", "voice", "voice_samples"}
+RESEARCH_SUFFIX = {".md", ".txt"}
+RESEARCH_MAX_BYTES = 400_000
+RESEARCH_MAX_FILES = 1500
+URL_RE = re.compile(r"https?://[^\s)>\]\"'`]+", re.I)
+
+
+def _url_words(text: str) -> list[str]:
+    """Host and path words of URLs in text, so a query that names a URL or site reaches the files that
+    mention it (the generic request-to-output link: a request cites a page; the work filed about that page
+    cites the same page)."""
+    out = []
+    for u in list(dict.fromkeys(URL_RE.findall(text or "")))[:12]:
+        out.append(re.sub(r"^https?://(www\.)?", "", u).rstrip("/.,;"))
+    return out
+
+
+def _research_documents() -> list[dict]:
+    """One doc per research text file (folder + file names and cited URLs go in alts, so where a file lives is
+    searchable) plus one per heading section of longer files."""
+    root = cc.ROOT / "research"
+    docs, count = [], 0
+    if not root.is_dir():
+        return docs
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d.lower() not in RESEARCH_SKIP_DIRS and not d.startswith("."))
+        for fn in sorted(fns):
+            p = Path(dp) / fn
+            low = fn.lower()
+            if p.suffix.lower() not in RESEARCH_SUFFIX or ".backup" in low or ".bak" in low or low.endswith("~"):
+                continue
+            try:
+                if p.stat().st_size > RESEARCH_MAX_BYTES or _is_audio(p):
+                    continue
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            count += 1
+            if count > RESEARCH_MAX_FILES:
+                return docs
+            rel = "research/" + p.relative_to(root).as_posix()
+            mh = re.search(r"^#{1,3}\s+(.*\S)\s*$", text, re.M)
+            title = (mh.group(1).strip() if mh else p.stem.replace("_", " ").replace("-", " "))
+            place = rel.replace("/", " ").replace("_", " ").replace("-", " ").replace(".", " ")
+            docs.append(_doc(
+                loc_id=f"research|{rel}|file", area="research", file=rel, entry="file",
+                title=f"{title} ({rel})", body=text, alts=[place] + _url_words(text[:20000]),
+                date=call_date(fn) or _date_from_name(fn) or _mtime_date(p),
+            ))
+            if len(text) > 3000:
+                docs += _section_docs("research", rel, p)
+    return docs
+
+
+DATE_NAME_RE = re.compile(r"(20\d{2})-(\d{2})-(\d{2})")
+
+
+def _date_from_name(name: str):
+    m = DATE_NAME_RE.search(name or "")
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    except ValueError:
+        return None
+
+
+def _mtime_date(p: Path):
+    try:
+        return datetime.fromtimestamp(p.stat().st_mtime, TZ).date()
+    except OSError:
+        return None
+
+
+def _chat_archive_documents() -> list[dict]:
+    """Typed-chat archive stretches (both sides verbatim): one doc per message, one per stretch summary."""
+    d = cc.MEM / "chat_archive" / "stretches"
+    docs = []
+    if not d.is_dir():
+        return docs
+    for p in sorted(d.glob("*.jsonl")):
+        rel = f"chat_archive/stretches/{p.name}"
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for i, ln in enumerate(lines):
+            try:
+                m = json.loads(ln)
+            except json.JSONDecodeError:
+                continue    # torn or partial line
+            text = str(m.get("text") or "").strip()
+            if not text:
+                continue
+            when = str(m.get("time") or "")
+            spk = str(m.get("speaker") or "")
+            docs.append(_doc(
+                loc_id=f"chat|{rel}|{when}-{spk}-{i}", area="chat", file=rel, entry=f"{when}-{spk}-{i}",
+                title=f"chat {spk} {when[:16].replace('T', ' ')}: {text[:100]}", body=text,
+                alts=_url_words(text), date=_date_from_name(when),
+            ))
+        meta = p.with_suffix(".meta.json")
+        mj = _json_load(meta) if meta.exists() else None
+        if isinstance(mj, dict):
+            hl = mj.get("highlights") or {}
+            summ = str(hl.get("summary") or "")
+            items = " ".join(str(h.get("text") or h.get("note") or "") for h in (hl.get("highlights") or []) if isinstance(h, dict))
+            if summ or items:
+                docs.append(_doc(
+                    loc_id=f"chat|{rel}|summary", area="chat", file=rel, entry="summary",
+                    title=f"chat stretch summary {p.stem}", body=summ + " " + items,
+                    date=_date_from_name(str((mj.get("first") or {}).get("time") or "")),
+                ))
     return docs
 
 
@@ -1571,6 +1701,9 @@ def rank(
         elif now_call and rec:
             # Slight recency tie-break on ordinary questions; BM25 still leads.
             score += 0.05 * rec * scale
+        # Newly indexed bulk areas (research files, typed-chat messages) rank a little below curated rows
+        # (topics, identity, hot, pinned) on an equal word match, so adding them does not bury the curated index.
+        score *= AREA_PRIOR.get(d.get("area"), 1.0)
         if score <= 0:
             continue
         item = dict(d)

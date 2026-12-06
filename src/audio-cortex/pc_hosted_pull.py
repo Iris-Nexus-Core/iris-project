@@ -184,8 +184,8 @@ class PcHostedPullSource(CaptureSource):
                 # Stall timeout from tonight's data is 0.20 s; ping_timeout uses a 0.5 s floor (2x the largest
                 # observed path delay, 210.6 ms audio-latency p95). Old values: 20 / 60.
                 # 2026-11-28 9:45 AM MST: 0.5 s was too tight (mic pull dropped 3x in 2 min idle; box->tunnel request RTT max 0.497 s,
-                # median ~0.12-0.18 s). Floor rule 2 x max observed RTT = ~1.0 s -> ping_timeout 1.0, interval 0.5.
-                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=0.5, ping_timeout=1.0) as ws:
+                # median ~0.12-0.18 s). Floor rule 2 x max observed RTT = ~1.0 s. 9:55 AM: mic tunnel (not speaker) spikes to 1.26 s (5/185 >0.5 s, PC host local max 0.066 s, so it is the mic tunnel path) -> 1.0 s still dropped it every 1-3 min; 2 x 1.26 = 2.5 s -> ping_timeout 1.0, interval 0.5.
+                async with connect(ws_url(d["url"]), compression=None, max_size=1 << 16, open_timeout=15, ping_interval=0.5, ping_timeout=2.5) as ws:
                     await ws.send(json.dumps({"type": "auth", "ticket": d["pull_ticket"], "role": "pull"}))
                     self.connected = True
                     self.stats["connects"] += 1

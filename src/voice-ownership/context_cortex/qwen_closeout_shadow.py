@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Qwen close-out shadow test (SHADOW ONLY).
+"""Qwen close-out waiter (SHADOW ONLY).
+
+ROLE (2026-11-28 10:54 PM MST, Drayden, live call 77659293): cortex_config.json "between_call_role" =
+"evaluate_adjust": after each call closes, Qwen reviews that call's context packages and proposes rule adjustments
+for the live assembler (live_cortex/evaladj.py: allowlist + bounds + mechanical checks gate; adopted next call via
+live_cortex/adjustments/active_rules.json). The line-picking replay described below is kept for "line_picking".
 
 Qwen3-4B (the existing after-processor: 12-pick cap, reason codes,
 require_recent) receives the same sources that context_packager.build_packet
@@ -886,7 +891,65 @@ def this_pid_cmdline(pid: int) -> bool:
 # ---------------------------------------------------------------------------
 # waiter loop
 # ---------------------------------------------------------------------------
+def between_call_role() -> str:
+    """cortex_config.json "between_call_role": "evaluate_adjust" (2026-11-28 10:54 PM MST, Drayden, live call
+    77659293) or "line_picking" (the old context-selector replay, kept but unused)."""
+    try:
+        return json.loads(CFG_PATH.read_text(encoding="utf-8")).get("between_call_role", "line_picking")
+    except Exception:
+        return "line_picking"
+
+
+def _evaladj():
+    import importlib.util as _u
+    f = VO / "live_cortex" / "evaladj.py"
+    sp = _u.spec_from_file_location("iris_evaladj", f)
+    m = _u.module_from_spec(sp)
+    sys.modules["iris_evaladj"] = m
+    sp.loader.exec_module(m)
+    return m
+
+
+def process_call_evaladj(call_id: str, p: dict, caller) -> dict | None:
+    """Evaluate-and-adjust role: Qwen reviews the just-finished call's packages and proposes assembler rule changes;
+    live_cortex/evaladj.py runs the allowlist/bounds/tests gate and writes the active-rules file the next call reads.
+    No line-picking, no label scoring."""
+    EA = _evaladj()
+    real = caller is call_model_repaired
+    saved = {k: os.environ.get(k) for k in ("EVALADJ_DIR", "ACTIVE_RULES_PATH")}
+    if not real:   # mock/test runs never touch the live adjustments dir or active-rules file
+        os.environ["EVALADJ_DIR"] = str(p["dir"] / "evaladj_mock")
+        os.environ["ACTIVE_RULES_PATH"] = str(p["dir"] / "evaladj_mock" / "active_rules.json")
+    try:
+        run = EA.process_call(call_id, EA.call_model if real else EA.mock_model, run_suites=real,
+                              log=lambda m: wlog(m, p["log"]))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    if run.get("interrupted"):
+        return {"interrupted": True, "call_id": call_id, "reason": run.get("reason")}
+    if run.get("status") == "no_data" and not run.get("window"):
+        wlog(f"evaladj {call_id}: no call window yet (no SUMMARIES heading or turns file); leaving queued", p["log"])
+        time.sleep(30)
+        return None
+    summary = {"call_id": call_id, "at": now_mst(), "role": "evaluate_adjust",
+               **{k: run.get(k) for k in ("status", "n_turns", "n_asks", "n_proposals", "n_applied", "n_review",
+                                          "active_version", "assessment", "elapsed_s")}}
+    p["summaries"].mkdir(parents=True, exist_ok=True)
+    write_json(p["summaries"] / f"{call_id}.evaladj.json", summary)
+    mark_processed(call_id, summary, p["dir"])
+    wlog(f"evaladj call {call_id} {run.get('status')} proposals={run.get('n_proposals')} "
+         f"applied={run.get('n_applied')} review={run.get('n_review')} v={run.get('active_version')}", p["log"])
+    return summary
+
+
 def process_call(call_id: str, p: dict, caller, max_turns: int, labels: dict) -> dict | None:
+    if between_call_role() == "evaluate_adjust":
+        return process_call_evaladj(call_id, p, caller)
+    # --- legacy line-picking replay (kept, unused while between_call_role is evaluate_adjust) ---
     turns = build_call_turns(call_id, max_turns=max_turns)
     if not turns:
         wlog(f"no turns found for {call_id}; leaving queued until the turns file exists", p["log"])

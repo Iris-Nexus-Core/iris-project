@@ -638,6 +638,19 @@ def active_status_doc(cfg, now, pipe, call, state, extra=None):
                        opened_at=sup[0]["opened_at"], summary=sup[0]["summary"] or "")
     except Exception:
         pass
+    # 2026-11-28 5:03 PM MST (call 5221603d): box-keepalive writes shadow-pipeline stale
+    # alerts as alerts/active/shadow_pipeline_stale_*.json. Surface them on status.json so
+    # the flag is visible after this watchdog rewrite. Do NOT set active_red: that trips
+    # the audio-pipe routine and the llama audio_guard, which are for an audio drop.
+    try:
+        sh = []
+        for f in sorted((alerts_paths(cfg)["active"]).glob("shadow_pipeline_stale_*.json")):
+            a = read_json(f) or {}
+            if a.get("active") and a.get("severity") == "RED":
+                sh.append({"path": str(f), "opened_at": a.get("opened_at"), "summary": a.get("reason")})
+        doc["shadow_pipeline_red"] = sh
+    except Exception:
+        doc.setdefault("shadow_pipeline_red", [])
     if extra:
         doc.update(extra)
     return doc

@@ -1,3 +1,27 @@
+## 2026-12-05, about 2:40 PM MST: Chat into the Awareness Core chain: archive, bookmark, close-out and catch-up (Drayden approved the sketch, t4110u, 2:31 PM MST)
+
+  - Saves each carried chat stretch word for word, both sides (t4109u), to `ai-memory/chat_archive/stretches/<id>.jsonl`, read-only once written, with a meta file.
+  - Keeps a per-source bookmark of the last message carried into the chain. An index of message keys means no recorded message is imported twice. Messages are never dropped for matching words.
+  - `closeout` / `catchup` commit through `awareness_core_chat.commit` with the rule unchanged. The commit adds a `chat_carry` packet layer: one entry per stretch, each with the exact archived range and sha256 and Iris's highlights, plus the final exchange from both sides verbatim.
+  - Live call: lock() or an armed app-voice hold queues the stretch past the bookmark. The next catch-up carries it as its own entry, with `ran_alongside`.
+  - Side streams are archived and labeled. `merge` commits one side stream with seams exactly as written.
+  - Writes only when the chain dir, archive dir and epicenter path are all live or all dry-run. Highlights are Iris's own input; the script only checks their shape.
+- **`awareness_core_chat.py`:**
+  - `commit()` takes an optional `layers` argument that accepts `chat_*` keys only. The default behaviour is unchanged.
+  - `receive()` adds a read-only `chat_carry` status (bookmark and pending counts).
+- **`core/epicenter_open.py`:** adds a read-only `chat_carry:` header line. It still writes nothing.
+- **Procedure:** `context_packager/CHAT_CLOSEOUT_README.md`.
+- **Test:** `tests/test_chat_closeout.py` uses a fresh temp dir for the chain, archive, epicenter and capture, and refuses to run otherwise. 24 of 24 passed. The live chain, epicenter, `.prev`, ledger, `last_call_closed.json`, `session.json` and `requests.jsonl` were byte-identical before and after.
+- **Backups:** `jobs/backup/chat-into-chain-build-2026-12-05_143436/`. Revert by restoring those files and deleting `chat_closeout.py`, `CHAT_CLOSEOUT_README.md` and `tests/test_chat_closeout.py`.
+
+## 2026-12-05, about 1:50 PM MST: Restore the live epicenter after the boundary test overwrote it; dry runs can no longer write it
+
+Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No commit. `awareness_chain.json` was not touched (cycle 12, sha 666ba1f825ee2525, chain 1ffc5e1ac34df8f3, file sha256 cf004875...).
+- **What happened.** At 13:46:11 MST my isolated run of `tests/test_app_voice_boundary.py` (API_LOOP_DIR set to a dry-run dir) wrote the LIVE `ai-memory/hot/epicenter.md` and `.prev` through `epicenter_closeout.build_for_packet`: header `cycle 13 | chain 666ba1f825ee2525 | packet_at 13:46:11`, so `epicenter_open.py` read `linkage: mismatch`. **Root cause:** `epicenter.paths()` honors only `EPICENTER_PATH` / `EPICENTER_LEDGER` / `EPICENTER_CLOSED`; the test set only `API_LOOP_DIR`, so the close commit in the test used the default live epicenter path. Ledger, `last_call_closed.json`, closed copies, and the live packet were not touched (verified by mtime/sha).
+- **Restore.** The 05:44:04 epicenter was recovered byte-for-byte from the `epicenter_open.py` output I had captured 9 seconds before the rewrite (`/tmp/epicenter_open_rename_verify.txt`, section "epicenter (file, unchanged)"). It is 18,061 B, sha256[:16] `f9e29c73b76c961b`, exactly the `epicenter_sha` the packet recorded. Installed via temp file + `os.replace` only after the sha and size matched. `epicenter_open.py` now reports `linkage: ok` (cycle 12, chain 1ffc5e1ac34df8f3, packet_at 2026-12-05 05:44:04 MST). `epicenter.md.prev` was not restored: it still holds the wrong 13:46 intermediate (15,926 B); the original `.prev` predecessor of the 05:44 file has no copy.
+- **Guard (minimal).** `core/epicenter_closeout.py` `build_for_packet`: if `API_LOOP_DIR` is set and `EPICENTER_PATH` is not, `write` is forced False (build and report only; nothing is written). Normal runs (no API_LOOP_DIR) are unchanged. `tests/test_app_voice_boundary.py` now sets `EPICENTER_PATH`, `EPICENTER_LEDGER`, `EPICENTER_CLOSED` under `<API_LOOP_DIR>/epicenter/` before any import and refuses to run if the epicenter path is not inside the dry-run dir. Re-run: live epicenter, `.prev`, ledger, and packet all byte-identical before and after; the test's epicenter went to `dryrun-app-boundary/run-guard-2026-12-05/epicenter/`. The same 5 stale cycle-1 assertions still fail (unrelated to this change; not touched).
+- **Backups:** the wrong epicenter + `.prev` at `jobs/backup/epicenter-wrong-13-46-2026-12-05_134811/`; `core/epicenter_closeout.py.bak-2026-12-05-dryrun-guard`, `tests/test_app_voice_boundary.py.bak-2026-12-05-dryrun-guard`, `CHANGELOG.md.bak-2026-12-05-dryrun-guard`. Revert: restore those backups.
+
 ## 2026-12-05, about 1:42 PM MST: Rename the Awareness Core packet file to awareness_chain.json (Drayden, t4083u)
 
 Box only. No PC, audio pipe, daemon, timer, routine or schedule touched or added. The 60 Hz window stays off. No commit. The live packet body was not edited (cycle 12, sha 666ba1f825ee2525, chain 1ffc5e1ac34df8f3 unchanged). `entries[0].path` left as historical (it is inside the sha).

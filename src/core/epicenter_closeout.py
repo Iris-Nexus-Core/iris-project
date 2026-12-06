@@ -175,6 +175,10 @@ def build_for_packet(his_words: str, reply: str, cycle: int, write: bool = True,
     that same stamp as written_at / recent_raw.built_at. Both are set inside the commit write lock.
     """
     P = ep.paths()
+    # 2026-12-05 dry-run guard: a run with API_LOOP_DIR set (a dry run) and no EPICENTER_PATH override would
+    # write the LIVE hot/epicenter.md. Never allow that: build and report only, write nothing.
+    if write and os.environ.get("API_LOOP_DIR", "").strip() and not os.environ.get("EPICENTER_PATH", "").strip():
+        write = False
     rows = read_capture()
     now_dt = ep.now()
     stamp = stamp or packet_stamp(now_dt)

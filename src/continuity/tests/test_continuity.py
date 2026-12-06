@@ -247,6 +247,8 @@ class HotStart(Base):
         self.build()
         first = (self.hot / "HOT_START.txt").read_bytes()
         (self.hot / "where_we_are.md").write_text("x" * 17000)
+        # 2026-11-28 load-in redesign: HOT_START embeds main_thread.md instead of where_we_are.md
+        (self.hot / "main_thread.md").write_text("x" * 17000)
         r = self.build(ok=False)
         self.assertNotEqual(r.returncode, 0); self.assertIn("REFUSED: HOT_START would be", r.stdout + r.stderr)
         self.assertEqual((self.hot / "HOT_START.txt").read_bytes(), first)

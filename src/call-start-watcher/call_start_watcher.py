@@ -962,11 +962,8 @@ class Watcher:
                     slept += 0.5
         finally:
             self._lg("call-start watcher exiting")
-            if STOP_FILE.exists():
-                try:
-                    STOP_FILE.unlink()
-                except OSError:
-                    pass
+            # STOP is left in place so keepalive will not revive a deliberate stop.
+            # start.sh / cmd_start is what clears it.
         return 0
 
 
@@ -1073,11 +1070,7 @@ def cmd_stop() -> int:
             pass
     if PID_FILE.is_file():
         PID_FILE.unlink()
-    if STOP_FILE.exists():
-        try:
-            STOP_FILE.unlink()
-        except OSError:
-            pass
+    # Leave STOP in place so box-keepalive will not restart it until start.sh is used.
     print(f"stopped call-start watcher (was pid {pid})")
     return 0
 

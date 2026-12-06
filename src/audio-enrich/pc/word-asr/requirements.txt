@@ -1,0 +1,7 @@
+# Isolated word-ASR venv only. Do not install into the capture or IrisCall venv.
+# Versions match the already-working capture stack on this PC (read-only check, 2026-11-24).
+faster-whisper==1.2.1
+ctranslate2==4.9.0
+av==19.0.2
+onnxruntime==1.31.1
+psutil>=6.0,<8

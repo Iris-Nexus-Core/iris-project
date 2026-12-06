@@ -25,12 +25,14 @@ def run(intake, packet: dict) -> dict:
     rebuild_only = [r for r in lines if r["key"] not in lk and r["key"] not in aliases]
     cut = datetime.now() - timedelta(days=WT.CAPTURE_DAYS)
     alias_targets = set(aliases.values())
-    live_only = {"tap": 0, "aged_out": 0, "alias_target": 0, "other": []}
+    live_only = {"tap": 0, "callfile": 0, "aged_out": 0, "alias_target": 0, "other": []}
     for k, r in lk.items():
         if k in rk:
             continue
         if k.startswith("tap:"):
             live_only["tap"] += 1
+        elif k.startswith("callfile:"):         # literal call-file turns: their own layer, not in the capture rebuild
+            live_only["callfile"] += 1
         elif k in alias_targets:
             live_only["alias_target"] += 1
         elif r.get("surface") == "call" and (WT._epoch_safe(r.get("time")) < cut.timestamp()):

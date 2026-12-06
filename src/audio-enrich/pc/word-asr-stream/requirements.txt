@@ -1,0 +1,8 @@
+# Isolated streaming-ASR venv only. Do not install into the capture, IrisCall,
+# audio-features, audio-pipe, or word-asr venvs.
+# Versions match the November 18 asr-box install on Iris's computer.
+sherpa-onnx==2.0.1
+numpy==2.5.5
+av==19.0.2
+psutil>=6.0,<8
+sounddevice>=0.5,<0.6

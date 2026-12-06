@@ -14,9 +14,10 @@ attachment is this Iris agent's own turn:
 Mid-call app turns stay ungated. A receive that is not then used in the model's context is not continuity;
 this helper returns the packet, and the agent has to actually use it.
 
-Same packet, same file (api_loop_state/carried_state.json via API_LOOP_DIR). Not a second chain.
-commit() (unchanged) writes cycle+1 with session CHAT_SESSION ("chat"), not the app call id, and clips
-his_last to 160 and my_last to 240. That is a real write to the chain. Do not call close on a call
+Same packet, same file (api_loop_state/awareness_chain.json via API_LOOP_DIR). Not a second chain.
+commit() (unchanged) writes cycle+1 with session CHAT_SESSION ("chat"), not the app call id. his_last
+is stored verbatim with no character cap (2026-12-05 uncap, call f9cb641a); my_last is still clipped
+to 240. That is a real write to the chain. Do not call close on a call
 that was not opened, and do not invent his_words/reply.
 
 Hard safety: call ce428c54-b40f-448d-8bf9-f177378b26a3 (the 2026-12-03 app call that was already open

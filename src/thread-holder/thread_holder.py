@@ -43,6 +43,7 @@ import weighted_bridge as WB  # noqa: E402
 import mirror as MR  # noqa: E402
 import intake as IN  # noqa: E402
 import reconcile as RC  # noqa: E402
+import callfiles as CF  # noqa: E402
 
 POLL_S = 3.0
 _STOP = {"flag": False}
@@ -100,12 +101,25 @@ def intake_tick(state: dict, intake) -> dict:
     """One live-intake tick. Never raises into the loop; chain polling keeps running if intake fails."""
     try:
         landed = intake.poll()
+        cf = None
+        try:                                   # call-files supersede (Dec 5, call 88d947f4); before the map pass
+            cf = CF.tick(intake, force=CF.due(bool(landed)))
+        except Exception as e:  # noqa: BLE001
+            state.setdefault("intake", {})["callfiles_error"] = repr(e)[:200]
+            C.log("callfiles_error", error=repr(e)[:300])
+        if cf:
+            landed = landed + cf["landed"]
+            state.setdefault("intake", {})["callfiles_last"] = {"at": C.now_s(), "calls": [
+                {k: c[k] for k in ("call_id", "superseded_new", "unmatched", "status")} | {"landed": len(c["landed"])}
+                for c in cf["calls"]]}
         st = intake.status()
         it = state.setdefault("intake", {})
         it.update(status=st["status"], held=st["held"], aliases=st["aliases"], stats=st["stats"],
                   cursor=st["cursor"])
-        if landed:
+        if landed or cf:
             it["landed_total"] = int(it.get("landed_total") or 0) + len(landed)
+            if cf:
+                it["callfile_landed_total"] = int(it.get("callfile_landed_total") or 0) + len(cf["landed"])
             it["last_landed_at"] = C.now_s()
             it["last_landed"] = [{"n": r["n"], "key": r["key"], "time": r["time"], "role": r["role"],
                                   "level": r["weight"]["level"], "markers": r["landing_ext"]["markers"]} for r in landed[-5:]]

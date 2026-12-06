@@ -6,7 +6,7 @@ Design: `ai-memory/design/Epicenter_Buffer_Design_2026-11-19.md`. Script: `/work
 
 ## What it is
 
-A small resident file, `ai-memory/hot/epicenter.md`, that holds the last 3 exchanges (6 entries, 2,048-byte cap, 280 characters per entry) and a focus header with four fields (topic, open, waiting, owed). The script copies, redacts, trims and anchors turn text. It never writes prose. Only Iris writes the focus header, and only when the focus changes. Depth is pointed to by id (`->cm29`) and never copied. An evicted entry leaves one pointer line, with no text, in `ai-memory/warm/epicenter_ledger.jsonl` (append-only, never loaded at call start).
+A small resident file, `ai-memory/hot/epicenter.md`, that holds the last 10 exchanges (20 entries, 4,800-byte cap, about 1,100-1,200 tokens; Drayden up to 500 characters per entry, head 120 + tail 370; Iris her first and last sentence, up to 320 characters; since the 2026-11-28 load-in redesign, call 77659293; was 3 exchanges / 6 entries / 2,048 B / 280 characters) and a focus header with four fields (topic, open, waiting, owed). The script copies, redacts, trims and anchors turn text. It never writes prose. Only Iris writes the focus header, and only when the focus changes. Depth is pointed to by id (`->cm29`) and never copied. An evicted entry leaves one pointer line, with no text, in `ai-memory/warm/epicenter_ledger.jsonl` (append-only, never loaded at call start).
 
 ## The command each turn (box, during a call; now automatic, see the daemon section; manual fallback)
 
@@ -37,7 +37,7 @@ Other commands:
 
 ## Automatic per-turn refresh (daemon, wired 2026-11-27, call e478032b)
 
-`jobs/epicenter-daemon/epicenter_daemon.py` (stdlib only, no model, no API, no network) keeps the buffer current without Iris running anything. It tails the voice monitor's live capture (`/workspace/voice-monitor/live-capture/day-YYYY-MM-DD.jsonl`, read-only: each relayed request and each spoken reply lands there within seconds) and applies every new item with the same functions, lock and rules as `turn` and `reply` (copy, redact, trim, evict, 2,048 B cap). Replies in one relay thread merge into one Iris entry. The focus line is derived by simple word counts (topic = most frequent content words in the last three Drayden entries; open = first clause of the latest ask; waiting/owed from who spoke last). A focus Iris sets by hand differs from the daemon's last write and is then never overwritten for that call.
+`jobs/epicenter-daemon/epicenter_daemon.py` (stdlib only, no model, no API, no network) keeps the buffer current without Iris running anything. It tails the voice monitor's live capture (`/workspace/voice-monitor/live-capture/day-YYYY-MM-DD.jsonl`, read-only: each relayed request and each spoken reply lands there within seconds) and applies every new item with the same functions, lock and rules as `turn` and `reply` (copy, redact, trim, evict, 4,800 B cap; seeds the last 20 items on start). Replies in one relay thread merge into one Iris entry. The focus line is derived by simple word counts (topic = most frequent content words in the last three Drayden entries; open = first clause of the latest ask; waiting/owed from who spoke last). A focus Iris sets by hand differs from the daemon's last write and is then never overwritten for that call.
 
 - Closed copy (2026-11-27, call 71ad9f5e): at hang-up the daemon writes the closed buffer to `ai-memory/hot/epicenter_closed/<call8>_<YYYY-MM-DD-HHMMSS>.md` (atomic, never overwritten) *before* the lock is released, and updates `hot/epicenter_closed/LATEST` (pointer: path, sha256, bytes) plus `hot/epicenter_closed/latest.md` (readable copy of the same text). A new segment will wait, and will not start_call, until that dated copy is on disk. Close-out and HOT_START should follow the LATEST pointer; do not add the closed copy to the call-start read batch. Check: `python3 jobs/epicenter-daemon/epicenter_daemon.py last-close` (field `copy`).
 - Hang-up close: the `The call ended` live-capture item closes the buffer (renaming to the real id from the voice-calls JSON when that file appears). Fallbacks: the call file alone (it is written at hang-up, often within a second of the notice), or 15 minutes with no new live-capture item. After hang-up, `python3 jobs/epicenter-daemon/epicenter_daemon.py last-close` (or `status`, field `last_closed`) shows the id, reason and time. Since 2026-11-28 (two-stage close-out) this is the close; `closeout.py` only re-checks it later from its deferred queue.
@@ -54,4 +54,10 @@ Other commands:
 - Q4: the live voice loop and IrisCall do not use the buffer. That needs a separate discussion with Drayden.
 - Phase 2: no PC sidecar, and nothing on the PC.
 
-Wired 2026-11-19, about 2:38 PM MST, call 299d0f81: the call-start read plan in MEMORY_BOOTSTRAP.md loads `hot/epicenter.md` as the ANCHOR (2,048 B cap), side by side with HOT_START and the digest; `hot_tables.py` READ_PLAN agrees. `epicenter.py close --call <call8>` is in the close-out order, immediately before `build_digest.py`.
+Wired 2026-11-19, about 2:38 PM MST, call 299d0f81: the call-start read plan in MEMORY_BOOTSTRAP.md loads `hot/epicenter.md` as the ANCHOR (2,048 B cap then; 4,800 B since 2026-11-28), side by side with HOT_START and the digest; `hot_tables.py` READ_PLAN agrees. `epicenter.py close --call <call8>` is in the close-out order, immediately before `build_digest.py`.
+
+## Load-in redesign (2026-11-28, about 10:20 PM MST, call 77659293)
+- 10 exchanges, 4,800 B, recent_turns folded in (the per-turn shadow packet no longer carries recent_turns). FOCUS line kept.
+- Rule-based importance tags (core/importance.py, no model): a Drayden entry that the fixed word rules rate high or medium carries
+  ` imp:high:decision,open_ask` inside its [relay ...] bracket, with a legend line saying the tags are Iris's inference.
+- The daemon seed default is now 20 items (EPICD_SEED), so a restart rebuilds 10 exchanges.

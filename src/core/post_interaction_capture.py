@@ -302,13 +302,13 @@ def freshness(warm, threshold_min=FRESH_THRESHOLD_MIN):
     cp = Path(warm) / "checkpoint.json"
     if not cp.exists():
         return {"state": "missing", "age_minutes": None, "threshold_minutes": threshold_min,
-                "advice": "no checkpoint; use rolling_summary.md and last_turns.md if present, else recover from a raw log"}
+                "advice": "no checkpoint; use ai-memory/hot/rolling_summary.md and transcripts/summaries/SUMMARIES.md if present, else recover from a raw log"}
     c = json.loads(cp.read_text(encoding="utf-8"))
     age = round((time.time() - c.get("epoch", 0)) / 60, 1)
     state = "recent" if age <= threshold_min else "stale"
     fin = c.get("status") == "finalized"
     if fin:
-        advice = "clean close ran; rolling_summary.md and last_turns.md are current"
+        advice = "clean close ran; see ai-memory/hot/rolling_summary.md and transcripts/summaries/SUMMARIES.md"
     elif state == "recent":
         advice = "unclosed interaction; use the checkpoint's last turns and in-progress note"
     else:

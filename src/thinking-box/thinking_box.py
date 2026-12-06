@@ -1143,6 +1143,21 @@ def cmd_focus(args, cfg=None):
     return 0
 
 
+
+def _box_keepalive_tick():
+    """Start missing Iris daemons; respects stop files. Never raises into the beat loop."""
+    try:
+        path = Path("/workspace/iris/jobs/box-keepalive/ensure_daemons.py")
+        if not path.is_file():
+            return
+        env = dict(os.environ)
+        env["BOX_KEEPALIVE_SOURCE"] = "thinking-box"
+        subprocess.Popen([sys.executable, "-B", str(path), "once"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    except Exception:
+        pass
+
+
 class Box:
     def __init__(self, cfg_path=None):
         self.cfg_path = Path(cfg_path) if cfg_path else config_path()
@@ -1532,6 +1547,7 @@ class Box:
         dirty = False  # light-beat progress held in memory, persisted by the next full beat
         deferred = False
         while not self.stop.is_set():
+            _box_keepalive_tick()
             self.reload()
             if not self.cfg["enabled"]:
                 self.log.info("toggle is OFF: exiting")

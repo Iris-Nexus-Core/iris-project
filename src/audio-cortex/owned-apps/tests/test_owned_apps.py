@@ -318,5 +318,102 @@ class TestCompatWithSiblingBrowserIngest(unittest.TestCase):
         self.assertAlmostEqual(dominant_hz(got[5:])[0], 440, delta=5)
 
 
+
+class FakeWS:
+    """Minimal websocket double: replies 'ready accepting', records everything the app sends."""
+
+    def __init__(self):
+        self.sent = []
+        self.q = asyncio.Queue()
+        self.q.put_nowait(json.dumps({"type": "ready", "accepting": True, "reason": "active", "call_open": True}))
+
+    async def send(self, m):
+        self.sent.append(m)
+
+    async def close(self):
+        pass
+
+    def __aiter__(self):
+        async def gen():
+            while True:
+                yield await self.q.get()
+        return gen()
+
+
+class TestEchoCancelWiring(unittest.TestCase):
+    """echo_cancel on: mic -> AecStage -> framer, reference = the loopback stream; aec reported truthfully."""
+
+    def _run(self, seconds=4.0, **cfg_kw):
+        tmp = Path(tempfile.mkdtemp(prefix="aec-test-"))
+        (tmp / "ingest_ticket.txt").write_text("v1.fake")
+        conns = {}
+
+        async def connect(url):
+            ws = FakeWS()
+            conns.setdefault(len(conns), ws)
+            return ws
+        cfg = app_cfg("http://127.0.0.1:1", tmp / "ingest_ticket.txt", **cfg_kw)
+        app = CaptureApp(tmp, cfg=cfg, connect=connect,
+                         backend_factory=synth_factory({"mic": 440.0, "outbound": 880.0}, []))
+        run_app(app, seconds)
+        by = {}
+        for i, ws in conns.items():
+            auth = json.loads(ws.sent[0])
+            by[auth["stream"]] = ws
+        return app, by
+
+    @staticmethod
+    def captures(ws):
+        return [m for m in (wire.parse(x) for x in ws.sent if isinstance(x, str)) if m and m["type"] == "capture"]
+
+    @staticmethod
+    def frames(ws):
+        return [wire.unpack_frame(x) for x in ws.sent if isinstance(x, (bytes, bytearray))]
+
+    def test_default_off_reports_aec_false(self):
+        app, by = self._run(2.5)
+        self.assertIsNone(app.pipes["mic"].aec)
+        self.assertEqual([c["aec"] for c in self.captures(by["mic"])], [False])
+
+    def test_on_reports_true_and_keeps_format_and_timing(self):
+        app, by = self._run(4.0, echo_cancel=True)
+        self.assertIsNotNone(app.pipes["mic"].aec)
+        self.assertEqual([c["aec"] for c in self.captures(by["mic"])], [True])
+        self.assertEqual([c["aec"] for c in self.captures(by["outbound"])], [False])      # loopback itself is never cancelled
+        fr = self.frames(by["mic"])
+        self.assertGreater(len(fr), 80)
+        self.assertTrue(all(len(p) == 640 for _, _, p in fr))
+        self.assertEqual([s for s, _, _ in fr], list(range(len(fr))))                      # seq contiguous
+        cap = np.array([c for _, c, _ in fr]) / 1000.0
+        self.assertTrue(np.allclose(np.diff(cap), 0.02, atol=0.0015))                      # 20 ms spacing intact
+        self.assertIn("aec", app.status()["streams"]["mic"])
+        self.assertTrue(any("echo_cancel ON" in e for e in app.events))
+
+    def test_canceller_error_passes_mic_through_and_reports_false(self):
+        from iris_capture import echo_cancel as EC
+        orig = EC.EchoCanceller.process
+
+        def boom(self, mic, ref):
+            raise ValueError("synthetic failure")
+        EC.EchoCanceller.process = boom
+        try:
+            app, by = self._run(4.0, echo_cancel=True)
+        finally:
+            EC.EchoCanceller.process = orig
+        caps = [c["aec"] for c in self.captures(by["mic"])]
+        self.assertEqual(caps[-1], False)                                                   # never claims aec after a failure
+        self.assertNotIn(True, caps[caps.index(False):] if False in caps else caps)
+        fr = self.frames(by["mic"])
+        self.assertGreater(len(fr), 50)                                                     # mic never lost
+        hz, _ = dominant_hz([p for _, _, p in fr[15:]])
+        self.assertAlmostEqual(hz, 440, delta=8)
+        self.assertTrue(any("echo cancel error" in e for e in app.events))
+
+    def test_needs_loopback_else_stays_off(self):
+        app, by = self._run(2.0, echo_cancel=True, outbound_enabled=False, outbound_same_ingest=False)
+        self.assertIsNone(app.pipes["mic"].aec)
+        self.assertEqual([c["aec"] for c in self.captures(by["mic"])], [False])
+        self.assertTrue(any("needs both" in e for e in app.events))
+
 if __name__ == "__main__":
     unittest.main()

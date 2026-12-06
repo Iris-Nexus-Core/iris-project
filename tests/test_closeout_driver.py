@@ -132,7 +132,8 @@ class DriverTests(unittest.TestCase):
                         CLOSEOUT_WATCH_RUN_DIR=str(self.base / "watch-run"), CLOSEOUT_SCRATCH_PARENT=str(self.base / "scratch"),
                         CORE_GATE_MANIFEST=str(self.base / "gate/manifest.json"), CORE_GATE_QUEUE_MD=str(self.base / "gate/q.md"),
                         CORE_GATE_QUEUE_JSONL=str(self.base / "gate/q.jsonl"), CORE_GATE_LOG=str(self.base / "gate/log.md"),
-                        PYTHONDONTWRITEBYTECODE="1")
+                        PYTHONDONTWRITEBYTECODE="1",
+                        CLOSEOUT_DRAIN="inline")  # two-stage close-out: drain in-process so the tests see stage 2 too
 
     def tearDown(self):
         for f in self.base.rglob("*"):
@@ -197,7 +198,7 @@ class DriverTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(st["steps_done"], 18, st)  # 2026-11-28: WARM step retired (call 5221603d)
+        self.assertEqual(st["steps_done"], 14, st)  # 2026-11-28 two-stage close-out: 14 critical steps (WARM retired earlier)
         self.assertTrue(all(st["verify"].values()), st)
         s = self.summaries()
         self.assertTrue(s.startswith(pre))
@@ -225,8 +226,12 @@ class DriverTests(unittest.TestCase):
         ev = [json.loads(l)["event"] for l in self.events()]
         self.assertEqual(ev[0], "start"); self.assertEqual(ev[-1], "end")
         self.assertIn("step", ev)
-        self.assertEqual(st["status"], "OK-WITH-GAPS")  # this tree has no epicenter.md: recorded as a gap
-        self.assertTrue(any("epicenter" in g for g in st["gaps"]), st["gaps"])
+        # Two-stage close-out (2026-11-28): the epicenter check is deferred, so a missing epicenter.md is no longer a
+        # stage-1 gap; the drain records it instead.
+        self.assertEqual(st["status"], "OK", st)
+        items = {i["step"]: i for i in st["deferred"]["drain"]["items"]}
+        self.assertEqual(set(items), {"wins", "journal", "epicenter"})
+        self.assertIn("no hot/epicenter.md", items["epicenter"]["result"])
 
     def test_events_start_and_stop_with_toggle(self):
         self.toggle(True)
@@ -264,8 +269,10 @@ class DriverTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(st["status"], "OK-WITH-GAPS")
-        self.assertTrue(any("still holds call 11111111" in g for g in st["gaps"]), st["gaps"])
+        self.assertEqual(st["status"], "OK")  # deferred check: recorded on the queue, not a stage-1 gap
+        epi = [i for i in st["deferred"]["drain"]["items"] if i["step"] == "epicenter"][0]
+        self.assertTrue(epi["ok"], epi)
+        self.assertIn("holds call 11111111", epi["result"])
         self.assertEqual((self.tree / "ai-memory/hot/epicenter.md").read_bytes(), before)
 
     def test_epicenter_same_call_is_closed(self):
@@ -275,6 +282,22 @@ class DriverTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("state closed", (self.tree / "ai-memory/hot/epicenter.md").read_text())
+        st = json.loads(r.stdout.strip().splitlines()[-1])
+        epi = [i for i in st["deferred"]["drain"]["items"] if i["step"] == "epicenter"][0]
+        self.assertIn("closed by the deferred check", epi["result"])
+
+    def test_epicenter_already_closed_is_not_restamped(self):
+        env = dict(self.env, IRIS_PROJECT_ROOT=str(self.tree))
+        for cmd in (["open", "--call", CALL, "--quiet"], ["close", "--call", CALL, "--quiet"]):
+            subprocess.run([sys.executable, str(self.tree / "core/epicenter.py"), *cmd], env=env, check=True)
+        before = (self.tree / "ai-memory/hot/epicenter.md").read_bytes()
+        self.toggle(True)
+        r = self.live()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = json.loads(r.stdout.strip().splitlines()[-1])
+        epi = [i for i in st["deferred"]["drain"]["items"] if i["step"] == "epicenter"][0]
+        self.assertIn("already closed", epi["result"])
+        self.assertEqual((self.tree / "ai-memory/hot/epicenter.md").read_bytes(), before)
 
     # ---- dependency checks
     def test_deps_ok_then_missing_script_refuses(self):
@@ -437,6 +460,11 @@ class ContemplationBeatLoopTests(unittest.TestCase):
         st = json.loads(r.stdout.strip().splitlines()[-1])
         return json.loads((Path(st["run_dir"]) / "state.json").read_text())
 
+    def journal_item(self, r):
+        """The journal step now runs in stage 2 (inline drain in these tests): its result, warnings and walk."""
+        items = self.state(r)["deferred"]["drain"]["items"]
+        return [i for i in items if i["step"] == "journal"][0]
+
     def test_journal_walked_through_beat_loop_is_identical(self):
         self.toggle(True)
         stop = self.fake_box(self.setup_box())
@@ -446,10 +474,10 @@ class ContemplationBeatLoopTests(unittest.TestCase):
             stop.set()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
-        state = self.state(r)
-        self.assertIn("through the beat loop", state["results"]["journal"])
-        self.assertTrue(state["contemplation_walk"]["ok"])
-        self.assertEqual(state["contemplation_walk"]["units"], 3)
+        item = self.journal_item(r)
+        self.assertIn("through the beat loop", item["result"])
+        self.assertTrue(item["contemplation_walk"]["ok"])
+        self.assertEqual(item["contemplation_walk"]["units"], 3)
         traces = list((self.base / "beats").glob(f"{CALL}-*.beats.jsonl"))
         self.assertEqual(len(traces), 1)
 
@@ -459,9 +487,9 @@ class ContemplationBeatLoopTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
-        state = self.state(r)
-        self.assertIn("restart", state["results"]["journal"])
-        self.assertTrue(any("beat loop not used" in w for w in state["warnings"]), state["warnings"])
+        item = self.journal_item(r)
+        self.assertIn("restart", item["result"])
+        self.assertTrue(any("beat loop not used" in w for w in item["warnings"]), item["warnings"])
 
     def test_toggle_off_is_the_old_direct_write(self):
         self.toggle(True)
@@ -469,9 +497,9 @@ class ContemplationBeatLoopTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
-        state = self.state(r)
-        self.assertIn("toggle", state["results"]["journal"])
-        self.assertFalse(any("beat loop" in w for w in state["warnings"]))
+        item = self.journal_item(r)
+        self.assertIn("toggle", item["result"])
+        self.assertFalse(any("beat loop" in w for w in item["warnings"] + self.state(r)["warnings"]))
         self.assertFalse((self.tree / "jobs/thinking-box/handoff").exists())
 
     def test_box_that_never_answers_times_out_to_direct_write(self):
@@ -480,7 +508,154 @@ class ContemplationBeatLoopTests(unittest.TestCase):
         r = self.live()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.tree / "ai-memory/contemplation/journal.md").read_text(), self._expected_journal())
-        self.assertTrue(any("timed out" in w for w in self.state(r)["warnings"]))
+        self.assertTrue(any("timed out" in w for w in self.journal_item(r)["warnings"]))
+
+
+class TwoStageTests(unittest.TestCase):
+    """Two-stage close-out (Drayden, live call 77659293, 2026-11-28 9:11 PM MST, t3153u): stage 1 is the critical path
+    only; the habit-only steps go to an on-disk queue that drains later, oldest first, idempotent, failures kept."""
+    setUp, tearDown, toggle = DriverTests.setUp, DriverTests.tearDown, DriverTests.toggle
+    run_driver, summaries = DriverTests.run_driver, DriverTests.summaries
+
+    def run_off(self, *extra):
+        r = self.run_driver("run", CALL, "--notes", str(self.notes), "--root", str(self.tree), "--drain", "off", *extra)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def queue_rows(self):
+        p = self.tree / "jobs/closeout-driver/queue/deferred.jsonl"
+        return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
+
+    def drain(self, *extra):
+        r = self.run_driver("drain", "--root", str(self.tree), *extra)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def files(self):
+        return {k: (self.tree / v).read_text() for k, v in (("wins", "research/wins-misses/Wins_and_Misses_Log.md"),
+                                                              ("journal", "ai-memory/contemplation/journal.md"),
+                                                              ("obs", "experiments/epicenter-snapshot-injection/observations.md"))}
+
+    def test_critical_path_only_and_verify_passes_with_items_pending(self):
+        sys.path.insert(0, str(ROOT / "core"))
+        import closeout as C
+        self.assertEqual(C.STEPS, ["preflight", "backups", "relay_dump", "summary", "pointer", "close_flag", "overflow",
+                                   "where_we_are", "present_shape", "recap", "hot_start", "digest", "defer", "verify"])
+        self.assertFalse(set(C.STEPS) & {"addenda", "wins", "journal", "observations", "epicenter"})
+        self.toggle(True)
+        before = self.files()
+        st = self.run_off()
+        self.assertEqual(st["status"], "OK", st)
+        self.assertTrue(all(st["verify"].values()), st)           # verify passes with every deferred item still pending
+        self.assertEqual(self.files(), before)                     # no habit-only write in stage 1
+        self.assertIn(f"## {self.log} |", self.summaries())        # the critical writes are there
+        q = self.queue_rows()
+        self.assertEqual([r["step"] for r in q], ["wins", "journal", "epicenter"])
+        self.assertTrue(all(r["op"] == "enqueue" for r in q))
+        self.assertEqual(st["deferred"]["queue"]["pending"], 3)
+        self.assertLess(st["critical_path_s"], 30)
+
+    def test_enqueue_is_idempotent(self):
+        sys.path.insert(0, str(ROOT / "core"))
+        import closeout_queue as Q
+        item = {"id": "aaaaaaaa:wins:x", "call8": "aaaaaaaa", "step": "wins", "section_text": "w"}
+        self.assertTrue(Q.enqueue(self.tree, item))
+        self.assertFalse(Q.enqueue(self.tree, item))
+        self.assertEqual(len(self.queue_rows()), 1)
+        self.assertEqual(len(Q.pending(self.tree)), 1)
+
+    def test_drain_applies_oldest_first_and_respects_max(self):
+        self.toggle(True)
+        self.run_off()
+        out = self.drain("--max", "1")
+        self.assertEqual([i["step"] for i in out["items"]], ["wins"])   # oldest first
+        self.assertEqual(out["pending_after"], 2)
+        self.assertIn(f"Close-out, call {CALL}", self.files()["wins"])
+        self.assertNotIn("Quiet call.", self.files()["journal"])
+        out = self.drain()
+        self.assertEqual([i["step"] for i in out["items"]], ["journal", "epicenter"])
+        self.assertEqual(out["pending_after"], 0)
+        self.assertEqual(self.drain()["items"], [])                     # nothing left: a further drain is a no-op
+        self.assertEqual(self.files()["wins"].count(f"Close-out, call {CALL}"), 1)
+        self.assertEqual(self.files()["journal"].count("Quiet call."), 1)
+
+    def test_failed_item_stays_queued_and_retries(self):
+        self.toggle(True)
+        st = self.run_off()
+        self.assertEqual(st["status"], "OK")
+        j = self.tree / "ai-memory/contemplation/journal.md"
+        j.rename(j.with_name("journal.md.away"))
+        out = self.drain()
+        res = {i["step"]: i for i in out["items"]}
+        self.assertFalse(res["journal"]["ok"])
+        self.assertIn("missing", res["journal"]["error"])
+        self.assertTrue(res["wins"]["ok"] and res["epicenter"]["ok"])
+        self.assertEqual(out["pending_after"], 1)                       # the failure stays queued
+        self.assertTrue(any(r["op"] == "fail" for r in self.queue_rows()))
+        j.with_name("journal.md.away").rename(j)
+        out = self.drain()
+        self.assertEqual([(i["step"], i["ok"]) for i in out["items"]], [("journal", True)])
+        self.assertEqual(out["pending_after"], 0)
+        self.assertEqual(self.files()["journal"].count("Quiet call."), 1)
+
+    def test_interrupted_attempt_is_not_written_twice(self):
+        self.toggle(True)
+        self.run_off()
+        sys.path.insert(0, str(ROOT / "core"))
+        import closeout_queue as Q
+        wins = [it for it in Q.pending(self.tree) if it["step"] == "wins"][0]
+        block = "## 2026-11-28 9:30 PM MST — Close-out, call c0ffee01 / official x\n- win: test"
+        Q.mark(self.tree, wins["id"], "attempt", target="wins", block=block)   # a drain that died after writing ...
+        w = self.tree / "research/wins-misses/Wins_and_Misses_Log.md"
+        w.write_text(w.read_text() + "\n" + block + "\n")                         # ... but before its 'done' row
+        out = self.drain()
+        res = {i["step"]: i for i in out["items"]}
+        self.assertIn("already applied", res["wins"]["result"])
+        self.assertEqual(w.read_text().count("- win: test"), 1)
+
+    def test_addenda_deferred_as_own_dated_block(self):
+        self.toggle(True)
+        self.notes.write_text(self.notes.read_text().replace(
+            "=== WINS ===", "=== SUMMARIES_ADDENDA ===\nNOTE: late fact for {CALL8}.\n---\n=== WINS ==="))
+        pre = self.summaries()
+        st = self.run_off()
+        mid = self.summaries()
+        self.assertNotIn("late fact", mid)                               # not in stage 1
+        self.drain()
+        s = self.summaries()
+        self.assertTrue(s.startswith(mid) and mid.startswith(pre))      # append-only
+        tail = s[len(mid):]
+        self.assertIn(f"## addendum-{CALL} | ", tail)
+        self.assertIn("### Addendum (call c0ffee01", tail)
+        self.assertIn(f"NOTE: late fact for {CALL}.", tail)
+        self.assertLess(s.index(f"## {self.log} |"), s.index(f"## addendum-{CALL} |"))
+
+    def test_detached_drain_runs_after_stage_one(self):
+        import time
+        self.toggle(True)
+        r = self.run_driver("run", CALL, "--notes", str(self.notes), "--root", str(self.tree), "--drain", "detached")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(st["deferred"]["drain"]["mode"], "detached")
+        deadline = time.time() + 30
+        while time.time() < deadline and "Quiet call." not in self.files()["journal"]:
+            time.sleep(0.1)
+        while time.time() < deadline and sum(1 for x in self.queue_rows() if x["op"] == "done") < 3:
+            time.sleep(0.1)
+        self.assertIn("Quiet call.", self.files()["journal"])
+        self.assertEqual(sum(1 for x in self.queue_rows() if x["op"] == "done"), 3)
+        time.sleep(0.3)  # let the drain process exit before tearDown removes its tree
+
+    def test_only_one_drain_at_a_time(self):
+        self.toggle(True)
+        self.run_off()
+        sys.path.insert(0, str(ROOT / "core"))
+        import closeout_queue as Q
+        with Q.lock(self.tree, "drain", blocking=False) as got:
+            self.assertTrue(got)
+            out = self.drain()
+        self.assertEqual(out["note"], "another drain is running")
+        self.assertEqual(self.drain()["pending_after"], 0)
 
 
 if __name__ == "__main__":

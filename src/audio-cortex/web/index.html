@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Iris audio capture</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#ddd;font:15px system-ui,sans-serif}
+  main{max-width:34em;margin:12vh auto;padding:0 1.2em}
+  .row{display:flex;align-items:center;gap:.7em}
+  .dot{width:.9em;height:.9em;border-radius:50%;background:#666;flex:none}
+  .dot.green{background:#3c6}.dot.amber{background:#fb3}.dot.red{background:#e44}.dot.grey{background:#777}
+  #line{font-size:1.2em}
+  #sub{color:#999;margin:.4em 0 1.6em 1.6em;min-height:1.2em}
+  label{display:block;margin:1em 0 .3em}
+  #warn{color:#fb3;margin:.3em 0}
+  small{color:#888;display:block;margin-top:2em;line-height:1.4}
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><span id="dot" class="dot"></span><span id="line">Starting&hellip;</span></div>
+  <div id="sub"></div>
+  <label><input type="checkbox" id="aecoff"> Turn echo cancellation off</label>
+  <div id="warn" hidden>Echo cancellation is OFF. This captures room audio and speaker output, including Iris's voice and anyone else in the room.</div>
+  <small>Streams this microphone to Iris's computer while a call is open. Audio is held in memory only, never saved.
+  Echo cancellation is on unless you switch it off here. Other people's voices need their own consent.</small>
+</main>
+<script src="/capture_source.js"></script>
+<script src="/uplink.js"></script>
+<script src="/main.js"></script>
+</body>
+</html>

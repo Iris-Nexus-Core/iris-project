@@ -6,6 +6,9 @@ JOB=/workspace/iris/jobs/audio-enrich; STATE=$JOB/state; LOG=$JOB/logs/beats_fro
 rm -f "$STOP"
 if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then echo "beats_from_fan already running (pid $(cat "$PIDF"))"; exit 0; fi
 cd "$JOB"
-setsid nohup .venv/bin/python -B beats_from_fan.py run --stop-file "$STOP" >> "$LOG" 2>&1 &
+# 2026-11-28: venv-keep (non-dot, survives box refreshes); never fall back to the system python.
+PY="$JOB/venv-keep/bin/python"
+if ! "$PY" -B -c "import numpy" 2>/dev/null; then echo "refused: $PY missing or broken; audio supervisor venv_guard rebuilds it"; exit 1; fi
+setsid nohup "$PY" -B beats_from_fan.py run --stop-file "$STOP" >> "$LOG" 2>&1 &
 echo $! > "$PIDF"; sleep 1
 kill -0 "$(cat "$PIDF")" 2>/dev/null && echo "started pid $(cat "$PIDF")" || { echo failed; exit 1; }

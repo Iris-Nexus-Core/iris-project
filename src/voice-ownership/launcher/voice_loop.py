@@ -449,27 +449,58 @@ def handle_turn(user_text, row=None, standin=False, url=None, check_newer=None, 
     if api_mode:
         # Packet write happens HERE: after review and the hold-back checks, before TTS, with exactly the text that will be
         # spoken (sanitized the way TTS will say it; pause markers become spaces). If the checksum guard skips the write,
-        # nothing is spoken and his words are kept for the next cycle. If TTS/play fails after this point the write stands
-        # (no second write, no retry): the packet then records a reply he may not have heard.
+        # nothing is spoken and his words are kept for the next cycle. If TTS/play does not complete after this point the write stands
+        # (words are not retried) and mark_unconfirmed flags that same cycle's packet below.
         packet_text = " ".join(re.sub(r"[\x00\x01]", " ", sanitize_for_tts(spoken)).split()) or spoken
         cw = AL.commit_cycle(res, packet_text)
         stage("write", T(), written=cw.get("state_written"), reason=cw.get("reason"), cycle=res.get("cycle"))
         if not cw.get("state_written"):
             return "retry"
         state["written"] = True
-    t = T(); pcm, sr = tts(spoken)
-    audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
-    stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s,
-          chars=len(spoken), truncated=len((curated or "").strip()) > SPEAK_MAX)
-    t = T()
-    play_t0 = time.time()
+    confirmed, why = False, "play not attempted"
     try:
-        res = asyncio.run(_play(pcm, sr, play_url(url)))
-        stage("return", t, url=play_url(url).split("//")[1].split(".")[0][:12] + "...", result=res)
-        if isinstance(res, dict) and res.get("type") == "played":
-            record_played(spoken, rid, play_t0, audio_s)
+        t = T(); pcm, sr = tts(spoken)
+        audio_s = round(len(pcm) / 2 / sr, 2) if sr else 0
+        stage("tts", t, bytes=len(pcm), sr=sr, audio_s=audio_s,
+              chars=len(spoken), truncated=len((curated or "").strip()) > SPEAK_MAX)
     except Exception as e:
-        stage("return", t, error=repr(e)[:200])
+        stage("tts", T(), error=repr(e)[:200])
+        why = "tts failed: " + repr(e)[:100]
+        if not api_mode:
+            raise
+    else:
+        t = T()
+        play_t0 = time.time()
+        try:
+            pres = asyncio.run(_play(pcm, sr, play_url(url)))
+            stage("return", t, url=play_url(url).split("//")[1].split(".")[0][:12] + "...", result=pres)
+            confirmed, why = play_confirmed(pres, len(pcm))
+            if isinstance(pres, dict) and pres.get("type") == "played":
+                record_played(spoken, rid, play_t0, audio_s)
+        except Exception as e:
+            stage("return", t, error=repr(e)[:200])
+            why = "play failed: " + repr(e)[:100]
+    if api_mode:
+        # Playback confirmation: the packet was written before audio (the text that was to be spoken). If the observable
+        # play result is not a clean completion, mark that same cycle's packet unconfirmed (words kept), via the checksum guard.
+        if confirmed:
+            stage("playback", T(), confirmed=True, detail=why)
+        else:
+            mu = AL.mark_unconfirmed(res, why)
+            stage("playback", T(), confirmed=False, reason=why, marked=mu.get("marked"), mark_reason=mu.get("reason"))
+
+
+def play_confirmed(pres, nbytes) -> tuple[bool, str]:
+    """What the code can observe, no more: the PC host answered {"type":"played"} for this play, with device "default"
+    (a real output stream; "none (counted only)" means nothing was played) and a byte count equal to the PCM sent.
+    It does NOT know that the speaker was audible, unmuted, or that the last buffered audio finished sounding."""
+    if not isinstance(pres, dict) or pres.get("type") != "played":
+        return False, f"host did not report played: {str(pres)[:80]}"
+    if pres.get("device") != "default":
+        return False, f"no output device used: {pres.get('device')!r}"
+    if int(pres.get("bytes") or -1) != int(nbytes):
+        return False, f"host counted {pres.get('bytes')} bytes, sent {nbytes}"
+    return True, "host reported played on the default device, all bytes written"
 
 
 def send_opener(standin):

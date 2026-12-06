@@ -4,13 +4,17 @@
 Does not run archive_stage.py and does not touch the PC or transcripts/raw.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import json
 import sys
 from pathlib import Path
 
-JOB_DIR = Path("/workspace/iris/jobs/closeout-buffer")
+JOB_DIR = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer")
 if str(JOB_DIR) not in sys.path:
     sys.path.insert(0, str(JOB_DIR))
 

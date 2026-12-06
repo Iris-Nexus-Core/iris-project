@@ -64,10 +64,12 @@ class _SoundcardBackend(_ThreadBackend):
         raise NotImplementedError
 
     def _loop(self):
-        _com_init()
+        # Import soundcard BEFORE our own COM init: its import-time CoInitializeEx treats S_FALSE ("already initialised")
+        # as an error, which surfaced as "RuntimeError: Error 0x100000001" on Drayden's PC (2026-11-27 8:54 PM MST).
         import warnings
         warnings.filterwarnings("ignore", message="data discontinuity")
         import soundcard as sc
+        _com_init()
         dev = self._device(sc)
         self.device_name = getattr(dev, "name", str(dev))
         with dev.recorder(samplerate=self.rate, blocksize=self.block) as rec:

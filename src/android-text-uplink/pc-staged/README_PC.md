@@ -23,5 +23,9 @@ Start / stop (manual; no autostart):
 - `stop_text_relay.bat` -> writes STOP; the relay exits within 1 s and stops its own cloudflared only.
 - The PC must stay on (and the relay running) for the phone to reach the box.
 
-Quick-tunnel limitation: the URL changes every start, so the phone and box need it handed over each time
-(ntfy hand-off = open decision; or a named tunnel = stable URL, needs a Cloudflare account; see the example yml).
+Quick-tunnel limitation: the URL changes every start. **Sealed ntfy.sh hand-off approved** (Drayden, call 6bf3be16,
+2026-11-19 ~4:08 PM MST; this link only): with `publish_url_via_ntfy: true` the relay posts, at start, a sealed
+`start` (url+/down) to the box token's topic and a sealed `start` (url+/up) to the phone token's topic, re-posts the
+phone one every `phone_republish_hours` (6), and posts sealed `stop` to both at shutdown. Each is sealed with keys
+derived from its own token; topic names are HMAC-derived; ntfy.sh never sees a URL or token. Phone side: see
+`PHONE_DISCOVERY.md` in the box folder. Stop now takes a second or two longer (it posts the two stop messages).

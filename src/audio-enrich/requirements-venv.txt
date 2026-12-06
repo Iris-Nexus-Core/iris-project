@@ -1,0 +1,6 @@
+# Pinned requirements for the box-side audio-enrich interpreter (pc_hosted_pull x2, beats_from_fan, audio-cortex tests).
+# Rebuilt automatically by jobs/audio-supervisor/venv_guard.py into audio-enrich/venv-keep (NOT a dot-named folder,
+# so a box refresh does not wipe it). Versions match the 2026-11-24 install on the PC and the box venv rebuilt 2026-11-28.
+websockets==17.4
+numpy==2.5.5
+av==19.0.2

@@ -28,7 +28,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 NTFY_BASE = "https://ntfy.sh"
-MAX_AGE_S = 300
+MAX_AGE_S = 300                 # box watcher: only fresh announcements (it is subscribed live)
+PHONE_MAX_AGE_S = 13 * 3600     # phone discovery: the relay re-announces every 6 h; ntfy.sh caches 12 h
+PHONE_SINCE = "12h"             # how far back the phone polls the ntfy cache
 
 try:
     TZ = ZoneInfo("America/Phoenix")
@@ -127,8 +129,8 @@ def seal(token: str, obj: dict) -> str:
     return base64.urlsafe_b64encode(nonce + ct + tag).decode()
 
 
-def unseal(token: str, msg: str) -> dict | None:
-    """Return the object, or None if forged, foreign, malformed, or older than MAX_AGE_S."""
+def unseal(token: str, msg: str, max_age: float = MAX_AGE_S) -> dict | None:
+    """Return the object, or None if forged, foreign, malformed, or older than max_age seconds."""
     try:
         raw = base64.urlsafe_b64decode(msg.strip().encode())
     except Exception:
@@ -143,9 +145,55 @@ def unseal(token: str, msg: str) -> dict | None:
         obj = json.loads(bytes(a ^ b for a, b in zip(ct, _ks(ke, nonce, len(ct)))))
     except Exception:
         return None
-    if abs(time.time() - float(obj.get("t", 0))) > MAX_AGE_S:
+    try:
+        age = time.time() - float(obj.get("t", 0))
+    except Exception:
+        return None
+    if age > max_age or age < -120:          # allow 2 min of clock skew into the future
         return None
     return obj
+
+
+# ---- phone-side discovery (what a phone app must do; see PHONE_DISCOVERY.md) ----
+def fetch_announcements(token: str, since: str = PHONE_SINCE, timeout=20) -> list[dict]:
+    """Poll the token's ntfy topic once (no long-lived subscription) and return every message that
+    unseals with this token, oldest first. Foreign, forged or stale messages are silently dropped."""
+    import urllib.request
+    url = f"{ntfy_base()}/{topic(token)}/json?poll=1&since={since}"
+    out = []
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        for raw in r:
+            try:
+                ev = json.loads(raw)
+            except Exception:
+                continue
+            if ev.get("event") != "message":
+                continue
+            obj = unseal(token, ev.get("message", ""), PHONE_MAX_AGE_S)
+            if obj and obj.get("type") in ("start", "stop") and SID_RE.match(str(obj.get("session", ""))):
+                out.append(obj)
+    out.sort(key=lambda o: float(o.get("t", 0)))
+    return out
+
+
+def current_start(announcements: list[dict]) -> dict | None:
+    """Newest 'start' whose relay session has not since announced 'stop'. None = relay is down."""
+    stopped = {}
+    for o in announcements:
+        if o["type"] == "stop":
+            stopped[o["session"]] = max(stopped.get(o["session"], 0), float(o.get("t", 0)))
+    best = None
+    for o in announcements:
+        if o["type"] != "start":
+            continue
+        url = str(o.get("url", ""))
+        if not url.startswith(("wss://", "ws://127.0.0.1:")):
+            continue
+        if stopped.get(o["session"], -1) >= float(o.get("t", 0)):
+            continue
+        if best is None or float(o.get("t", 0)) >= float(best.get("t", 0)):
+            best = o
+    return best
 
 
 def dumps(obj) -> str:

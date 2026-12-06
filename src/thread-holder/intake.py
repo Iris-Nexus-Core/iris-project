@@ -31,10 +31,11 @@ import warm_thread as WT
 HOLDBACK_S = 1.5            # open question 2: kept (default); absorbs near-simultaneous rows before sorting
 INTAKE_POLL_S = 1.0
 ALIAS_WINDOW_S = 900        # same role + same text within 15 min across capture/tap = one message
-SUPERSEDE_ENABLED = False   # open question 4: hook only. The exact-words feed is not built; nothing supersedes.
+SUPERSEDE_ENABLED = True    # open question 4 (Drayden's go, call 88d947f4, ~6:28 PM MST): official call-file turns land as
+                            # fidelity "literal" and supersede the matching relay rows by alias (callfiles.py). Append-only.
 MAX_TEXT = 20000
 ROLES = {"drayden", "drayden_via_call_agent", "iris", "voice_service"}
-KINDS = {"relay", "wrapup", "reply", "end"}
+KINDS = {"relay", "wrapup", "reply", "end", "turn"}   # "turn": a literal call-file turn (callfiles.py)
 MONITOR_PID = Path("/workspace/voice-monitor/monitor.pid")
 
 _MARKS_BOTH = {
@@ -113,7 +114,7 @@ def validate(r: dict) -> str | None:
 def recover_wal() -> list:
     """Unfinished 'intake' / 'reconcile_append' entries: truncate the warm thread back to the recorded size, abort."""
     out = []
-    for e in C.wal_unfinished(("intake", "reconcile_append")):
+    for e in C.wal_unfinished(("intake", "reconcile_append", "callfile_intake")):
         size = C.WARM.stat().st_size if C.WARM.exists() else 0
         cut = 0
         if C.WARM.exists() and size > int(e["size_before"]):
@@ -192,12 +193,24 @@ class Intake:
         self.held[r["key"]] = {"row": r, "first": time.time(), "src": src, "pos": pos}
 
     def register_alias(self, alias_key: str, landed_key: str, reason: str):
-        """Alias hook. Today: capture<->tap duplicates. Later (not built): an exact-words row pointing at the relay row
-        it would supersede. First counted wins for map bumps; nothing is rewritten or removed."""
+        """Alias hook. Capture<->tap duplicates, and (active since Dec 5, 2026) a literal call-file turn pointing at the
+        relay row it supersedes. First counted wins for map bumps; nothing is rewritten or removed."""
         self.aliases[alias_key] = landed_key
-        C.write_json(C.ALIASES, {"note": "alias key -> landed key; supersede logic NOT active (exact-words feed not built)",
+        self._write_aliases({alias_key: reason})
+
+    def register_aliases(self, pairs: dict, reason: str):
+        """Batch alias write (one atomic file write). Used by the call-files supersede: literal key -> relay key."""
+        if not pairs:
+            return
+        self.aliases.update(pairs)
+        self._write_aliases({k: reason for k in list(pairs)[:5]})
+
+    def _write_aliases(self, reasons_last: dict):
+        C.write_json(C.ALIASES, {"note": "alias key -> landed key. capture<->tap duplicates, and (call-files supersede) "
+                                         "literal call-file turn key -> the relay/wrap-up row it supersedes; see "
+                                         "warm/supersedes.json. Nothing is rewritten or removed; first counted wins.",
                                  "supersede_enabled": SUPERSEDE_ENABLED, "aliases": self.aliases,
-                                 "reasons_last": {alias_key: reason}, "updated_at": C.now_s()})
+                                 "reasons_last": reasons_last, "updated_at": C.now_s()})
 
     def _read_capture(self):
         cur = self.read["capture"]
@@ -270,8 +283,8 @@ class Intake:
                 self._score(r)
             self.max_n += 1
             r["n"] = self.max_n
-            if r.get("role") in ("drayden", "drayden_via_call_agent"):
-                self.hist.append(r["text"])
+            if r.get("role") in ("drayden", "drayden_via_call_agent") and r.get("kind") != "turn":
+                self.hist.append(r["text"])    # literal turns are their own layer; keeps live == rebuild scoring for capture rows
             out.append(r)
         size_before = C.WARM.stat().st_size if C.WARM.exists() else 0
         bsha = hashlib.sha256("|".join(f"{r['key']}:{r['text_sha']}" for r in out).encode()).hexdigest()[:16]

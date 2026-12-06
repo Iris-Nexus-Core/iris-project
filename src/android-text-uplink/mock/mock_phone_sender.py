@@ -10,6 +10,8 @@ Examples (box, localhost only):
   python3 mock_phone_sender.py --url ws://127.0.0.1:8778/up --text "hello" --text "second line"
   python3 mock_phone_sender.py --url ws://127.0.0.1:8778/up --lines script.txt --interval 0.2
   python3 mock_phone_sender.py --url ws://127.0.0.1:8778/up --stdin      (type lines, Ctrl+D ends)
+  python3 mock_phone_sender.py --discover --text "hi"   (learn the relay URL from the sealed ntfy topic;
+                                                         see ../PHONE_DISCOVERY.md; TEXTLINK_NTFY_BASE overrides ntfy.sh)
 Test knobs: --drop-after N closes the socket once after N frames (forces reconnect + resend);
 --dup-every N sends every Nth frame twice. Prints a one-line JSON summary at the end.
 """
@@ -45,6 +47,9 @@ class MockPhone:
         self.stats = {"session": self.session, "produced": 0, "sent": 0, "resent": 0, "dup_sent": 0,
                       "reconnects": 0, "acked": -1, "rtt_ms": None, "pongs": 0}
         self.dropped_once = False
+        self.disc = None              # current unsealed start announcement (discover mode)
+        self.fails = 0                # consecutive connection failures to the discovered URL
+        self.stats.update({"discoveries": 0, "relay_session": None})
 
     def add(self, text: str, kind: str):
         f = {"type": "text", "v": 1, "session": self.session, "track": "Phone", "seq": self.next_seq,
@@ -102,6 +107,7 @@ class MockPhone:
                     self.stats["rtt_ms"] = round(tl.now_ms() - float(j.get("t0", 0)), 2)
 
         rtask = asyncio.create_task(reader())
+        wtask = asyncio.create_task(self.watch_topic(ws)) if self.args.discover else None
         t_ping = tl.now_ms()
         await ws.send(tl.dumps({"type": "ping", "t0": t_ping}))
         try:
@@ -138,20 +144,72 @@ class MockPhone:
                     pass
         finally:
             rtask.cancel()
+            if wtask:
+                wtask.cancel()
+
+    # ---------- discover mode ----------
+    async def discover(self):
+        """Poll the phone topic until a live (un-stopped) sealed start is found. Returns its /up URL."""
+        delay = 1.0
+        while True:
+            try:
+                ann = await asyncio.get_running_loop().run_in_executor(None, tl.fetch_announcements, self.token)
+                cur = tl.current_start(ann)
+            except Exception as e:
+                tl.log(f"mock sender: discovery poll failed ({type(e).__name__})")
+                cur = None
+            if cur:
+                self.disc = cur
+                self.fails = 0
+                self.stats["discoveries"] += 1
+                self.stats["relay_session"] = cur["session"]
+                tl.log(f"mock sender: discovered relay session {cur['session']} -> {cur['url'].split('//')[-1][:6]}…")
+                return cur["url"]
+            tl.log("mock sender: no live relay announced yet; polling again")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.args.discover_poll)
+
+    async def watch_topic(self, ws):
+        """While connected, re-poll the topic; a stop for our relay session or a newer start closes the
+        socket so run() re-discovers."""
+        while True:
+            await asyncio.sleep(self.args.discover_poll)
+            try:
+                ann = await asyncio.get_running_loop().run_in_executor(None, tl.fetch_announcements, self.token)
+            except Exception:
+                continue
+            cur = tl.current_start(ann)
+            if cur is None or cur["session"] != self.disc["session"]:
+                tl.log("mock sender: relay announced stop/restart; re-discovering")
+                self.disc = None
+                await ws.close(1001, "rediscover")
+                return
 
     async def run(self):
         prod = asyncio.create_task(self.producer())
         backoff = 0.2
         deadline = time.time() + self.args.timeout
         while time.time() < deadline:
-            url = self.args.url or Path(self.args.url_file).read_text().strip()
+            if self.args.discover:
+                if self.disc is None or self.fails >= self.args.rediscover_after:
+                    try:
+                        url = await asyncio.wait_for(self.discover(), max(1.0, deadline - time.time()))
+                    except asyncio.TimeoutError:
+                        tl.log("mock sender: gave up; no live relay announced before --timeout")
+                        break
+                else:
+                    url = self.disc["url"]
+            else:
+                url = self.args.url or Path(self.args.url_file).read_text().strip()
             try:
                 async with connect(url, additional_headers={"Authorization": "Bearer " + self.token},
                                    open_timeout=10, ping_interval=20, ping_timeout=20) as ws:
                     backoff = 0.2
+                    self.fails = 0
                     if await self.pump(ws):
                         break
             except Exception as e:
+                self.fails += 1
                 tl.log(f"mock sender: connection lost/failed ({type(e).__name__}); retry in {backoff:.1f}s")
             self.stats["reconnects"] += 1
             await asyncio.sleep(backoff)
@@ -175,9 +233,12 @@ def main(argv=None):
     ap.add_argument("--drop-after", type=int, default=0)
     ap.add_argument("--dup-every", type=int, default=0)
     ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("--discover", action="store_true", help="find the relay via the sealed ntfy phone topic")
+    ap.add_argument("--discover-poll", type=float, default=15.0, help="seconds between topic polls")
+    ap.add_argument("--rediscover-after", type=int, default=3, help="consecutive connect failures before re-polling")
     args = ap.parse_args(argv)
-    if not (args.url or args.url_file):
-        ap.error("--url or --url-file is required")
+    if not (args.url or args.url_file or args.discover):
+        ap.error("--url, --url-file or --discover is required")
     stats = asyncio.run(MockPhone(args, tl.load_token(args.token_file)).run())
     print(json.dumps(stats))
     return 0 if stats["acked"] == stats["produced"] - 1 else 1

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Build sandbox copies of HOT_START grown to target sizes with realistic filler, plus complexity variants.
 Never writes outside /workspace/iris/jobs/load-probe/sandbox. The live file is opened read-only."""
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 import hashlib, random, re, sys
 from pathlib import Path
-LIVE = Path("/workspace/iris/ai-memory/hot/HOT_START.txt")
-SB = Path("/workspace/iris/jobs/load-probe/sandbox")
+LIVE = Path(f"{PROJECT_ROOT}/ai-memory/hot/HOT_START.txt")
+SB = Path(f"{PROJECT_ROOT}/jobs/load-probe/sandbox")
 SB.mkdir(parents=True, exist_ok=True)
 base = LIVE.read_bytes()
 assert hashlib.sha256(base).hexdigest().startswith("1933f48b"), "live HOT_START changed; abort"

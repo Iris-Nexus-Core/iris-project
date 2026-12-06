@@ -1,10 +1,10 @@
 """awareness_window: 60 Hz window transport for the Awareness Core, BUILT OFF (2026-12-03 3:1x PM MST, Drayden t3716u / t3713u).
 
-What the Awareness Core is, in this build: the packet api_loop carries from cycle to cycle (api_loop_state/carried_state.json).
+What the Awareness Core is, in this build: the packet api_loop carries from cycle to cycle (api_loop_state/awareness_chain.json).
 It is NOT IDENTITY_CORE.md and nothing here writes to it. The chain of that packet is what has to stay unbroken.
 
 STEP ONE ONLY: HOLD. The window holds THE SAME packet (same body, same sha), published read-only from the loop's carried state.
-  - The loop's carried_state.json stays the ONE source of truth in every state (ON, OFF, never attached).
+  - The loop's awareness_chain.json stays the ONE source of truth in every state (ON, OFF, never attached).
   - The window cannot change the packet in this build. A window-side edit is never adopted: the check below notices the
     mismatch, logs it, and the loop re-publishes ITS packet over the slot. (Window-originated change = a later step.)
   - Not built: interrupt / unsolicited reply, memory-cortex noticing writes, mapping to the memory/context maps, any 60 Hz process
@@ -19,7 +19,7 @@ Per cycle when ON (never raises, never alters the request):
                       {held_sha, request_sha, match, held_intact}; on any mismatch the loop's packet wins and is re-published (window_resync).
   after the state is written: publish the new packet (window_publish) so the window holds the same packet the next cycle will carry.
 Per cycle when OFF: nothing is read, written or held. Only if the window had been attached, ONE window_detach is logged and the slot
-  is marked released (its content is left as a last-held record, never used). The next request is built from carried_state.json exactly
+  is marked released (its content is left as a last-held record, never used). The next request is built from awareness_chain.json exactly
   as it would be without this module, so OFF cannot drop, lag or fork the chain: the loop's packet was never anything but its own.
 Files (under API_LOOP_DIR): window/awareness_window.json (held slot), window/window_events.jsonl (log)."""
 from __future__ import annotations
@@ -66,7 +66,7 @@ def _held() -> dict | None:
 def _publish(st: dict, event: str, cycle: int | None) -> None:
     body = AL._state_body(st)
     slot = {"held": body, "sha": st.get("sha"), "released": False, "published_at": AL._now(),
-            "note": "held copy of the loop's carried state; the loop's carried_state.json is the source of truth; never edit"}
+            "note": "held copy of the loop's carried state; the loop's awareness_chain.json is the source of truth; never edit"}
     _wdir().mkdir(parents=True, exist_ok=True)
     AL._write(_slot(), slot)
     _log(event, cycle=cycle, sha=st.get("sha"))
@@ -82,7 +82,7 @@ def before_request(prev: dict | None, meta: dict) -> None:
                 h["released_at"] = AL._now()
                 AL._write(_slot(), h)
                 _log("window_detach", cycle=meta.get("cycle"), request_sha=(prev or {}).get("sha"),
-                     note="OFF: slot marked released; request built from carried_state.json only")
+                     note="OFF: slot marked released; request built from awareness_chain.json only")
             return
         if not prev:
             _log("window_check", cycle=meta.get("cycle"), match=None, note="no packet carried yet; nothing to hold")
@@ -115,6 +115,16 @@ def after_state(st: dict, meta: dict) -> None:
             _log("window_error", where="after_state", error=repr(e)[:200])
         except Exception:
             pass
+
+
+# Compatibility no-ops: api_loop.py also carries a second pair of hooks (reconcile / after_write, marked "IRI-143") that a parallel
+# run of this same job added while this module was being written. This module does not use them; they are inert so they cannot error.
+def reconcile(prev):
+    return None
+
+
+def after_write(st):
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- the mid-call flip (CLI)
@@ -159,5 +169,5 @@ if __name__ == "__main__":
                 h["released"] = True
                 h["released_at"] = AL._now()
                 AL._write(_slot(), h)
-                _log("window_detach", cycle=None, note="OFF via cli; loop's carried_state.json is untouched")
+                _log("window_detach", cycle=None, note="OFF via cli; loop's awareness_chain.json is untouched")
     print(json.dumps(status(), indent=1))

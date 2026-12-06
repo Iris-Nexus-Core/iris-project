@@ -33,7 +33,7 @@ class TailTests(unittest.TestCase):
         self.assertEqual(LC.live_tail_text([S(-500, "Drayden", "old")], T0), "")
 
     def test_tail_cap(self):
-        sp = [S(-110 + i, "Drayden" if i % 2 else "Iris", "word " * 60 + str(i)) for i in range(100)]
+        sp = [S(-110 + i, "Drayden" if i % 2 else "Iris", ("term " if i % 2 else "word ") * 60 + str(i)) for i in range(100)]   # distinct text: identical lines are now (correctly) dropped as echo
         txt = LC.live_tail_text(sp, T0, {"tail_cap_tokens": 120})
         from context_packager import est_tokens
         self.assertLessEqual(est_tokens(txt), 125)
@@ -45,6 +45,20 @@ class TailTests(unittest.TestCase):
               S(-20, "Drayden", "completely different question about baseline drift")]
         out = LC.drop_echo(sp)
         self.assertEqual([s.who for s in out], ["Iris", "Drayden"])
+
+
+class EchoGuardTests(unittest.TestCase):
+    def test_fuzzy_echo_in_playback_window(self):
+        from context_packager import echo_guard as EG
+        wins = [(T0 - 8, T0 - 2, "Want me to start on them after this call or keep testing for now")]
+        self.assertTrue(EG.is_echo(T0 - 3, "Wanting to start under after this call or keep the testing pronoun", [], wins))
+        self.assertFalse(EG.is_echo(T0 - 3, "Go ahead and fix both of those", [], wins))     # his own words
+        self.assertFalse(EG.is_echo(T0 + 30, "Wanting to start under after this call", [], wins))   # outside the window
+
+    def test_main_thread_label(self):
+        mt = ">>> MAIN THREAD (open since x; last carried 2026-11-28 11:49 PM MST at close-out of 77659293)\nMain thread: a"
+        out = LC.label_main_thread(mt, T0 + 3 * 86400)
+        self.assertTrue(out.startswith("[CARRIED FORWARD") and "2026-11-28 11:49 PM MST" in out and "NOT current" in out)
 
 
 class CallTests(unittest.TestCase):

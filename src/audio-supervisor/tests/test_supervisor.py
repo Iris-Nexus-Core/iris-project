@@ -577,6 +577,83 @@ def test_observe_only():
     assert w.started == [] and len(w.active_alerts()) == 1
 
 
+def _resolved_how(w):
+    return [json.loads((w.root / "alerts" / "resolved" / n).read_text())["resolved_how"] for n in w.resolved_alerts()]
+
+
+def test_hangup_pc_flags_resolve_after_call_end_grace():
+    """Flags opened as the call ends stay RED during the grace window, then auto-resolve."""
+    w = World("hangup_resolve")
+    w.sup.cfg["call_end_resolve_grace_s"] = 90.0
+    run_healthy(w, 20)
+    o = w.step(dt=3.0, flow=("pc_speaker",))
+    assert any("pc_mic" in a for a in w.active_alerts()), o
+    w.live = False
+    w.step(dt=1.0, flow=())
+    assert w.active_alerts(), "flag must stay open at hang-up"
+    w.step(dt=89.0, flow=())
+    assert w.active_alerts(), "flag must stay open during the 90 s grace"
+    w.step(dt=1.0, flow=())
+    assert w.active_alerts() == [], w.active_alerts()
+    assert _resolved_how(w) == ["call ended; feed not expected"]
+    log = (w.root / "alerts" / "alerts.log").read_text()
+    evs = [json.loads(line) for line in log.splitlines() if line.strip()]
+    resolved = [e for e in evs if e.get("event") == "RESOLVED"]
+    assert resolved and resolved[-1]["how"] == "call ended; feed not expected", resolved
+
+
+def test_live_call_drop_does_not_auto_resolve_after_grace():
+    """A real drop during a live call stays RED past the hang-up grace; it still resolves on feed resume."""
+    w = World("live_drop_stays")
+    w.sup.cfg["call_end_resolve_grace_s"] = 90.0
+    run_healthy(w, 20)
+    w.step(dt=3.0, flow=("pc_speaker",))
+    assert any("pc_mic" in a for a in w.active_alerts())
+    for _ in range(4):
+        w.step(dt=30.0, flow=("pc_speaker",))   # 120 s still live, feed still down
+    assert any("pc_mic" in a for a in w.active_alerts()), "live-call drop must stay RED"
+    assert "call ended; feed not expected" not in _resolved_how(w)
+    for _ in range(8):
+        w.step()                                 # feed flowing; resolve_after_s = 15 s
+    assert w.active_alerts() == []
+    assert "PC feed flowing again" in _resolved_how(w)
+
+
+def test_new_call_during_grace_cancels_auto_resolve():
+    """If a call comes back during the grace window, hang-up auto-resolve does not fire."""
+    w = World("grace_cancel")
+    w.sup.cfg["call_end_resolve_grace_s"] = 90.0
+    run_healthy(w, 20)
+    w.step(dt=3.0, flow=("pc_speaker",))
+    assert w.active_alerts()
+    w.live = False
+    w.step(dt=60.0, flow=())
+    assert w.active_alerts()
+    w.live = True
+    w.step(dt=40.0, flow=("pc_speaker",))        # would be past 90 s from hang-up, but a call is live
+    assert "call ended; feed not expected" not in _resolved_how(w)
+    # still a live call: the leftover flag may resolve on flowing evidence, never on 'call ended'
+    for _ in range(8):
+        w.step()
+    assert "call ended; feed not expected" not in _resolved_how(w)
+
+
+def test_idle_start_resolves_leftover_pc_flags_after_grace():
+    """A supervisor that comes up already idle still closes leftover hang-up flags after the grace."""
+    w = World("idle_leftover")
+    w.live = False
+    w.sup.cfg["call_end_resolve_grace_s"] = 90.0
+    w.sup.open_alert("pc_mic", "pc_feed_drop", "leftover hang-up flag", w.now, {"call_live": True})
+    w.sup.open_alert("pc_speaker", "pc_feed_drop", "leftover hang-up flag", w.now, {"call_live": True})
+    assert len(w.active_alerts()) == 2
+    w.step(dt=0.0, flow=())          # first idle tick starts the call-ended timer
+    w.step(dt=89.0, flow=())
+    assert len(w.active_alerts()) == 2
+    w.step(dt=2.0, flow=())
+    assert w.active_alerts() == []
+    assert _resolved_how(w) == ["call ended; feed not expected", "call ended; feed not expected"]
+
+
 if __name__ == "__main__":
     fails = 0
     for k, f in list(globals().items()):

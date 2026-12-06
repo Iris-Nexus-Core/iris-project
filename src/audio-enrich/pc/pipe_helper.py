@@ -68,7 +68,10 @@ def log(msg):
             f.write(line)
     except OSError:
         pass
-    print(line, end="", flush=True)
+    try:
+        print(line, end="", flush=True)
+    except Exception:          # pythonw.exe has no stdout (2026-11-27: the helper now runs windowless)
+        pass
 
 
 def pid_alive(pid):

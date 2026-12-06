@@ -34,6 +34,10 @@ launcher/config.json (both default ON; set false to revert, no restart needed):
    turn of a call includes system setup (identity_core, guardrails, and pinned — static identity
    and values). Later turns keep the system label with an omission note, plus the running context
    summary (fast_lane, epicenter, live_tail, recent_raw, main_thread) and the new user words.
+   "api_loop" (2026-12-03, Drayden t3695u): see context_packager/api_loop.py. Complete messages list every cycle
+   (identity + guardrails every time, carried-state snapshot from the previous cycle, this session's earlier turns,
+   his words), built and sent by api_loop via adapter.get_transport(); not selected by default. The gates in this
+   file are bypassed on that path (voice_loop branches before package_gate.apply).
    Revert: set packet_send_profile to "api", "minimal", or "full" (hot-read).
    Watcher packet files, raw transcripts, epicenter writes, and the gate/parse ledgers are unchanged.
 Fail safe: any error or unrecognised layout returns the payload unchanged.
@@ -269,7 +273,7 @@ def _profile() -> str:
         v = str(json.loads(CONFIG.read_text()).get("packet_send_profile") or "full").strip().lower()
     except Exception:
         v = "full"
-    return v if v in ("minimal", "api", "api_trim", "full") else "full"
+    return v if v in ("minimal", "api", "api_trim", "api_loop", "full") else "full"
 
 
 def _call_id() -> str:

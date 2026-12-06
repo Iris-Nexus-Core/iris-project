@@ -34,6 +34,10 @@ Paths can be overridden for tests:
   (path to core_gate.py). core_gate's own CORE_GATE_* overrides pass through.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import difflib
@@ -52,12 +56,12 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("America/Phoenix")
 SCHEMA = "self_heal_log/1"
-ROOT = Path("/workspace/iris")
+ROOT = Path(str(PROJECT_ROOT))
 MEMORY = ROOT / "ai-memory"
 LOG_DEFAULT = MEMORY / "self_heal_log.jsonl"
 MD_DEFAULT = MEMORY / "self_heal_log.md"
 TRACKED_DEFAULT = MEMORY / "self_heal_tracked.json"
-GATE_DEFAULT = ROOT / "core_gate.py"
+GATE_DEFAULT = ROOT / "core" / "core_gate.py"
 GENESIS = "0" * 64
 MAX_DIFF_CHARS = 200_000
 

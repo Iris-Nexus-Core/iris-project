@@ -9,6 +9,10 @@ Start with start_buffer.sh <call8>. Do not start this by importing it
 from a reply hook.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import json
@@ -17,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-JOB_DIR = Path("/workspace/iris/jobs/closeout-buffer")
+JOB_DIR = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer")
 if str(JOB_DIR) not in sys.path:
     sys.path.insert(0, str(JOB_DIR))
 
@@ -42,7 +46,7 @@ def discover_app_json(call_id: str) -> Path | None:
 
 def read_epicenter_if_this_call(call_id: str) -> tuple[str | None, str | None]:
     """Read-only. Returns (text, sha256) if the live file names this call, else (None, None)."""
-    path = Path("/workspace/iris/ai-memory/hot/epicenter.md")
+    path = Path(f"{PROJECT_ROOT}/ai-memory/hot/epicenter.md")
     if not path.is_file():
         return None, None
     data = path.read_bytes()

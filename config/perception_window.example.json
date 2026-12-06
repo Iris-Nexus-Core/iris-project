@@ -1,0 +1,8 @@
+{
+  "_note": "Perception-window call-start layers. digest_mode: 'rolling' = new rolling-summary layers (approved by Drayden on call e478032b, 2026-11-27 ~8:38 PM MST); 'near_field' = ROLLBACK to the old 30-verbatim-turn digest (hot/recent_verbatim.md then carries that digest, other rolling files become stubs, same read plan). Builder: ai-memory/rolling_layers.py, called by ai-memory/build_digest.py. Mid-call updates: jobs/rolling-follower tails the voice-monitor live-capture (same feed as the epicenter daemon; does not edit the daemon) and calls rolling_layers.py every exchange_every spoken items, under warm/rolling/.layers.lock shared with close-out.",
+  "digest_mode": "rolling",
+  "recent_turns": 6,
+  "tone_moments_per_call": 3,
+  "open_task_max_age_calls": 2,
+  "exchange_every": 10
+}

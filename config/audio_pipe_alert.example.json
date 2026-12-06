@@ -36,5 +36,8 @@
   "maintenance_config": "/workspace/iris/config/audio_pipe_maintenance.json",
   "_maintenance_note": "2026-11-27: restart_after_seconds (30), grace_seconds (60) and control_min_interval_seconds (20) now live ONLY in the maintenance config as timing.pc_start_seconds, red_seconds and start_resend_min_interval_seconds. The underscore copies here are inert records of the old values (nothing deleted). If the maintenance config is unreadable the watchdog falls back to the same compiled-in defaults.",
   "_cutover_note": "2026-11-27 ~7:05 PM MST (Drayden approved 7:01 PM): the browser capture page (pc_hosted_pull) is the sole audio source. status_path now the pull status file (frames/t/reason map to packets/written/paused). control_enabled=false so the watchdog no longer sends the sealed PC start command (that started audio_features_pc.py, retired). Old values: status_path /dev/shm/iris-audio/status.json, receiver_log jobs/audio-enrich/logs/receiver.log, control_enabled true. A dead page link or no frames during a live call is RED after the maintenance red_seconds.",
-  "_control_note": "control_enabled re-enabled 2026-11-27 ~7:12 PM MST: the sealed 'start' now means CALL START for the PC helper (opens the capture page; the old sender is retired and not started) and 'call_end' stops its page watch. Old meaning: start audio_features_pc.py."
+  "_control_note": "control_enabled re-enabled 2026-11-27 ~7:12 PM MST: the sealed 'start' now means CALL START for the PC helper (opens the capture page; the old sender is retired and not started) and 'call_end' stops its page watch. Old meaning: start audio_features_pc.py.",
+  "call_end_debounce_seconds": 30.0,
+  "supervisor_recycle_skip_s": 15.0,
+  "_call_end_debounce_note": "2026-11-27 11:41 PM MST, call 36357d6c: wait 30 s of call_live=false before sending sealed call_end. A 6 s flap at 22:42:44 had sent call_end during a still-open call."
 }

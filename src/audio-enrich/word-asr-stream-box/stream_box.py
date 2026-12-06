@@ -60,6 +60,35 @@ def create_recognizer(model_dir: Path, num_threads: int, mon: stream_asr.Resourc
     return stream_asr.create_recognizer(model_dir, num_threads, mon)
 
 
+def create_recognizer_tuned(model_dir: Path, num_threads: int, mon, words_path: Path):
+    """Same recognizer as stream_asr.create_recognizer, but the endpoint rules can be overridden for the mic channel
+    from asr_second_pass.json ("stream_endpoint"). Longer trailing silence keeps a phrase together for the second pass.
+    Falls back to the stock recognizer if the config is missing/disabled or the channel is not listed."""
+    try:
+        cfg = json.loads(SECOND_PASS_CFG.read_text(encoding="utf-8"))
+        ep = cfg.get("stream_endpoint") or {}
+        if not (cfg.get("enabled") and words_path.name in (cfg.get("apply_to_words_files") or []) and ep):
+            return create_recognizer(model_dir, num_threads, mon)
+    except Exception:
+        return create_recognizer(model_dir, num_threads, mon)
+    import sherpa_onnx
+    mon.sample()
+    t0 = time.perf_counter()
+    rec = sherpa_onnx.OnlineRecognizer.from_transducer(
+        tokens=str(model_dir / "tokens.txt"), encoder=str(model_dir / "encoder.int8.onnx"),
+        decoder=str(model_dir / "decoder.int8.onnx"), joiner=str(model_dir / "joiner.int8.onnx"),
+        num_threads=max(1, int(num_threads)), sample_rate=SAMPLE_RATE, feature_dim=80,
+        decoding_method="greedy_search", provider="cpu", enable_endpoint_detection=True,
+        rule1_min_trailing_silence=float(ep.get("rule1_min_trailing_silence", 1.2)),
+        rule2_min_trailing_silence=float(ep.get("rule2_min_trailing_silence", 0.4)),
+        rule3_min_utterance_length=float(ep.get("rule3_min_utterance_length", 20.0)))
+    print(f"stream endpoint override: {ep}", flush=True)
+    mon.sample()
+    return rec, time.perf_counter() - t0
+
+
+# SECOND_PASS_CFG is defined below; create_recognizer_tuned only reads it at call time.
+
 def trim_jsonl(path: Path, now: float, roll_s: float = ROLL_SECONDS) -> None:
     """Keep only the last roll_s seconds of records. File lives on tmpfs."""
     if not path.exists():
@@ -112,6 +141,131 @@ def connect_fanout(host: str, port: int, log=print) -> socket.socket:
             time.sleep(CONNECT_RETRY_S)
 
 
+# ---- 2026-12-01 ASR upgrade: offline second pass (Parakeet-TDT 0.6B v2 int8) on each mic final ----
+# The streaming Nemotron recognizer keeps producing the partials (fast); at each endpoint the utterance audio
+# (held in memory only, never written to disk) is re-decoded by a stronger offline model and the final's text is
+# replaced. Hot-reloaded switch/config: /workspace/iris/config/asr_second_pass.json ("enabled": false = old behavior).
+SECOND_PASS_CFG = Path("/workspace/iris/config/asr_second_pass.json")
+
+
+class SecondPass:
+    def __init__(self, words_path: Path, log):
+        self.log = log
+        self.words_name = words_path.name
+        self._cfg = {}
+        self._cfg_mtime = None
+        self._rec = None
+        self._rec_key = None
+        self.chunks = []          # list of float32 arrays for the current utterance (RAM only)
+        self.n = 0
+        self.stats = {"ok": 0, "fallback": 0, "err": 0}
+        self.reload()
+
+    def reload(self):
+        try:
+            m = SECOND_PASS_CFG.stat().st_mtime
+        except OSError:
+            self._cfg = {}
+            return
+        if m == self._cfg_mtime:
+            return
+        try:
+            self._cfg = json.loads(SECOND_PASS_CFG.read_text(encoding="utf-8"))
+            self._cfg_mtime = m
+            self.log(f"second-pass config reloaded: enabled={self.active()} engine={self._cfg.get('engine')}")
+        except Exception as exc:
+            self.log(f"second-pass config unreadable ({exc}); keeping previous")
+
+    def active(self) -> bool:
+        return bool(self._cfg.get("enabled")) and self.words_name in (self._cfg.get("apply_to_words_files") or [])
+
+    def add(self, pcm):
+        if not self.active():
+            if self.chunks:
+                self.chunks, self.n = [], 0
+            return
+        self.chunks.append(pcm)
+        self.n += len(pcm)
+        cap = int(float(self._cfg.get("max_audio_s", 30.0)) * SAMPLE_RATE)
+        while self.n > cap and len(self.chunks) > 1:
+            self.n -= len(self.chunks.pop(0))
+
+    def _model(self):
+        import sherpa_onnx
+        d = Path(self._cfg["model_dir"])
+        key = (str(d), int(self._cfg.get("threads", 3)))
+        if self._rec is None or self._rec_key != key:
+            t0 = time.perf_counter()
+            self._rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=str(d / "encoder.int8.onnx"), decoder=str(d / "decoder.int8.onnx"),
+                joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"),
+                num_threads=key[1], sample_rate=SAMPLE_RATE, feature_dim=80,
+                decoding_method="greedy_search", model_type="nemo_transducer")
+            self._rec_key = key
+            self.log(f"second-pass model loaded in {time.perf_counter()-t0:.1f}s ({d.name})")
+        return self._rec
+
+    def preload(self):
+        self.reload()
+        if self.active():
+            try:
+                self._model()
+            except Exception as exc:
+                self.log(f"second-pass preload failed ({exc}); running streaming-only")
+
+    def finish(self, stream_text: str):
+        """Called at an endpoint. Returns (text, extra_fields). Always falls back to stream_text on any problem."""
+        import numpy as np
+        self.reload()
+        chunks, self.chunks, self.n = self.chunks, [], 0
+        pad = int(float(self._cfg.get("preroll_s", 0.3)) * SAMPLE_RATE)
+        keep = None
+        if chunks:                       # carry a short pre-roll into the next utterance
+            tail = np.concatenate(chunks[-4:]) if len(chunks) else None
+            keep = tail[-pad:] if tail is not None and pad > 0 else None
+        if keep is not None and self.active():
+            self.chunks, self.n = [keep], len(keep)
+        if not self.active() or not stream_text.strip() or not chunks:
+            return stream_text, {}
+        audio = np.concatenate(chunks)
+        if len(audio) < int(float(self._cfg.get("min_audio_s", 0.3)) * SAMPLE_RATE):
+            return stream_text, {}
+        try:
+            if self._cfg.get("gain_normalize"):
+                audio = _agc(audio)
+            t0 = time.perf_counter()
+            rec = self._model()
+            st = rec.create_stream()
+            st.accept_waveform(SAMPLE_RATE, audio)
+            rec.decode_stream(st)
+            text = (st.result.text or "").strip()
+            dt = time.perf_counter() - t0
+            ratio = len(text) / max(1, len(stream_text.strip()))
+            if not text or ratio > 4.0 or ratio < 0.25:
+                self.stats["fallback"] += 1
+                return stream_text, {"asr2": "fallback", "asr2_s": round(dt, 3)}
+            self.stats["ok"] += 1
+            return text, {"asr2": self._cfg.get("engine", "parakeet"), "text_stream": stream_text,
+                          "asr2_s": round(dt, 3), "audio_s": round(len(audio) / SAMPLE_RATE, 2)}
+        except Exception as exc:
+            self.stats["err"] += 1
+            self.log(f"second-pass error ({exc}); using streaming text")
+            return stream_text, {"asr2": "error"}
+
+
+def _agc(a):
+    import numpy as np
+    fr = a[: len(a) // 320 * 320].reshape(-1, 320)
+    e = np.sqrt((fr ** 2).mean(1))
+    act = e[e > np.percentile(e, 70)]
+    g = min(20.0, 0.1 / max(float(act.mean()), 1e-4))
+    b = a * g
+    pk = float(np.abs(b).max())
+    if pk > 0.95:
+        b = b * 0.95 / pk
+    return b.astype("float32")
+
+
 def live_pcm_loop(recognizer, language: str, mon: stream_asr.ResourceMonitor, words_path: Path,
                   host: str = FAN_HOST, port: int = FAN_PORT) -> None:
     import numpy as np
@@ -132,6 +286,8 @@ def live_pcm_loop(recognizer, language: str, mon: stream_asr.ResourceMonitor, wo
         return stream
 
     stream = new_stream()
+    second = SecondPass(words_path, log)
+    second.preload()
     tracker = stream_asr.EmissionTracker()
     origin_epoch = None
     last_text = ""
@@ -191,6 +347,7 @@ def live_pcm_loop(recognizer, language: str, mon: stream_asr.ResourceMonitor, wo
                 origin_epoch = float(cap_t)
                 arrival_of_origin = arrived
             stream.accept_waveform(SAMPLE_RATE, pcm)
+            second.add(pcm)
             while recognizer.is_ready(stream):
                 recognizer.decode_stream(stream)
             result = recognizer.get_result_all(stream)
@@ -217,13 +374,16 @@ def live_pcm_loop(recognizer, language: str, mon: stream_asr.ResourceMonitor, wo
                     med = sorted(lags)[len(lags)//2] if lags else None
                     log(f"partial #{seen}  words={len(words)} lag_med={med}  {preview}")
             if recognizer.is_endpoint(stream):
+                final_text, extra = second.finish(text)
+                now = time.time()
                 rec = {
                     "kind": "final",
                     "box_unix_s": now,
-                    "text": text,
+                    "text": final_text,
                     "words": words,
                 }
-                log(f"FINAL  {text}")
+                rec.update(extra)
+                log(f"FINAL  {final_text}" + (f"   [stream: {text}]" if extra.get("text_stream") else ""))
                 append_word_record(words_path, rec)
                 recognizer.reset(stream)
                 if language:
@@ -407,7 +567,7 @@ def main(argv=None) -> int:
         mon = stream_asr.ResourceMonitor()
         mon.sample()
         print(f"loading model from {args.model_dir}...", flush=True)
-        recognizer, load_s = create_recognizer(args.model_dir, args.cpu_threads, mon)
+        recognizer, load_s = create_recognizer_tuned(args.model_dir, args.cpu_threads, mon, args.words_jsonl)
         print(f"model loaded in {load_s:.2f}s  peak_rss_mb={mon.peak_rss/(1024*1024):.1f}", flush=True)
         live_pcm_loop(recognizer, args.language, mon, args.words_jsonl, args.fan_host, args.fan_port)
         return 0

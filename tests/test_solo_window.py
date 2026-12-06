@@ -132,6 +132,77 @@ class TestSeed(SoloTree):
         self.assertEqual((s["source"], s["text"]), ("latest_heading", "second heading here"))
         self.assertIsNone(sw.read_seed(self.r / "missing.md"))
 
+    def test_repeat_skip_after_three(self):
+        newest = "does presence hold in the harbor when no one is watching the lighthouse?"
+        older = "What does the harbor hold when the lighthouse is dark?"
+        # fewer than 3 repeats: still the latest question
+        s = sw.choose_seed(self.r / "journal.md", recent_texts=[newest, newest])
+        self.assertEqual(s["text"], newest)
+        self.assertNotIn("skipped_repeat", s)
+        # 3 consecutive uses of the newest question: skip it, pick the next-newest
+        s = sw.choose_seed(self.r / "journal.md", recent_texts=[newest, newest, newest])
+        self.assertEqual(s["text"], older)
+        self.assertEqual(s["source"], "open_question")
+        self.assertEqual(s["skipped_repeat"], newest)
+        self.assertFalse(s["skip_failed"])
+        self.assertIn("last 3 consecutive", s["skip_reason"])
+
+    def test_repeat_skip_falls_back_to_heading(self):
+        (self.r / "j4.md").write_text(
+            "## older heading\n\nOpen question: only question in this journal?\n\n"
+            "## Hangup contemplation (after call cccc3333): the record versus the hope\n\nNo question here.\n")
+        q = "only question in this journal?"
+        s = sw.choose_seed(self.r / "j4.md", recent_texts=[q, q, q])
+        self.assertEqual((s["source"], s["text"]), ("latest_heading", "Hangup contemplation (after call cccc3333): the record versus the hope"))
+        self.assertEqual(s["skipped_repeat"], q)
+        self.assertFalse(s["skip_failed"])
+
+    def test_repeat_skip_last_resort_keeps_seed(self):
+        (self.r / "j5.md").write_text("## only heading\n\nOpen question: the only question?\n")
+        q = "the only question?"
+        s = sw.choose_seed(self.r / "j5.md", recent_texts=[q] * 3)
+        # heading text differs from the question, so heading is the alternative
+        self.assertEqual((s["source"], s["text"]), ("latest_heading", "only heading"))
+        self.assertFalse(s["skip_failed"])
+        # when the heading is the repeated seed itself (no open questions), keep it
+        (self.r / "j6.md").write_text("## only heading\n\nNo question here.\n")
+        s = sw.choose_seed(self.r / "j6.md", recent_texts=["only heading"] * 3)
+        self.assertEqual((s["source"], s["text"]), ("latest_heading", "only heading"))
+        self.assertTrue(s["skip_failed"])
+
+    def test_session_records_recent_seeds_and_skips(self):
+        c = self.solo_cfg()
+        newest = "does presence hold in the harbor when no one is watching the lighthouse?"
+        older = "What does the harbor hold when the lighthouse is dark?"
+        logs = []
+
+        class Log:
+            def info(self, msg, *a):
+                logs.append(msg % a if a else msg)
+
+        for i in range(3):
+            clk = Clock(mst(2026, 11, 25, 14) + i * 600)
+            w = sw.SoloWindow(tri.tokens, self.r / "state" / "solo.json", Log(), clock=clk)
+            self.assertTrue(w.start(c, {k: c[k] for k in aw.DEFAULTS}, self.window(), [], "now (test)", 10,
+                                    lambda: {"mode": "full", "guest_here": False, "audio": {"state": "stale"}}))
+            self.assertEqual(w.sess["seed"]["text"], newest)
+            w.end("test")
+        st = json.loads((self.r / "state" / "solo.json").read_text())
+        self.assertEqual([r["text"] for r in st["recent_seeds"]], [newest, newest, newest])
+        clk = Clock(mst(2026, 11, 25, 14) + 2000)
+        w = sw.SoloWindow(tri.tokens, self.r / "state" / "solo.json", Log(), clock=clk)
+        self.assertTrue(w.start(c, {k: c[k] for k in aw.DEFAULTS}, self.window(), [], "now (test)", 10,
+                                lambda: {"mode": "full", "guest_here": False, "audio": {"state": "stale"}}))
+        self.assertEqual(w.sess["seed"]["text"], older)
+        self.assertEqual(w.sess["seed"]["skipped_repeat"], newest)
+        start = [r for r in self.records() if r["type"] == "session_start"][-1]
+        self.assertEqual(start["seed"]["text"], older)
+        self.assertEqual(start["seed"]["skipped_repeat"], newest)
+        self.assertTrue(any("SOLO seed skipped" in ln and "using open_question line" in ln for ln in logs))
+        w.end("test")
+        st = json.loads((self.r / "state" / "solo.json").read_text())
+        self.assertEqual(st["recent_seeds"][-1]["text"], older)
+
 
 class TestSchedule(SoloTree):
     def test_slots_and_quiet_hours(self):

@@ -26,6 +26,7 @@ REPLY_INBOX = VO / "launcher" / "reply_inbox"
 DROPPED = VO / "logs" / "shadow_pipeline" / "echo_dropped.jsonl"
 PAD_BEFORE_S, PAD_AFTER_S, IRIS_NEAR_S = 1.0, 3.0, 3.0
 MATCH, MATCH_SHORT, SPELL = 0.6, 1.0, 0.8
+MATCH_IN_PLAYBACK = 0.5   # 2026-12-01 3:26 PM: echo 'I'm here, Drake. I can't marry you.' scored 0.57 inside playback and slipped through
 _LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [AP]M) MST stage=(\w+) ms=(\d+) (\{.*)$")
 _cache = {"key": None, "wins": []}
 _logged: set = set()
@@ -92,9 +93,10 @@ def is_echo(t: float, text: str, iris: list[tuple], wins: list[tuple]) -> bool:
         return False
     vocab: set = set()
     timed = False
+    in_play = False
     for a, b, txt in wins:
         if a - PAD_BEFORE_S <= t <= b + PAD_AFTER_S:
-            timed = True
+            timed = in_play = True
             vocab.update(words(txt))
     for it, txt in iris:
         if abs(it - t) <= IRIS_NEAR_S + 2.0:
@@ -102,7 +104,7 @@ def is_echo(t: float, text: str, iris: list[tuple], wins: list[tuple]) -> bool:
             vocab.update(words(txt))
     if not timed or not vocab:
         return False
-    need = MATCH_SHORT if len(ws) <= 2 else MATCH
+    need = MATCH_SHORT if len(ws) <= 2 else (MATCH_IN_PLAYBACK if in_play and len(ws) >= 4 else MATCH)
     return match_fraction(text, vocab) >= need
 
 

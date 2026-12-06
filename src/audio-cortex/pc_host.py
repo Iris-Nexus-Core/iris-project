@@ -97,7 +97,7 @@ class PullEndpoint:
                 pass
         return False
 
-    async def handler(self, ws):
+    async def handler(self, ws, play=False):
         try:
             msg = json.loads(await asyncio.wait_for(ws.recv(), 5))
         except Exception:
@@ -112,6 +112,8 @@ class PullEndpoint:
             await ws.close(4401, "unauthorized")
             return
         self.fail = 0
+        if play:                                  # 2026-12-01: /play return line, box -> PC speakers (never touches the pull gate)
+            return await self._play(ws)
         old = self.gate.puller
         self.gate.puller = ws
         self.gate.accept, self.gate.reason, self.gate.accept_t = False, "waiting for the box's accept", time.time()
@@ -141,6 +143,45 @@ class PullEndpoint:
                 self.gate.puller = None
                 self.gate.accept = False
                 self.log("box disconnected from /pull")
+
+    async def _play(self, ws):
+        """Return line (2026-12-01, Drayden t3322u/t3325u): the box dials /play (same pull ticket), sends
+        {"type":"play","sr":N} then int16 mono PCM binary chunks, then {"type":"play_end"}. Played on the default
+        output device with sounddevice; without sounddevice (box stand-in) the bytes are only counted."""
+        self.stats.setdefault("play_bytes", 0)
+        await ws.send(json.dumps({"type": "ready", "role": "play", "v": 1}))
+        self.log("box connected to /play")
+        sr, out, got = 22050, None, 0
+        try:
+            import sounddevice as sd
+        except Exception:
+            sd = None
+        try:
+            async for m in ws:
+                if isinstance(m, (bytes, bytearray)):
+                    got += len(m); self.stats["play_bytes"] += len(m)
+                    if sd is not None:
+                        if out is None:
+                            out = sd.RawOutputStream(samplerate=sr, channels=1, dtype="int16"); out.start()
+                        await asyncio.to_thread(out.write, bytes(m))
+                    continue
+                try:
+                    c = json.loads(m)
+                except ValueError:
+                    continue
+                if c.get("type") == "play":
+                    sr = int(c.get("sr") or 22050)
+                elif c.get("type") == "play_end":
+                    await ws.send(json.dumps({"type": "played", "bytes": got, "device": "default" if sd else "none (counted only)"}))
+                    got = 0
+        except Exception as e:
+            self.log(f"play connection ended: {type(e).__name__}")
+        finally:
+            if out is not None:
+                try:
+                    out.stop(); out.close()
+                except Exception:
+                    pass
 
     def _enqueue(self, q, cap_t, pcm):
         if q.full():

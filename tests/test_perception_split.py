@@ -13,7 +13,7 @@ _SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.m
 PROJECT_ROOT = _PM.PROJECT_ROOT
 OT = PROJECT_ROOT
 PERC = OT / "perception"
-sys.path.insert(0, str(OT)); sys.path.insert(0, str(PERC))
+sys.path.insert(0, str(OT)); sys.path.insert(0, str(OT / "core")); sys.path.insert(0, str(PERC))
 import perception_flag as pf  # noqa: E402
 import post_interaction_capture as pic  # noqa: E402
 
@@ -98,16 +98,16 @@ class WarmContextPath(unittest.TestCase):
 
 
 class StagedDigest(unittest.TestCase):
-    """The PC near-field digest copy staged in pending-pc/perception-split (not deployed)."""
+    """The PC near-field digest copy staged in tools/pc-staging/pending-pc/perception-split (not deployed)."""
 
     def build(self, split):
         code = f"""
 import os, sys
 from pathlib import Path
-sys.path.insert(0, {str(OT / 'pc-new')!r})
+sys.path.insert(0, {str(OT / 'ai-memory' / 'digest_lib')!r})
 import call_context as cc
 cc.LOG_DIR = Path({str(self.logs)!r})
-sys.path.insert(0, {str(OT / 'pending-pc' / 'perception-split')!r})
+sys.path.insert(0, {str(OT / 'tools' / 'pc-staging' / 'pending-pc' / 'perception-split')!r})
 import near_field_digest as nf
 nf.PERCEPTION_OUT = Path({str(self.perc)!r})
 sys.stdout.write(nf.build())
@@ -129,7 +129,7 @@ sys.stdout.write(nf.build())
 
 class ContextBuildersStatic(unittest.TestCase):
     def test_hot_start_builders_do_not_read_perception(self):
-        for rel in ("hot_tables.py", "context_map.py", "jobs/continuity/hot_section.py",
+        for rel in ("core/hot_tables.py", "core/context_map.py", "jobs/continuity/hot_section.py",
                     "jobs/freshness-gate/freshness_gate.py"):
             p = OT / rel
             if not p.exists():

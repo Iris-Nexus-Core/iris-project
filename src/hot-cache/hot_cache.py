@@ -466,6 +466,25 @@ RECENT_DAYS_DEFAULT = 7
 RETURN_BUDGET_BYTES = 3200   # ~800 tokens per pull (load-in redesign, 2026-11-28)
 
 
+def _active_budget(default: int) -> int:
+    """Per-pull budget adopted between calls (live_cortex/adjustments/active_rules.json, key
+    hot_cache.RETURN_BUDGET_BYTES, bounds 1600-3200 checked at read time; context cortex evaluate-and-adjust loop,
+    Drayden, live call 77659293, 2026-11-28 10:54 PM MST). Any error -> default. The 7-day window is NOT adjustable
+    here (Drayden set it)."""
+    try:
+        import importlib.util as _u
+        f = os.environ.get("IRIS_ACTIVE_RULES_MODULE") or str(IRIS / "jobs" / "voice-ownership" / "live_cortex"
+                                                              / "active_rules.py")
+        sp = _u.spec_from_file_location("iris_active_rules_hc", f)
+        m = _u.module_from_spec(sp); sp.loader.exec_module(m)
+        return m.get("hot_cache.RETURN_BUDGET_BYTES", default)
+    except Exception:
+        return default
+
+
+RETURN_BUDGET_BYTES = _active_budget(RETURN_BUDGET_BYTES)
+
+
 def recent_days(cfg=None) -> int:
     env = os.environ.get("HOT_CACHE_RECENT_DAYS")
     if env is not None:

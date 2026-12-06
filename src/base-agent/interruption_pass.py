@@ -33,6 +33,10 @@ Paths can be overridden for tests:
   INTERRUPTION_PASS_TARGET (default 5).
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import json
@@ -58,7 +62,7 @@ STATUSES = ("pending", "pass", "miss")
 DEFAULT_LONG_MUTE_S = 60.0
 DEFAULT_TARGET = 5
 
-MEMORY = Path("/workspace/iris/ai-memory")
+MEMORY = Path(f"{PROJECT_ROOT}/ai-memory")
 LEDGER_DEFAULT = MEMORY / "interruption_pass_ledger.jsonl"
 STATUS_MD_DEFAULT = MEMORY / "interruption_pass_status.md"
 

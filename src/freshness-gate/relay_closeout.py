@@ -160,6 +160,7 @@ def cmd_summary(id8, src):
     s, e = span(id8)
     append(f"\n## relay-{id8} | {s} to {e}\n"
            f"- Source: transcripts/relay/{p.name} | sha256 {sha(data)} | {len(data)} bytes | {PENDING_TAG}\n"
+           f"{ac.hot_cache_line(id8)}"
            f"- Summary appended: {ac.now()}\n\n{text}\n\n---\n")
     print(f"APPENDED relay-only summary for call {id8} ({PENDING_TAG})")
     if os.environ.get("RELAY_CLOSEOUT_NO_FLAG") != "1":
@@ -185,6 +186,7 @@ def cmd_topup(id8, log, src=None):
     note = read_src(src) if src else ""
     append(f"\n## {log} | {r['call_start']} to {r['call_end']}\n"
            f"- Source: transcripts/{r['filename']} | sha256 {r['sha256']} | {r['bytes']} bytes | {r['kind']}\n"
+           f"{ac.hot_cache_line(id8, r['filename'])}"
            f"- Top-up of relay-{id8}: PC log secured; the relay-only block for call {id8} is resolved "
            f"(Intent, Decisions, Open threads, Personal/contentious as in that block unless noted below).\n"
            f"- Summary appended: {ac.now()}\n" + (f"\n{note}\n" if note else "") + "\n---\n")

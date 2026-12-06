@@ -37,6 +37,10 @@ Paths can be overridden for tests:
   PINNED_LAYER_LEDGER, PINNED_LAYER_MAX_BYTES (default 6144).
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import argparse
 import hashlib
@@ -57,7 +61,7 @@ except ImportError:  # run from another folder
 
 TZ = ZoneInfo("America/Phoenix")
 SCHEMA = "pinned_interruption_layer/1"
-MEMORY = Path("/workspace/iris/ai-memory")
+MEMORY = Path(f"{PROJECT_ROOT}/ai-memory")
 JSON_DEFAULT = MEMORY / "hot" / "pinned_interruption_layer.json"
 MD_DEFAULT = MEMORY / "hot" / "pinned_interruption_layer.md"
 ARCHIVE_DEFAULT = MEMORY / "pinned_interruption_archive.jsonl"

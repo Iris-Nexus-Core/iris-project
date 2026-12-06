@@ -17,6 +17,14 @@ records from the last 7 days first (hot_cache.recent_days / since_key) and widen
 pass yields no line that clears the noise floor. Among kept hits, Drayden lines that core/importance.py rates
 (decision / open ask / correction / personal; Iris's inference) rank above the helper's age order (decay = ranking,
 not deletion). Section cap stays SECTION_CAP_TOKENS (600), inside the 400-800 token per-pull budget.
+
+Distinctive-word rule (2026-12-01, Drayden t3307s; from the 651-packet review, where 24 of 58 hand reads found fast-lane
+noise and 24% of turns got no hit): keywords now exclude a GENERIC list (everyday verbs and vague words such as propose,
+estimate, similar) and apply known ASR swaps (rock -> grok); a keyword that occurs in >= 0.5% of all hot-cache lines is
+COMMON (fast_lane_words.json, built from the cache). A turn needs at least one distinctive (non-common) keyword or it is
+a miss (no_distinctive_keywords); a hit must match a distinctive keyword and at least min(2, number of key words) key
+words; among equal importance, hits from the last 72 h rank first. `before_unix` (replay only) drops hits at or after
+that time so a replay cannot see the future.
 """
 from __future__ import annotations
 
@@ -71,6 +79,15 @@ um uh hmm mhm let's lets that's thats what's whats it'll i'll you'll we'll he's 
 didn't doesn't can't cant won't wont get got gets getting see seen saw put puts one two three now today then
 iris drayden okay alright yeah""".split())
 
+# 2026-12-01: word lists built from the hot cache (see fast_lane_words.json "built")
+try:
+    _W = json.loads((Path(__file__).resolve().parent / "fast_lane_words.json").read_text())
+except Exception:   # a missing/corrupt list means the old behaviour, never a failure
+    _W = {}
+COMMON = frozenset(_W.get("common", []))
+GENERIC = frozenset(_W.get("generic", []))
+ASR_FIXES = dict(_W.get("asr_fixes", {}))
+
 _WORD = re.compile(r"[a-z0-9][a-z0-9'\-]*[a-z0-9]|[a-z0-9]")
 _STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}:\d{2} [AP]M MST)")
 _SEG = re.compile(r"^(seg-\d{4}\.log):(\d+):(\d+):(.*)$")
@@ -80,8 +97,8 @@ def keywords(text: str, k: int | None = None) -> list[str]:
     k = _knob("MAX_KEYWORDS", MAX_KEYWORDS) if k is None else k
     seen, out = set(), []
     for w in _WORD.findall((text or "").lower()):
-        w = w.strip("'-")
-        if len(w) < 4 or w in STOP or w.isdigit() or w in seen:
+        w = ASR_FIXES.get(w.strip("'-"), w.strip("'-"))
+        if len(w) < 4 or w in STOP or w in GENERIC or w.isdigit() or w in seen:
             continue
         seen.add(w)
         out.append(w)
@@ -165,6 +182,7 @@ class FastLaneResult:
     pass2_query: list = field(default_factory=list)
     fallback: bool = False
     tier: str = ""             # since 2026-11-28: "recent:7d" or "all"
+    distinctive: list = field(default_factory=list)   # since 2026-12-01: key words that are not COMMON
 
     def summary(self) -> dict:
         d = asdict(self)
@@ -172,10 +190,12 @@ class FastLaneResult:
         return d
 
 
-def search(text: str, segdir: Path | None = None, max_hits: int | None = None) -> FastLaneResult:
+def search(text: str, segdir: Path | None = None, max_hits: int | None = None,
+           before_unix: float | None = None, now_unix: float | None = None) -> FastLaneResult:
     t0 = time.perf_counter()
     max_hits = _knob("MAX_HITS", MAX_HITS) if max_hits is None else max_hits
     r = FastLaneResult(keywords=keywords(text))
+    r.distinctive = [w for w in r.keywords if w not in COMMON]
     try:
         if not r.keywords:
             r.miss_reason = "no_keywords"
@@ -183,13 +203,16 @@ def search(text: str, segdir: Path | None = None, max_hits: int | None = None) -
         if len(r.keywords) == 1 and len(r.keywords[0]) < _knob("SINGLE_KEYWORD_MIN_LEN", SINGLE_KEYWORD_MIN_LEN):
             r.miss_reason = "single_short_keyword"      # one short common word matches noise across the cache
             return r
+        if COMMON and not r.distinctive:
+            r.miss_reason = "no_distinctive_keywords"   # every key word occurs in >= 0.5% of all lines: matches noise
+            return r
         hc = _hc()
         days = hc.recent_days() if hasattr(hc, "recent_days") else 0
         tiers = ([(f"recent:{days}d", hc.since_key(days))] if days and hasattr(hc, "since_key") else []) + [("all", "")]
         for tier, since in tiers:
             res = _two_pass(hc, r.keywords, max_hits * 8, segdir, since)
             r.hits = []
-            _keep_hits(r, res, hc, max_hits)
+            _keep_hits(r, res, hc, max_hits, before_unix, now_unix)
             r.tier = tier
             if r.hits:
                 break
@@ -210,12 +233,23 @@ def _imp(text: str) -> int:
         return 0
 
 
-def _keep_hits(r: FastLaneResult, res: dict, hc, max_hits: int) -> None:
+def _stamp_unix(s: str) -> float | None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        return datetime.strptime(s.replace(" MST", ""), "%Y-%m-%d %I:%M:%S %p").replace(tzinfo=ZoneInfo("America/Phoenix")).timestamp()
+    except ValueError:
+        return None
+
+
+def _keep_hits(r: FastLaneResult, res: dict, hc, max_hits: int, before_unix: float | None = None,
+               now_unix: float | None = None) -> None:
     if True:
         r.raw_rows = int(res.get("pass1_count") or 0)
         r.pass2_query = list(res.get("pass2_query") or [])
         r.fallback = bool(res.get("fallback"))
-        need = min(2, len(r.keywords)) if r.fallback else 1
+        need = min(2, len(r.keywords))          # 2026-12-01: always (was only on a pass-1 fallback)
+        now_u = now_unix if now_unix is not None else time.time()
         seen = set()
         cand = []
         for h in res.get("hits") or []:
@@ -224,8 +258,12 @@ def _keep_hits(r: FastLaneResult, res: dict, hc, max_hits: int) -> None:
                 continue
             low = body.lower()
             matched = [w for w in r.keywords if hc.term_in(low, w)]
-            if len(matched) < need:
+            if len(matched) < need or (COMMON and not any(w not in COMMON for w in matched)):
                 continue
+            if before_unix is not None:
+                tu = _stamp_unix(_STAMP.match(body).group(1)) if _STAMP.match(body) else None
+                if tu is not None and tu >= before_unix:
+                    continue
             key = re.sub(r"\W+", " ", _STAMP.sub("", body).lower()).strip()[:160]
             if key in seen:
                 continue
@@ -238,7 +276,10 @@ def _keep_hits(r: FastLaneResult, res: dict, hc, max_hits: int) -> None:
             if len(cand) >= max_hits * 3:
                 break
         # decay = ranking: importance (Iris's rule-based inference) first, then the helper's order (stable sort)
-        cand = sorted(cand, key=lambda c: -_imp(c["text"]))
+        def recent72(c):
+            tu = _stamp_unix(c["time_mst"]) if _STAMP.match(c["time_mst"]) else None
+            return tu is not None and 0 <= now_u - tu <= 72 * 3600
+        cand = sorted(cand, key=lambda c: (-_imp(c["text"]), not recent72(c)))
         r.hits = cand[:max_hits]
 
 

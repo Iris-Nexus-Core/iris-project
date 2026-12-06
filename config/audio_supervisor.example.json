@@ -11,6 +11,7 @@
   "asr_startup_grace_s": 90.0,
   "pull_startup_grace_s": 20.0,
   "resolve_after_s": 15.0,
+  "call_end_resolve_grace_s": 90.0,
   "backoff_s": [
     0,
     5,
@@ -45,5 +46,6 @@
   "venv_recheck_s": 300.0,
   "venv_rebuild_retry_s": 600.0,
   "alert_rewrite_min_s": 30.0,
-  "_hardening_note": "2026-11-28 10:47 AM MST (Drayden 10:39 AM): interpreters live in non-dot venv-keep folders and are import-checked and rebuilt by venv_guard (venv_recheck_s 300 s while idle, at startup, and before any job start); a gave-up job logs once and retries every gave_up_retry_s (600 s), cleared when it recovers or its upstream starts flowing; an alert is only resolved on real evidence (frames seen moving, fresh words/beats, connected pull); same-reason alert rewrites are limited to every alert_rewrite_min_s."
+  "_hardening_note": "2026-11-28 10:47 AM MST (Drayden 10:39 AM): interpreters live in non-dot venv-keep folders and are import-checked and rebuilt by venv_guard (venv_recheck_s 300 s while idle, at startup, and before any job start); a gave-up job logs once and retries every gave_up_retry_s (600 s), cleared when it recovers or its upstream starts flowing; an alert is only resolved on real evidence (frames seen moving, fresh words/beats, connected pull); same-reason alert rewrites are limited to every alert_rewrite_min_s.",
+  "_call_end_resolve_note": "2026-11-28 2:11 PM MST: leftover pc_mic/pc_speaker supervisor REDs opened at hang-up (today 11:51:20 and 13:29:29 MST) stayed open until the next call's feed flowed (12:35:26 / 14:07:55, 38-44 min) because PC flow is only checked while a call is live. After call_end_resolve_grace_s (90 s) with no live call, those flags auto-resolve with how='call ended; feed not expected'. Mid-call drops still stay RED."
 }

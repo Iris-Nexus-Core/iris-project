@@ -186,5 +186,36 @@ class T(unittest.TestCase):
             self.assertIn("wwa_monitor", pk2.meta)
 
 
+class TestFitLoopTerminates(unittest.TestCase):
+    """2026-11-28 (call f509a432): a trim that overshoots its cap (header lines kept) used to loop forever in
+    _fit_total_cap and took the shadow watcher to ~9 GB. Every room value must now return quickly with a bounded report."""
+
+    def test_every_room_terminates_and_fits(self):
+        import signal
+        from context_packager import levers as LV
+        hdr = "\n".join(f"# header line {i} " + "x" * 60 for i in range(4))
+        src = {"identity_core": "# Iris\nI am Iris.", "guardrails": "G\n", "pinned": hdr + "\n" + "\n".join(f"- pin {i} " + "y" * 80 for i in range(60)),
+               "epicenter": "# EPICENTER head\n" + "\n".join(f"E-{i} line " + "z" * 60 for i in range(20)),
+               "recent_turns": "## Last turns\n" + "\n".join(f"Drayden: t{i} " + "w" * 60 for i in range(40)),
+               "where_we_are": "\n".join(f"- wwa {i} " + "v" * 60 for i in range(60)), "present_shape": "", "rolling_summary": ""}
+        lev = LV.baseline()
+        lt = LV.load_time_artifacts(lev, src); per = LV.per_turn_sections(lev, src)
+        ltt = sum(p.tokens for p in lt)
+
+        def boom(*a):
+            raise TimeoutError("fit loop did not terminate")
+        old = signal.signal(signal.SIGALRM, boom)
+        try:
+            for room in range(0, 4000, 3):
+                signal.setitimer(signal.ITIMER_REAL, 2.0)
+                fitted, rep = LV._fit_total_cap(lt, list(per), ltt + room, src)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                self.assertIsInstance(rep.get("trimmed_to_fit"), list)
+                self.assertLess(len(rep["trimmed_to_fit"]), 50, room)   # bounded report (the bug grew it without limit)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+
 if __name__ == "__main__":
     unittest.main()

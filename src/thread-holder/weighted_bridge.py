@@ -93,6 +93,9 @@ def bookkeep(meta: dict, state: dict) -> dict:
     counted = set(state.get("wb_counted") or []) | {f"{e['id']}|{k}" for e in data["entries"]
                                                      for k in (e.get("demon") or {}).get("counted_keys", [])}
     aliases = (C.read_json(C.ALIASES, {}) or {}).get("aliases", {})
+    group_of = supersede_groups()          # relay key and its literal call-file turns = one moment (Dec 5 supersede)
+    counted_groups = {(k.split("|", 1)[0], group_of[k.split("|", 1)[1]]) for k in counted
+                      if k.split("|", 1)[1] in group_of}
     now = cc.now()
     orig_calls_since = cc.calls_since
 
@@ -112,9 +115,14 @@ def bookkeep(meta: dict, state: dict) -> dict:
             k = f"{e['id']}|{ln['key']}"
             if k in counted or (ln["key"] in aliases and f"{e['id']}|{aliases[ln['key']]}" in counted):
                 continue
+            g = group_of.get(ln["key"])
+            if g and (e["id"], g) in counted_groups:   # first counted wins across relay + literal turns
+                continue
             low = ln["text"].lower()
             if any(w in low for w in kws):
                 counted.add(k)
+                if g:
+                    counted_groups.add((e["id"], g))
                 dm.setdefault("counted_keys", [])
                 if ln["key"] not in dm["counted_keys"]:
                     dm["counted_keys"].append(ln["key"])
@@ -155,6 +163,17 @@ def bookkeep(meta: dict, state: dict) -> dict:
                       "D": e["demon"]["assess"]["D"], "calls": e["demon"]["assess"]["calls"],
                       "days": e["demon"]["assess"]["days"], "steps": e["demon"]["assess"]["steps"]} for e in data["entries"]}
     return {"summary": summ, "changes": changes, "backup": backup, "focus_bytes": n, "at": C.now_s()}
+
+
+def supersede_groups() -> dict:
+    """key -> group id (the relay key) for every superseded relay row and its literal turns (warm/supersedes.json)."""
+    sup = (C.read_json(C.SUPERSEDES, {}) or {}).get("supersedes", {}) or {}
+    out = {}
+    for rk, v in sup.items():
+        out[rk] = rk
+        for lk in v.get("literal_keys") or []:
+            out[lk] = rk
+    return out
 
 
 def candidate_hits(new_lines: list[dict], state: dict) -> list[str]:

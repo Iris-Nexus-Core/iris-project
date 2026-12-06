@@ -205,6 +205,106 @@ class T(unittest.TestCase):
         if block:
             self.assertNotIn("# pass 1", block)
 
+    def _seed_split_vocab(self):
+        """Split case: qwen and intuition on nearby lines, never the same line, plus newer distractors."""
+        self.m.append_record(
+            "ssss1111", "relay",
+            b"2026-11-28 11:43:40 AM MST  Iris: Starting phase one with Qwen in the after-processor\n"
+            b"2026-11-28 11:44:53 AM MST  Drayden: go with my intuition\n"
+            b"2026-11-28 11:45:53 AM MST  Iris: I will update the design doc\n",
+            start="2026-11-28 11:43:40 AM MST",
+        )
+        self.m.append_record(
+            "nnnn2222", "relay",
+            b"2026-11-28 3:00:00 PM MST  Iris: Qwen is running the replay now\n",
+            start="2026-11-28 3:00:00 PM MST",
+        )
+        self.m.append_record(
+            "nnnn3333", "relay",
+            b"2026-11-28 3:01:00 PM MST  Drayden: trust my intuition on dinner\n",
+            start="2026-11-28 3:01:00 PM MST",
+        )
+
+    def _cfg(self, **kw):
+        cfg = self.m.two_pass_config()
+        cfg.update(kw)
+        return cfg
+
+    def test_split_vocab_fallback_ranks_nearby_when_no_cooccurrence(self):
+        """Neighbor-window rank applies only on the pass-2 fallback (terms never share a line)."""
+        self._seed_split_vocab()
+        on = self.m.two_pass_search(["qwen", "intuition"], n=10, cfg=self._cfg(split_vocab_fallback=True))
+        self.assertTrue(on["fallback"])
+        self.assertTrue(on["split_vocab_ranked"])
+        self.assertEqual(on["pass2_count"], 0)
+        texts = [h["text"].lower() for h in on["hits"]]
+        # The 11:44:53 intuition line (qwen is on a neighbor, not on the line) surfaces near the top.
+        target_i = next(i for i, t in enumerate(texts) if "go with my intuition" in t)
+        self.assertLessEqual(target_i, 1, texts)
+        self.assertIn("ssss1111", (on["hits"][target_i]["p"] or {}).get("id", ""))
+        # The neighboring Qwen line also has a full window and ranks at or next to it.
+        neighbor_i = next(i for i, t in enumerate(texts) if "starting phase one with qwen" in t)
+        self.assertLessEqual(neighbor_i, 1, texts)
+        # Afternoon single-term distractors have a smaller window and sit below the pair.
+        later = next(i for i, t in enumerate(texts) if "running the replay" in t or "intuition on dinner" in t)
+        self.assertGreater(later, max(target_i, neighbor_i), texts)
+        # Toggle off restores the old pass-1 ranking (on-line count, then newest).
+        off = self.m.two_pass_search(["qwen", "intuition"], n=10, cfg=self._cfg(split_vocab_fallback=False))
+        self.assertTrue(off["fallback"])
+        self.assertFalse(off["split_vocab_ranked"])
+        off_texts = [h["text"].lower() for h in off["hits"]]
+        off_target = next(i for i, t in enumerate(off_texts) if "go with my intuition" in t)
+        # Newest-first with n=1: the 3:01 dinner line outranks the morning target.
+        self.assertGreater(off_target, 0, off_texts)
+        self.assertIn("intuition on dinner", off_texts[0])
+
+    def test_split_vocab_single_word_unchanged(self):
+        """Single-word searches do not use neighbor-window ranking; top hits stay identical."""
+        self._seed_split_vocab()
+        self.m.append_record(
+            "xxxx7777", "relay",
+            b"2026-11-28 4:00:00 PM MST  Iris: the cortex scores the packager\n",
+            start="2026-11-28 4:00:00 PM MST",
+        )
+        on = self.m.two_pass_search(["qwen"], n=10, cfg=self._cfg(split_vocab_fallback=True))
+        off = self.m.two_pass_search(["qwen"], n=10, cfg=self._cfg(split_vocab_fallback=False))
+        self.assertFalse(on["split_vocab_ranked"])
+        self.assertFalse(off["split_vocab_ranked"])
+        self.assertEqual([h["text"] for h in on["hits"]], [h["text"] for h in off["hits"]])
+        on2 = self.m.two_pass_search(["cortex"], n=10, cfg=self._cfg(split_vocab_fallback=True))
+        off2 = self.m.two_pass_search(["cortex"], n=10, cfg=self._cfg(split_vocab_fallback=False))
+        self.assertFalse(on2["split_vocab_ranked"])
+        self.assertEqual([h["text"] for h in on2["hits"]], [h["text"] for h in off2["hits"]])
+        self.assertTrue(any("cortex scores" in h["text"].lower() for h in on2["hits"]))
+
+    def test_split_vocab_cooccurring_multiword_unchanged(self):
+        """When terms already share a line, pass-2 AND ranking is unchanged."""
+        self._seed_split_vocab()
+        self.m.append_record(
+            "cccc4444", "relay",
+            b"2026-11-28 3:02:00 PM MST  Drayden: the 12-pick cap needs a reason on the qwen side\n"
+            b"2026-11-28 3:02:20 PM MST  Iris: leftover nearby chatter\n",
+            start="2026-11-28 3:02:00 PM MST",
+        )
+        self.m.append_record(
+            "cccc5555", "relay",
+            b"2026-11-28 2:00:00 PM MST  Iris: the bottle cap came off the water\n",
+            start="2026-11-28 2:00:00 PM MST",
+        )
+        on = self.m.two_pass_search(["12-pick", "cap"], n=10, cfg=self._cfg(split_vocab_fallback=True))
+        off = self.m.two_pass_search(["12-pick", "cap"], n=10, cfg=self._cfg(split_vocab_fallback=False))
+        self.assertFalse(on["fallback"])
+        self.assertFalse(off["fallback"])
+        self.assertFalse(on["split_vocab_ranked"])
+        self.assertFalse(off["split_vocab_ranked"])
+        self.assertGreaterEqual(on["pass2_count"], 1)
+        self.assertEqual([h["text"] for h in on["hits"]], [h["text"] for h in off["hits"]])
+        self.assertIn("cccc4444", (on["hits"][0]["p"] or {}).get("id", ""))
+        self.assertIn("12-pick cap", on["hits"][0]["text"].lower())
+        self.assertFalse(any("bottle cap" in h["text"].lower() for h in on["hits"]))
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

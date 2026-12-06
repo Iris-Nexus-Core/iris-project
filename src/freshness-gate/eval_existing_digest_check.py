@@ -4,11 +4,15 @@
 Imports archive_call (no edits) and calls digest_check(path, rows) with fabricated manifest rows,
 so the real MANIFEST and digest are never read or touched. Prints exit code and output per case.
 """
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 import contextlib, io, sys, tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # do not refresh archive_call's .pyc cache
-sys.path.insert(0, "/workspace/iris")
+sys.path.insert(0, str(PROJECT_ROOT)); sys.path.insert(0, str(PROJECT_ROOT / "core"))  # Stage 7: trunk scripts live in core/
 import archive_call as ac  # noqa: E402
 
 HDR = "# Near-Field Summary Map v1 - digest\n# Built: {b}\n# Current call log: {c}, 10 turns\n" + "x" * 3000 + "\n"

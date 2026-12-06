@@ -32,11 +32,20 @@ class TestAdapter(unittest.TestCase):
         self.assertTrue(t.health()["ok"])
 
     def test_stubs_raise(self):
-        for name in ("grokbot_window", "xai_api"):
-            t = adapter.get_transport({"transport": name})
-            with self.assertRaises(NotImplementedError):
-                t.send(None)
-            self.assertFalse(t.health()["ok"])
+        t = adapter.get_transport({"transport": "xai_api"})
+        with self.assertRaises(NotImplementedError):
+            t.send(None)
+        self.assertFalse(t.health()["ok"])
+
+    def test_window_transport_refuses_until_target_confirmed(self):
+        # 2026-12-01: grokbot_window is implemented for the box app; with live_sends_enabled false it must refuse.
+        import importlib, sys as _s
+        _s.path.insert(0, str(Path(__file__).resolve().parents[1] / "launcher"))
+        G = importlib.import_module("grokbot_window")
+        if G.CFG.get("live_sends_enabled"):
+            self.skipTest("live sends enabled on purpose")
+        with self.assertRaises(PermissionError):
+            G.guard()
 
     def test_live_config_is_mock_and_secret_free(self):
         cfg = adapter.load_config()

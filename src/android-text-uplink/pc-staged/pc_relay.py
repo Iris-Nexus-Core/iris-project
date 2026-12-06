@@ -45,7 +45,8 @@ BUFFER_LINES = 2000
 DEFAULT_CONFIG = {
     "port": 8778,
     "auto_stop_minutes": 0,              # 0 = run until stopped (the PC must stay on for the phone)
-    "publish_url_via_ntfy": False,       # OPEN DECISION: ntfy.sh vs the no-third-party rule
+    "publish_url_via_ntfy": False,       # sealed ntfy.sh hand-off (approved 2026-11-19 for this link only)
+    "phone_republish_hours": 6,          # re-announce the phone start this often (ntfy.sh caches 12 h)
     "cloudflared_path": r"C:\Users\<PC_USER>\GrokBot-CallCapture\audio-pipe\cloudflared.exe",
     "tunnel_mode": "quick",              # "quick" (no account, URL changes each run) or "named"
     "named_tunnel_url": "",              # e.g. wss://text.example.com, if a named tunnel is approved
@@ -245,6 +246,48 @@ class Relay:
         log(f"stats {json.dumps(self.stats)}")
 
 
+# ---------- sealed ntfy hand-off (approved by Drayden, call 6bf3be16, 2026-11-19 ~4:08 PM MST) ----------
+# Two separate sealed announcements, each sealed with keys derived from ITS OWN token and posted to the
+# topic derived from that token: the box gets <url>/down, the phone gets <url>/up. Nothing in plaintext:
+# no URL, no token, no session name is ever visible to ntfy.sh. Logs never show tokens or the full URL.
+def _pub(token, obj, who):
+    for attempt in range(3):
+        try:
+            if tl.publish(token, obj):
+                log(f"sealed {obj['type']} announced to the {who} topic")
+                return True
+        except Exception as e:
+            log(f"{who} {obj['type']} announcement failed ({type(e).__name__}); attempt {attempt + 1}/3")
+        time.sleep(2 * (attempt + 1))
+    return False
+
+
+def announce_start(box_token, phone_token, url, session):
+    base = url.rstrip("/")
+    ok_box = _pub(box_token, {"type": "start", "url": base + "/down", "session": session}, "box")
+    ok_phone = _pub(phone_token, {"type": "start", "url": base + "/up", "session": session}, "phone")
+    return ok_box, ok_phone
+
+
+def announce_stop(box_token, phone_token, session):
+    _pub(box_token, {"type": "stop", "session": session}, "box")
+    _pub(phone_token, {"type": "stop", "session": session}, "phone")
+
+
+def announcer(box_token, phone_token, url, session, republish_hours, stop_path):
+    """Announce once at start, then re-announce to the PHONE topic every republish_hours so a phone
+    that looks hours later still finds a fresh copy in the ntfy.sh 12-hour cache."""
+    announce_start(box_token, phone_token, url, session)
+    if republish_hours <= 0:
+        return
+    next_t = time.time() + republish_hours * 3600
+    while not stop_path.exists():
+        time.sleep(5)
+        if time.time() >= next_t:
+            _pub(phone_token, {"type": "start", "url": url.rstrip("/") + "/up", "session": session}, "phone")
+            next_t = time.time() + republish_hours * 3600
+
+
 def start_quick_tunnel(exe: str, port: int, folder: Path):
     if not Path(exe).exists():
         raise SystemExit("cloudflared not found at cloudflared_path (see text_relay_config.json)")
@@ -276,6 +319,7 @@ def main(argv=None):
     ap.add_argument("--phone-token-file", default=str(APP / "token_phone.txt"))
     ap.add_argument("--config", default=str(APP / "text_relay_config.json"))
     ap.add_argument("--log-file", help="append the status log here (needed under pythonw, which has no console)")
+    ap.add_argument("--announce-url", help="TESTS ONLY: announce this ws://127.0.0.1:<port> base URL without a tunnel")
     ap.add_argument("--run-dir", default=str(APP), help="where relay.pid and STOP live (default: this folder)")
     args = ap.parse_args(argv)
     run_dir = Path(args.run_dir)
@@ -295,24 +339,30 @@ def main(argv=None):
     box_token = tl.load_token(args.token_file)
     phone_token = tl.load_token(args.phone_token_file)
     tunnel, url, session = None, None, datetime.now(tl.TZ).strftime("relay-%Y%m%d-%H%M%S")
+    if args.announce_url and not args.tunnel:
+        if not args.announce_url.startswith("ws://127.0.0.1:"):
+            raise SystemExit("--announce-url is for local tests only (ws://127.0.0.1:<port>)")
+        url = args.announce_url
+        if cfg.get("publish_url_via_ntfy"):
+            threading.Thread(target=announcer, args=(box_token, phone_token, url, session,
+                                                     float(cfg.get("phone_republish_hours", 6)), stop),
+                             daemon=True).start()
     if args.tunnel:
         if cfg["tunnel_mode"] == "named" and cfg.get("named_tunnel_url"):
             url = cfg["named_tunnel_url"]       # cloudflared service runs the named tunnel itself
         else:
             tunnel, url = start_quick_tunnel(cfg["cloudflared_path"], port, APP)
         if url and cfg.get("publish_url_via_ntfy"):
-            threading.Thread(target=lambda: tl.publish(box_token, {"type": "start", "url": url.rstrip("/") + "/down",
-                                                                    "session": session}), daemon=True).start()
+            threading.Thread(target=announcer, args=(box_token, phone_token, url, session,
+                                                     float(cfg.get("phone_republish_hours", 6)), stop),
+                             daemon=True).start()
     try:
         asyncio.run(Relay(box_token, phone_token, port, stop).run(minutes * 60))
     except KeyboardInterrupt:
         pass
     finally:
         if url and cfg.get("publish_url_via_ntfy"):
-            try:
-                tl.publish(box_token, {"type": "stop", "session": session})
-            except Exception:
-                pass
+            announce_stop(box_token, phone_token, session)
         if tunnel:
             tunnel.terminate()
         (run_dir / "relay.pid").unlink(missing_ok=True)

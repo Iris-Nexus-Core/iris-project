@@ -13,6 +13,10 @@ last_seq+1, drop duplicates, stage gaps, promote when holes fill or
 are declared unrecoverable.
 """
 from __future__ import annotations
+import importlib.util as _ilu, pathlib as _pl  # Iris project root from paths.py (2026-11-24, code review Stage 2)
+_PR = next(_d for _d in _pl.Path(__file__).resolve().parents if (_d / "paths.py").is_file() and (_d / "ai-memory").is_dir())
+_SP = _ilu.spec_from_file_location("iris_paths", _PR / "paths.py"); _PM = _ilu.module_from_spec(_SP); _SP.loader.exec_module(_PM)
+PROJECT_ROOT = _PM.PROJECT_ROOT
 
 import hashlib
 import json
@@ -40,18 +44,18 @@ KINDS = (
     "note",
 )
 STATES = ("open", "closing", "sealed")
-JOB_DIR = Path("/workspace/iris/jobs/closeout-buffer")
+JOB_DIR = Path(f"{PROJECT_ROOT}/jobs/closeout-buffer")
 DEFAULT_CONFIG_PATH = JOB_DIR / "config.json"
-DEFAULT_BUFFER_ROOT = Path("/workspace/iris/ai-memory/closeout-buffer")
+DEFAULT_BUFFER_ROOT = Path(f"{PROJECT_ROOT}/ai-memory/closeout-buffer")
 
 # Locked production paths this library must never write.
 _FORBIDDEN_WRITE_PREFIXES = (
-    Path("/workspace/iris/ai-memory/hot/HOT_START.txt"),
-    Path("/workspace/iris/ai-memory/hot/near_field_digest.txt"),
-    Path("/workspace/iris/ai-memory/hot/epicenter.md"),
-    Path("/workspace/iris/epicenter.py"),
-    Path("/workspace/iris/experiments/epicenter-snapshot-injection"),
-    Path("/workspace/iris/ai-memory/transcripts/raw"),
+    Path(f"{PROJECT_ROOT}/ai-memory/hot/HOT_START.txt"),
+    Path(f"{PROJECT_ROOT}/ai-memory/hot/near_field_digest.txt"),
+    Path(f"{PROJECT_ROOT}/ai-memory/hot/epicenter.md"),
+    Path(f"{PROJECT_ROOT}/core/epicenter.py"),
+    Path(f"{PROJECT_ROOT}/experiments/epicenter-snapshot-injection"),
+    Path(f"{PROJECT_ROOT}/ai-memory/transcripts/raw"),
     Path("/home/box/agent-data/agents/4a5feda3-26ab-4de7-a6a1-eb5d6b17fe82/profile.json"),
 )
 
@@ -115,7 +119,7 @@ def default_config() -> dict:
         "run_dir": str(JOB_DIR / "run"),
         "pc_drop_dir": str(JOB_DIR / "pc-drop"),
         "machine_name": "<PC_HOSTNAME>",
-        "last_call_closed_path": "/workspace/iris/ai-memory/hot/last_call_closed.json",
+        "last_call_closed_path": f"{PROJECT_ROOT}/ai-memory/hot/last_call_closed.json",
         "enforce_last_call_closed": True,
         "snapshot_due_helper_enabled": False,
     }

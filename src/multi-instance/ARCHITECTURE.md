@@ -187,3 +187,6 @@ Run it with `python3 demo.py`. Output goes to `examples/run-<time>/`, and the tr
 12. **"Instance identity" scope.** I built two parts: who Iris is talking with (`IdentityResolver`) and which open conversation this continues (`resolve_continuation`). Is that the intended meaning, or did you mean something else?
 13. **Identity thresholds.** The evidence weights (2.0, 1.5, 1.0), the bar to resolve (2.0) and the required lead (1.0) are placeholders. Iris may want to tune them.
 14. **Permission policy details.** Should Iris ever re-ask a "not now" on a later contact, if the platform allows it? The prototype never re-asks. Should a device be re-probed after an OS update, or only when Iris asks?
+
+---
+**Note added November 24, 2026, 11:41 AM MST (code review Stage 6, D-06).** `foundation/provenance.py` is parked, not retired. Drayden's assessment is that the origin-noticing behavior it was built to capture now happens on its own, through better awareness, so it is not in the live path. It stays as the foundation of this prototype and the Android window. The vendored copy and `jobs/memory-provenance/provenance.py` are identical; fold them into one shared copy during later multi-instance or Android work.

@@ -8,7 +8,14 @@ against what the most recent conversation is about, so a reply could start warme
   * keyword overlap: sum of IDF x focus weight over shared terms, length-normalised,
   * ACT-R spreading activation from the focus (the pure cues/fan/strength functions of
     jobs/cognitive-arch/activation.py, imported read-only; its own toggle is not touched),
-  * recency decay (turns: half-life 6 h; summary sections: by file mtime, half-life 3 days),
+  * recency decay, separate for turns and summary sections (knobs; defaults: turns half-life 6 h with a
+    0.35 floor; summaries half-life 2 h with a 0.10 floor, i.e. older notes fade much faster). A summary
+    section's age comes from its write stamp (core/write_stamp.py: "Section last written:", a block's
+    "Last written:", or a whole-file "Last written:"); content written before the stamps existed falls
+    back to the file mtime, labelled as such (2026-11-24 11:06 PM MST, stale-summary fix),
+  * supersede rule: a summary section older than the newest turns that share at least
+    triage_supersede_min_terms thread terms with it is multiplied by triage_supersede_factor and ranks
+    below every such scored turn,
   * summary structure: section headers count double, and a matching call id adds a bonus.
 Cheap: a token cache keyed by ref + text hash (only new or changed items are tokenised), a dirty
 signature (recompute only when the window or the summaries change), and a time budget per run
@@ -70,20 +77,74 @@ def item_cues(toks):
     return set(toks)
 
 
-def summary_sections(entry, max_sections=40):
-    """Split a summary excerpt into (header, body) sections by markdown headers."""
+def _load_write_stamp():
+    try:
+        spec = importlib.util.spec_from_file_location("tbox_write_stamp", ROOT / "core" / "write_stamp.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # pure: re/datetime only
+        return mod
+    except Exception:
+        return None
+
+
+WS = _load_write_stamp()
+
+
+def _stamp(line):
+    if WS is None:
+        return None
+    try:
+        return WS.parse(line)
+    except Exception:
+        return None
+
+
+def summary_sections_aged(entry, max_sections=40):
+    """Split a summary excerpt into sections by markdown headers, with each section's write time.
+    Returns dicts {header, body, written (epoch or None), src}. Stamp lines are not headers and are
+    not part of the body. A section's own stamp (section / block / non-partial file stamp inside it)
+    wins; else a whole-file stamp anywhere in the excerpt; else written=None (caller uses mtime)."""
     text = entry.get("excerpt") or ""
-    out, header, buf = [], entry.get("name", ""), []
+    out, header, buf, own = [], entry.get("name", ""), [], []
+    whole, partial = [], False
+
+    def flush():
+        if "".join(buf).strip():
+            out.append({"header": header, "body": "\n".join(buf), "own": list(own)})
     for line in text.splitlines():
+        st = _stamp(line)
+        if st:
+            kind, t, rest = st
+            if kind == "file" and "partial" in rest:
+                partial = True
+            else:
+                own.append((t, kind))
+                if kind == "file":
+                    whole.append(t)
+            continue
         if line.startswith("#"):
-            if "".join(buf).strip():
-                out.append((header, "\n".join(buf)))
-            header, buf = line.lstrip("#").strip() or header, []
+            flush()
+            header, buf, own = line.lstrip("#").strip() or header, [], []
         else:
             buf.append(line)
-    if "".join(buf).strip():
-        out.append((header, "\n".join(buf)))
+    flush()
+    file_t = max(whole) if whole else None
+    for sec in out:
+        if sec["own"]:
+            t, kind = max(sec["own"])
+            sec["written"], sec["src"] = t, f"{kind} stamp"
+        elif file_t is not None:
+            sec["written"], sec["src"] = file_t, "file stamp"
+        else:
+            sec["written"] = None
+            sec["src"] = "file mtime, section may be older" if partial else "file mtime (no stamp)"
+        del sec["own"]
     return out[-max_sections:]
+
+
+def summary_sections(entry, max_sections=40):
+    """Split a summary excerpt into (header, body) sections by markdown headers."""
+    return [(s["header"], s["body"]) for s in summary_sections_aged(entry, max_sections)]
 
 
 class Triage:
@@ -139,19 +200,22 @@ class Triage:
             c = self._tok("turn:" + t["key"], t["text"])
             texts["turn:" + t["key"]] = t["text"]
             items.append({"ref": "turn:" + t["key"], "kind": "turn", "c": c, "age": max(0.0, now - t["t"]),
+                          "written": t["t"], "age_src": "turn time",
                           "call": (t.get("call_id") or "")[5:13] if (t.get("call_id") or "").startswith("call-") else "",
                           "label": f'{t.get("time")} {t.get("side")} {t.get("kind")}'})
         for path, e in state["summaries"].items():
             if e.get("missing"):
                 continue
             mt = (e.get("mtime_ns") or 0) / 1e9
-            for i, (hdr, body) in enumerate(summary_sections(e)):
+            for i, sec in enumerate(summary_sections_aged(e)):
                 step()
+                hdr, body = sec["header"], sec["body"]
                 ref = f'sum:{e.get("name")}#{i}'
                 c = self._tok(ref, body, hdr)
                 texts[ref] = (hdr + "\n" + body).strip()
-                items.append({"ref": ref, "kind": "summary", "c": c, "age": max(0.0, now - mt), "call": "",
-                              "label": f'{e.get("name")} § {hdr[:80]}'})
+                written = sec["written"] if sec["written"] is not None else mt
+                items.append({"ref": ref, "kind": "summary", "c": c, "age": max(0.0, now - written), "written": written,
+                              "age_src": sec["src"], "call": "", "label": f'{e.get("name")} § {hdr[:80]}'})
         live = {it["ref"] for it in items}
         for k in [k for k in self.cache if k not in live]:
             del self.cache[k]
@@ -184,6 +248,13 @@ class Triage:
         fset = set(thread_terms)
         mass = sum(fw[w] for w in fset) or 1.0
         fan = ACT.fan_counts({it["ref"]: it["c"][2] for it in items}) if ACT else {}
+        k_turn = cfg.get("triage_turn_half_life_hours", 6.0) * 3600.0
+        k_sum = cfg.get("triage_summary_half_life_hours", 2.0) * 3600.0
+        f_turn = cfg.get("triage_turn_age_floor", 0.35)
+        f_sum = cfg.get("triage_summary_age_floor", 0.10)
+        sup_terms = int(cfg.get("triage_supersede_min_terms", 2))
+        sup_factor = cfg.get("triage_supersede_factor", 0.5)
+        turn_terms = [(it, fset & it["c"][2]) for it in items if it["kind"] == "turn"]
         scored = []
         for it in rest:
             step()
@@ -197,12 +268,18 @@ class Triage:
             if len(toks) < 5:
                 overlap *= 0.5  # a two-word line is weak evidence
             spread = ACT.spreading(fset, cset, fan) if ACT else 0.0
-            half = 6 * 3600.0 if it["kind"] == "turn" else 3 * 86400.0
-            rec = 0.5 ** (it["age"] / half)
+            is_turn = it["kind"] == "turn"
+            rec = 0.5 ** (it["age"] / (k_turn if is_turn else k_sum))
+            floor = f_turn if is_turn else f_sum
             call_bonus = 0.5 if (it["call"] and it["call"] in focus_calls) or (focus_calls & cset) else 0.0
-            score = (overlap + spread + call_bonus) * (0.35 + 0.65 * rec)
+            score = (overlap + spread + call_bonus) * (floor + (1.0 - floor) * rec)
             if score <= 0:
                 continue
+            newer = []
+            if not is_turn and sup_terms > 0:
+                newer = [t for t, tt in turn_terms if t["written"] > it["written"] and len(tt & shared) >= sup_terms]
+                if newer:
+                    score *= sup_factor
             why = []
             if shared:
                 why.append("terms: " + ", ".join(sorted(shared, key=lambda w: -fw.get(w, 0))[:5]))
@@ -212,9 +289,19 @@ class Triage:
                 why.append("same call " + ",".join(sorted(focus_calls & ({it["call"]} | cset)))[:40])
             if spread:
                 why.append(f"spread {spread:.2f}")
-            why.append(f"age {_age(it['age'])}")
-            scored.append({"ref": it["ref"], "kind": it["kind"], "label": it["label"], "score": round(score, 4),
-                           "why": "; ".join(why)})
+            if newer:
+                why.append(f"superseded by {len(newer)} newer turn(s)")
+            why.append(f"age {_age(it['age'])} ({it['age_src']})")
+            scored.append({"ref": it["ref"], "kind": it["kind"], "label": it["label"], "score": score,
+                           "why": "; ".join(why), "age_s": round(it["age"], 1), "age_src": it["age_src"],
+                           "_newer": {t["ref"] for t in newer}})
+        # supersede: a superseded summary ranks below every newer matching turn that was scored
+        tscore = {r["ref"]: r["score"] for r in scored if r["kind"] == "turn"}
+        for r in scored:
+            below = [tscore[x] for x in r.pop("_newer") if x in tscore]
+            if below and r["score"] >= min(below):
+                r["score"] = min(below) * 0.99
+            r["score"] = round(r["score"], 4)
         scored.sort(key=lambda r: (-r["score"], r["ref"]))
         ms = (clock() - t0) * 1000.0
         self.result = {"relevant": scored[: cfg["triage_top_n"]], "thread_terms": thread_terms,
