@@ -11,6 +11,9 @@ What it searches (read-only; no raw audio, no writes to memory files):
   markdown section bodies under ai-memory/ identity, hot, and warm notes
   pointers, memory_weights (topic/gist only), server_calls, tool_patterns
   SUMMARIES.md decision/open-thread bullets (already in the topics index)
+  pinned notes (hot/pinned.md + warm/rolling/pinned_all.jsonl), epicenter (live + closed copies),
+  journals (Iris_Pivotal_Exchange_Journal.md, contemplation/journal.md), design docs (ai-memory/design,
+  jobs/voice-ownership/design) -- added 2026-11-28, call f509a432
 
 Query features: Porter stemming, a small alias/nickname table, date-phrase
 parsing, and a same-call / recent-call boost when the question is a
@@ -843,6 +846,148 @@ def build_live_documents() -> list[dict]:
         body="rolling summary",
     ))
 
+    # 2026-11-28 (Drayden, call f509a432): fact index reaches pinned notes, the epicenter,
+    # the journals and the design docs. Added last, so no existing loc_id is displaced
+    # (add() keeps the first doc for a loc_id). Read-only; conversation search unchanged.
+    for d in _extra_fact_documents():
+        add(d)
+
+    return docs
+
+
+PIN_TAG_RE = re.compile(r"<([0-9a-z]{8}) #(\d+) ([0-9:]+ [AP]M)>\s*$")
+EP_LINE_RE = re.compile(r"^(E[0-9a-z]+-\d+)\s+(\S+)\s+(\d{1,2}:\d{2}:\d{2} [AP]M)\s+(.*)$")
+JOURNAL_FILES = (
+    "Iris_Pivotal_Exchange_Journal.md",
+    "contemplation/journal.md",
+)
+DESIGN_DIRS = (
+    ("design", lambda: cc.MEM / "design", "design"),
+    ("design", lambda: cc.ROOT / "jobs" / "voice-ownership" / "design", "../jobs/voice-ownership/design"),
+)
+
+
+def _section_docs(area: str, rel: str, path: Path) -> list[dict]:
+    """One doc per heading section; repeated headings in one file get -2, -3 ... so none is lost."""
+    out, used = [], {}
+    if not path.is_file() or _is_audio(path):
+        return out
+    for title, body in iter_sections(path):
+        if SKIP_HEADING_RE.search(title or "") or not (body or "").strip():
+            continue
+        base = slug(title) or "section"
+        used[base] = used.get(base, 0) + 1
+        entry = base if used[base] == 1 else f"{base}-{used[base]}"
+        out.append(_doc(
+            loc_id=f"{area}|{rel}|{entry}",
+            area=area,
+            file=rel,
+            entry=entry,
+            title=title,
+            body=body,
+            date=call_date(title) or call_date(body[:200]),
+        ))
+    return out
+
+
+def _extra_fact_documents() -> list[dict]:
+    docs = []
+    # pinned notes: hot/pinned.md (what loads), then the full list warm/rolling/pinned_all.jsonl
+    seen_pin = set()
+    pin = cc.HOT / "pinned.md"
+    if pin.is_file():
+        for ln in pin.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.startswith("- "):
+                continue
+            item = ln[2:].strip()
+            m = PIN_TAG_RE.search(item)
+            key = f"{m.group(1)}-{m.group(2)}" if m else slug(item[:60])
+            if key in seen_pin:
+                continue
+            seen_pin.add(key)
+            speaker = item.split(":", 1)[0].strip() if ":" in item[:20] else ""
+            quote = re.sub(r"^[^:]{1,20}:\s*", "", item)
+            quote = PIN_TAG_RE.sub("", quote).strip().strip('"')
+            docs.append(_doc(
+                loc_id=f"pinned|hot/pinned.md|{key}",
+                area="pinned",
+                file="hot/pinned.md",
+                entry=key,
+                title=f"pinned note {speaker} {m.group(1) if m else ''}".strip(),
+                body=item,
+                extra=f"pinned {m.group(1) if m else ''}",
+                call_ids=[m.group(1)] if m else [],
+            ))
+    pall = cc.MEM / "warm" / "rolling" / "pinned_all.jsonl"
+    if pall.is_file():
+        for ln in pall.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                e = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            src = e.get("src") or {}
+            key = f"{src.get('call')}-{src.get('idx')}" if src.get("call") else str(e.get("id") or "")
+            if not key or key in seen_pin:
+                continue
+            seen_pin.add(key)
+            text = str(e.get("text") or "")
+            spk = str(e.get("speaker") or "")
+            docs.append(_doc(
+                loc_id=f"pinned|warm/rolling/pinned_all.jsonl|{key}",
+                area="pinned",
+                file="warm/rolling/pinned_all.jsonl",
+                entry=key,
+                title=f"pinned note {spk} {src.get('call') or ''}".strip(),
+                body=f"{spk}: {text} <{src.get('call')} #{src.get('idx')} {src.get('stamp')}>",
+                extra=f"pinned {e.get('id') or ''}",
+                call_ids=[src["call"]] if src.get("call") else [],
+            ))
+    # epicenter: live buffer first, then closed copies (latest, then newest dated first)
+    seen_ep = set()
+    ep_files = [("hot/epicenter.md", cc.HOT / "epicenter.md")]
+    closed = cc.HOT / "epicenter_closed"
+    if closed.is_dir():
+        ep_files.append(("hot/epicenter_closed/latest.md", closed / "latest.md"))
+        dated = sorted((p for p in closed.glob("*.md") if p.name != "latest.md"),
+                       key=lambda p: p.name.split("_", 1)[-1], reverse=True)
+        ep_files += [(f"hot/epicenter_closed/{p.name}", p) for p in dated]
+    for rel, path in ep_files:
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        head = lines[0] if lines else ""
+        mcall = re.search(r"\(call (\S+)", head)
+        callid = mcall.group(1) if mcall else ""
+        for ln in lines:
+            if ln.startswith("FOCUS "):
+                key = f"focus-{callid or slug(rel)}"
+                if key in seen_ep:
+                    continue
+                seen_ep.add(key)
+                docs.append(_doc(loc_id=f"epicenter|{rel}|{key}", area="epicenter", file=rel, entry=key,
+                                 title=f"epicenter focus {callid}".strip(), body=ln[6:],
+                                 call_ids=[callid] if callid else []))
+                continue
+            m = EP_LINE_RE.match(ln)
+            if not m or m.group(1) in seen_ep:
+                continue
+            seen_ep.add(m.group(1))
+            body = m.group(4)
+            docs.append(_doc(loc_id=f"epicenter|{rel}|{m.group(1)}", area="epicenter", file=rel, entry=m.group(1),
+                             title=f"epicenter {m.group(2)} {m.group(3)} {callid}".strip(),
+                             body=body, call_ids=[callid] if callid else []))
+    # journals
+    for rel in JOURNAL_FILES:
+        docs += _section_docs("journal", rel, cc.MEM / rel)
+    # design docs
+    for area, dirf, relbase in DESIGN_DIRS:
+        d = dirf()
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.md")):
+            if ".backup" in p.name or ".bak" in p.name:
+                continue
+            docs += _section_docs(area, f"{relbase}/{p.name}", p)
     return docs
 
 
