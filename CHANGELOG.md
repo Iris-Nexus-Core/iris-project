@@ -1,3 +1,9 @@
+## 2026-12-05, about 8:20 PM MST: Iris Project repository created (private GitHub, iris-project)
+
+- The program structure was exported to the private repository `Iris-Nexus-Core/iris-project` ("Iris Project"), approved by the owner on a live call (~8:11 PM MST; name chosen ~8:16 PM MST). Supersedes D-01 (ADR-0001).
+- Pre-import history reconstructed from dated backups only (docs/notes/HISTORY_RECONSTRUCTION.md); sanitization rules in docs/notes/EXPORT_SANITIZATION.md; 15 ADRs written from existing CHANGELOG entries.
+- Identity, memory, chain/packet data, warm thread, transcripts, research, personal material and credentials excluded.
+
 ## 2026-12-05, about 2:40 PM MST: Chat into the Awareness Core chain: archive, bookmark, close-out and catch-up (Drayden approved the sketch, t4110u, 2:31 PM MST)
 
   - Saves each carried chat stretch word for word, both sides (t4109u), to `ai-memory/chat_archive/stretches/<id>.jsonl`, read-only once written, with a meta file.

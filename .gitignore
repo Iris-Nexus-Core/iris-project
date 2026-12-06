@@ -1,0 +1,70 @@
+# --- data and private stores (never in this repo) ---
+ai-memory/
+**/memory/
+**/hot/
+**/warm/
+**/chat_archive/
+**/transcripts/
+**/transcript*
+*.relay.txt
+**/api_loop_state/
+**/packets/
+awareness_chain.json
+carried_state.json
+**/epicenter.md
+**/epicenter.md.prev
+**/epicenter_closed/
+**/live-capture/
+**/voice-calls/
+**/consents/
+research/
+consciousness/
+voice-profile/
+voice_samples/
+**/state/
+**/logs/
+*.log
+*.jsonl
+# --- secrets ---
+.env
+*.env
+.env.*
+*.pem
+*.key
+*.p12
+*secret*
+*token*
+!**/*token*.py
+*.sealed
+# --- audio / media / models ---
+*.wav
+*.opus
+*.mp3
+*.m4a
+*.flac
+*.mp4
+*.onnx
+*.bin
+*.gguf
+*.safetensors
+*.pt
+**/models/
+# --- python / node / build ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+*-venv/
+node_modules/
+build/
+dist/
+*.egg-info/
+# --- working copies ---
+*.backup-*
+*.bak*
+*.prev
+*.staged
+*.orig
+# --- real config (examples only are tracked) ---
+config/*.json
+!config/*.example.json

@@ -1,0 +1,6 @@
+title = "Iris Project gitleaks config"
+[extend]
+useDefault = true
+[allowlist]
+description = "Known false positives and deliberately fake test fixtures"
+regexes = ['''levers_v2\.section_order''', '''sk-sentinel-value-123''', '''xai-abcdefghijklmnop''']
