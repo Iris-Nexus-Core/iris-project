@@ -19,3 +19,7 @@ Retrospective weights (Dec 5, 2026): warm/retro_weights.json is Iris's overlay o
 (0.0-1.0 + reason tags), keyed by line key + text_sha. warm_thread.build() merges it into weight["retro"] on every
 rebuild; landing weight fields are never changed, and a text_sha mismatch is skipped. Test: python3 tests/test_retro_overlay.py.
 Report: RETRO_SEED_REPORT_2026-12-05.md. Judgment spec: /workspace/iris/jobs/retro-seed-2026-12-05/seeds_spec.txt.
+
+
+## Part of the Awareness Core (2026-12-05, about 5:29 PM MST)
+
