@@ -23,3 +23,34 @@ Report: RETRO_SEED_REPORT_2026-12-05.md. Judgment spec: /workspace/iris/jobs/ret
 
 ## Part of the Awareness Core (2026-12-05, about 5:29 PM MST)
 
+
+## Live intake + relay tap, phase one (2026-12-05, about 5:45-5:52 PM MST)
+
+Go-ahead: Drayden, app call b889e97c (~5:41 PM MST, as relayed). Design + build note:
+/workspace/iris/ai-memory/design/Thread_Catcher_Intake_Design_2026-12-05.md.
+
+- The warm thread is now LIVE and append-only. Every INTAKE_POLL_S (1 s) the demon tails its sources by byte cursor
+  (state/intake_cursor.json), holds new rows 1.5 s, sorts them by (time, seq), then WAL `intake` (fsync, size before)
+  -> one append + fsync -> WAL `done` -> cursor. Each line is weighted as it lands (core/importance.py score() exactly as
+  the rebuild does it, plus `landing_ext` markers for both sides) and carries `landed: live`, `fidelity`, and `late`
+  when it arrived after a later line. Crash: an `intake` with no `done` is truncated back and aborted at boot; the cursor
+  never moved, so the rows land again (keys make it idempotent).
+- Real source (passive, no action needed): /workspace/voice-monitor/live-capture/day-*.jsonl, written by the already
+  running voice_monitor.py from the local search index within about 3 s: the call agent's relayed lines, Iris's
+  written replies on the call, wrap-ups and end notices. No call id and no literal words in it.
+- Optional tap: `python3 tap.py add --call <id> --speaker drayden_via_call_agent|iris --text-file -` (Iris's own
+  per-turn call; ~30 ms; writes only state/tap_spool.jsonl). Adds the call id. If the same line also comes through the
+- Weighted map: per tick, only if a new Drayden-side line would bump a tracked entry or an end-of-call line landed,
+  the same bookkeep() runs once (one save + focus write per tick). Idempotency keys now also live in the map file
+  (entry.demon.counted_keys) so a bump and its key save together; cap 0.05 unchanged.
+- Chain cycle: the old rebuild runs ONLY as the reconciler (reconcile.py) into warm/reconcile/ (rebuild-latest.jsonl,
+  report-<cycle>.json, last_report.json). Rebuild-only rows are repaired by append (chat rows arrive this way by
+  design; a missed call row is flagged `repaired`). Field diffs are reported, never rewritten. Retro seeds are merged
+  at read time (view, `warm_thread.with_overlays`) because landed lines are never rewritten.
+- warm_thread.build() now only runs if the live file is missing.
+- Not built (by instruction): the call-files-on-disk fix, the exact-words feed, any supersede logic
+  (intake.SUPERSEDE_ENABLED = False; only the alias hook exists). The demon still never writes the chain or packet.
+- Tests: python3 tests/test_live_intake.py (28 checks, all in temp sandboxes via TH_HOME / TH_CAPTURE /
+  TH_TEST_MW_DIR; includes a real demon process with SIGKILL + restart) and tests/test_retro_overlay.py.
+- Backups: *.backup-2026-12-05-1744 beside each changed file; full pre-change copy (code, warm/, state/, map files) at
+  /workspace/iris/jobs/backup/thread-holder-pre-live-intake-2026-12-05_1744/.
