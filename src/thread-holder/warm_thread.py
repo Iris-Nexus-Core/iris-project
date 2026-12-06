@@ -55,6 +55,18 @@ def _iso_from_capture(t: str) -> str:
         return t
 
 
+def capture_row(d: dict, f: Path, i: int) -> dict | None:
+    """One live-capture item -> warm-thread row (unscored). Shared by the rebuild and the live intake."""
+    if d.get("type") != "item" or not str(d.get("text") or "").strip():
+        return None
+    role, scored_as = _role_call(d)
+    return {"key": f"call:{d.get('entry_id') or f.name + '#' + str(i)}", "time": _iso_from_capture(d.get("time") or ""),
+            "time_src": d.get("time"), "surface": "call", "role": role, "speaker_raw": d.get("speaker"),
+            "kind": d.get("kind"), "text": d["text"], "_scored_as": scored_as,
+            "source": {"file": str(f), "line": i + 1, "entry_id": d.get("entry_id"), "seq": d.get("seq"),
+                       "thread": d.get("thread"), "call_id": d.get("call_id")}}
+
+
 def call_rows(days: int = CAPTURE_DAYS) -> list[dict]:
     cut = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     out = []
@@ -66,14 +78,9 @@ def call_rows(days: int = CAPTURE_DAYS) -> list[dict]:
                 d = json.loads(line)
             except Exception:
                 continue
-            if d.get("type") != "item" or not str(d.get("text") or "").strip():
-                continue
-            role, scored_as = _role_call(d)
-            out.append({"key": f"call:{d.get('entry_id') or f.name + '#' + str(i)}", "time": _iso_from_capture(d.get("time") or ""),
-                        "time_src": d.get("time"), "surface": "call", "role": role, "speaker_raw": d.get("speaker"),
-                        "kind": d.get("kind"), "text": d["text"], "_scored_as": scored_as,
-                        "source": {"file": str(f), "line": i + 1, "entry_id": d.get("entry_id"), "seq": d.get("seq"),
-                                   "thread": d.get("thread"), "call_id": d.get("call_id")}})
+            r = capture_row(d, f, i)
+            if r:
+                out.append(r)
     return out
 
 
@@ -150,7 +157,12 @@ def segments(lines: list[dict]) -> list[dict]:
     return segs
 
 
-def build(packet: dict, state: dict) -> dict:
+def text_sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def rebuild_lines() -> tuple[list[dict], int]:
+    """Independent full rebuild from the sources (time order, scored in that order, retro merged). Writes nothing."""
     rows = call_rows() + chat_rows()
     seen, lines = set(), []
     for r in sorted(rows, key=_sort_key):
@@ -166,27 +178,82 @@ def build(packet: dict, state: dict) -> dict:
                        "rules": "core/importance.py score() at landing"}
         if r["role"] in ("drayden", "drayden_via_call_agent"):
             hist.append(r["text"])
-        r["text_sha"] = hashlib.sha256(r["text"].encode("utf-8")).hexdigest()[:16]
-    retro = apply_retro(lines, load_retro())
-    segs = segments(lines)
-    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines).encode("utf-8")
-    C.atomic_write(C.WARM, body)
+        r["text_sha"] = text_sha(r["text"])
+    apply_retro(lines, load_retro())
+    return lines, len(rows)
 
-    ends = [r for r in lines if r["kind"] == "end"]
-    last_call = next((r for r in reversed(lines) if r["surface"] == "call"), None)
-    last_chat = next((r for r in reversed(lines) if r["surface"] == "chat"), None)
+
+def read_live(path: Path | None = None) -> list[dict]:
+    """The live warm thread in append order. A torn last line (crash mid-append) is skipped."""
+    p = path or C.WARM
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            continue
+    return out
+
+
+def with_overlays(lines: list[dict]) -> tuple[list[dict], dict]:
+    """Read-time view: copies of the lines with the CURRENT retro overlay merged (the live file is append-only, so
+    seeds Iris adds later are merged here, never written back into landed lines)."""
+    cp = [json.loads(json.dumps(r)) for r in lines]
+    for r in cp:
+        r["weight"].pop("retro", None)
+    return cp, apply_retro(cp, load_retro())
+
+
+def effective_view(line: dict) -> dict:
+    """OPTIONAL read-time view only (open question 1, defaulted): landing 0-3 and retro 0.0-1.0 stay separate in
+    storage; this never gets written. effective = max(landing/3, retro). Provisional scale, Iris's, pending Drayden."""
+    w = line.get("weight") or {}
+    land = (w.get("weight") or 0) / 3.0
+    retro = (w.get("retro") or {}).get("score")
+    return {"landing_norm": round(land, 3), "retro": retro,
+            "effective": round(max(land, float(retro or 0)), 3), "note": "read-time view only; not stored"}
+
+
+def _epoch_safe(t) -> float:
+    try:
+        return datetime.fromisoformat(t or "").timestamp()
+    except Exception:
+        return 0.0
+
+
+def time_order(lines: list[dict]) -> list[dict]:
+    """Display/segment order: (time, n). Append order in the file is never rewritten."""
+    def k(r):
+        try:
+            return (datetime.fromisoformat(r.get("time") or "").timestamp(), r.get("n") or 0)
+        except Exception:
+            return (0, r.get("n") or 0)
+    return sorted(lines, key=k)
+
+
+def write_meta_view(lines: list[dict], packet: dict, source_rows: int | None = None, mode: str = "live") -> dict:
+    """Meta + view from the live thread (append order in the file; pointer and segments in time order)."""
+    body_sha = hashlib.sha256(C.WARM.read_bytes()).hexdigest() if C.WARM.exists() else None
+    ordered = time_order(lines)
+    view_lines, retro = with_overlays(ordered)
+    segs = segments(ordered)
+    ends = [r for r in ordered if r["kind"] == "end"]
+    last_call = next((r for r in reversed(ordered) if r["surface"] == "call"), None)
+    last_chat = next((r for r in reversed(ordered) if r["surface"] == "chat"), None)
     bm = C.read_json(C.CHAT_ARCHIVE / "bookmark.json", {}) or {}
     ep = C.EPICENTER.read_bytes() if C.EPICENTER.exists() else b""
     cc = packet.get("chat_carry") or {}
     pointer = {
         "chain_cycle": packet.get("cycle"), "chain_sha": packet.get("sha"), "chain_prev": packet.get("chain"),
         "chain_written_at": packet.get("written_at"), "chain_session": packet.get("session"),
-        "last_call_end": ({"n": ends[-1]["n"], "time": ends[-1]["time"], "entry_id": ends[-1]["source"]["entry_id"]}
+        "last_call_end": ({"n": ends[-1]["n"], "time": ends[-1]["time"], "entry_id": ends[-1]["source"].get("entry_id")}
                           if ends else None),
         "last_call_line": ({"n": last_call["n"], "time": last_call["time"], "kind": last_call["kind"],
-                            "entry_id": last_call["source"]["entry_id"]} if last_call else None),
+                            "entry_id": last_call["source"].get("entry_id")} if last_call else None),
         "last_call_open": bool(last_call and last_call["kind"] != "end"),
-        "last_chat_line": ({"n": last_chat["n"], "time": last_chat["time"], "address": last_chat["source"]["address"]}
+        "last_chat_line": ({"n": last_chat["n"], "time": last_chat["time"], "address": last_chat["source"].get("address")}
                            if last_chat else None),
         "chat_bookmark": bm.get("sources"),
         "resume_from_n": (ends[-1]["n"] + 1) if ends else 1,
@@ -197,12 +264,14 @@ def build(packet: dict, state: dict) -> dict:
         by_role[r["role"]] = by_role.get(r["role"], 0) + 1
     counts = {"lines": len(lines), "by_role": by_role,
               "by_surface": {s: sum(1 for r in lines if r["surface"] == s) for s in ("call", "chat")},
-              "source_rows": len(rows), "segments": len(segs),
+              "source_rows": source_rows, "segments": len(segs),
               "weighted_lines": sum(1 for r in lines if r["weight"]["level"]),
-              "retro": retro,
-              "bytes": len(body)}
-    meta = {"schema": 1, "built_at": C.now_s(), "built_by": "thread holder demon",
-            "warm_thread": str(C.WARM), "warm_thread_sha256": hashlib.sha256(body).hexdigest(),
+              "landed_live": sum(1 for r in lines if r.get("landed") == "live"),
+              "landed_reconcile": sum(1 for r in lines if r.get("landed") == "reconcile"),
+              "retro": retro, "bytes": C.WARM.stat().st_size if C.WARM.exists() else 0}
+    meta = {"schema": 2, "built_at": C.now_s(), "built_by": f"thread holder demon ({mode})",
+            "warm_thread": str(C.WARM), "warm_thread_sha256": body_sha,
+            "order": "file = append order (live intake); pointer/segments/view = (time, n)",
             "pointer": pointer, "counts": counts, "segments": segs,
             "packet_view": {"his_last": packet.get("his_last"), "my_last": packet.get("my_last"),
                             "final_exchange": cc.get("final_exchange"),
@@ -211,21 +280,36 @@ def build(packet: dict, state: dict) -> dict:
             "epicenter": {"path": str(C.EPICENTER), "sha256_16": hashlib.sha256(ep).hexdigest()[:16],
                           "bytes": len(ep), "text": ep.decode("utf-8", errors="replace")},
             "sources": {"call_capture": str(C.CAPTURE), "capture_days": CAPTURE_DAYS,
-                        "chat_archive": str(C.CHAT_ARCHIVE / "stretches"), "chain": str(C.CHAIN)}}
+                        "chat_archive": str(C.CHAT_ARCHIVE / "stretches"), "chain": str(C.CHAIN),
+                        "tap_spool": str(C.TAP_SPOOL)}}
     C.write_json(C.WARM_META, meta)
-    # the inside view: where things left off, then the last stretch in full, both sides
-    tail = lines[-60:]
-    v = [f"# Warm thread — held from the inside (built {meta['built_at']})",
+    tail = view_lines[-60:]
+    v = [f"# Warm thread — held from the inside (updated {meta['built_at']}, {mode})",
          f"Chain cycle {pointer['chain_cycle']} sha {pointer['chain_sha']} (prev {pointer['chain_prev']}), "
          f"written {pointer['chain_written_at']}, session {pointer['chain_session']}.",
          f"Last call end: {pointer['last_call_end']}. Last chat line: {pointer['last_chat_line']}.",
-         f"{counts['lines']} lines verbatim ({counts['by_surface']}), {counts['weighted_lines']} carried weight on landing. "
-         "Relay lines are the call agent's account of Drayden's words, not his literal words.", "",
-         "## Last 60 lines, verbatim"]
+         f"{counts['lines']} lines verbatim ({counts['by_surface']}), {counts['weighted_lines']} carried weight on landing, "
+         f"{counts['landed_live']} landed live. Relay lines are the call agent's account of Drayden's words, not his "
+         "literal words. Iris lines are her written replies on the call (the spoken text is not visible on the box).", "",
+         "## Last 60 lines, verbatim (time order)"]
     for r in tail:
         w = f" {{imp:{r['weight']['level']} {'+'.join(r['weight']['kinds'])}}}" if r["weight"]["level"] else ""
         if r["weight"].get("retro"):
             w += f" {{retro:{r['weight']['retro']['score']}}}"
+        mk = (r.get("landing_ext") or {}).get("markers")
+        if mk:
+            w += f" {{mark:{'+'.join(mk)}}}"
+        if r.get("late"):
+            w += " {late}"
         v.append(f"- [{r['n']}] {r['time']} {r['surface']} {r['role']}{w}: {r['text']}")
     C.atomic_write(C.WARM_VIEW, ("\n".join(v) + "\n").encode("utf-8"))
     return meta
+
+
+def build(packet: dict, state: dict) -> dict:
+    """Full rebuild INTO the live file. Since the live intake (Dec 5, 2026) this runs only when the live file is
+    missing (first boot / lost file). On every chain cycle the demon runs reconcile.run() instead (warm/reconcile/)."""
+    lines, nrows = rebuild_lines()
+    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines).encode("utf-8")
+    C.atomic_write(C.WARM, body)
+    return write_meta_view(lines, packet, nrows, mode="full rebuild")

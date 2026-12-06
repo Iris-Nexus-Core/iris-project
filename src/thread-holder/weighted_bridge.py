@@ -13,6 +13,7 @@ Backup of the module's data files is taken once, before the first write, under /
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import sys
 from datetime import datetime
@@ -28,7 +29,7 @@ KEYWORDS = {   # demon config: how a line "lands on" a tracked entry (lower-case
     "present_shape": ["present shape", "present-shape", "shape of the present", "working layer"],
 }
 BUMP_PER_WEIGHT, BUMP_CAP = 0.005, 0.05
-BACKUP_ROOT = C.IRIS / "jobs" / "backup"
+BACKUP_ROOT = Path(os.environ["TH_TEST_MW_DIR"]) / "backup" if os.environ.get("TH_TEST_MW_DIR") else C.IRIS / "jobs" / "backup"
 
 
 def _mw():
@@ -37,6 +38,11 @@ def _mw():
     sp = importlib.util.spec_from_file_location("iris_memory_weight_th", str(CONT / "memory_weight.py"))
     m = importlib.util.module_from_spec(sp)
     sp.loader.exec_module(m)
+    td = os.environ.get("TH_TEST_MW_DIR")          # tests only: point the module at a temp copy of the map
+    if td:
+        m.cc.WEIGHTS = Path(td) / "memory_weights.json"
+        m.cc.FOCUS = Path(td) / "memory_focus.md"
+        m.cc.ALLOW = set(m.cc.ALLOW) | {m.cc.WEIGHTS, m.cc.FOCUS}
     return m
 
 
@@ -56,7 +62,10 @@ def _capture_end_times(meta_lines_path: Path) -> list:
     out = []
     import json
     for line in meta_lines_path.read_text(encoding="utf-8").splitlines():
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+        except Exception:            # torn last line after a crash; the intake recovery truncates it
+            continue
         if r.get("kind") == "end":
             try:
                 out.append(datetime.fromisoformat(r["time"]))
@@ -72,9 +81,18 @@ def bookkeep(meta: dict, state: dict) -> dict:
     rows = cc.finals()
     newest_final = max((r["start"] for r in rows if r["start"]), default=None)
     ends = _capture_end_times(C.WARM)
-    lines = [json.loads(l) for l in C.WARM.read_text(encoding="utf-8").splitlines()]
-    counted = set(state.get("wb_counted") or [])
+    lines = []
+    for l in C.WARM.read_text(encoding="utf-8").splitlines():
+        try:
+            lines.append(json.loads(l))
+        except Exception:
+            continue
     data = MW.load()
+    # idempotency keys live in the map file itself (entry["demon"]["counted_keys"]), so a bump and its key are saved
+    # in the same atomic write; state["wb_counted"] is kept as a mirror. First counted wins; replays skip.
+    counted = set(state.get("wb_counted") or []) | {f"{e['id']}|{k}" for e in data["entries"]
+                                                     for k in (e.get("demon") or {}).get("counted_keys", [])}
+    aliases = (C.read_json(C.ALIASES, {}) or {}).get("aliases", {})
     now = cc.now()
     orig_calls_since = cc.calls_since
 
@@ -92,11 +110,14 @@ def bookkeep(meta: dict, state: dict) -> dict:
             if ln["role"] not in ("drayden", "drayden_via_call_agent") or not ln["weight"]["level"]:
                 continue
             k = f"{e['id']}|{ln['key']}"
-            if k in counted:
+            if k in counted or (ln["key"] in aliases and f"{e['id']}|{aliases[ln['key']]}" in counted):
                 continue
             low = ln["text"].lower()
             if any(w in low for w in kws):
                 counted.add(k)
+                dm.setdefault("counted_keys", [])
+                if ln["key"] not in dm["counted_keys"]:
+                    dm["counted_keys"].append(ln["key"])
                 add = min(BUMP_PER_WEIGHT * ln["weight"]["weight"], BUMP_CAP - dm["bump"])
                 dm["hits"] += 1
                 dm["hit_lines"] = (dm["hit_lines"] + [{"key": ln["key"], "time": ln["time"],
@@ -134,3 +155,31 @@ def bookkeep(meta: dict, state: dict) -> dict:
                       "D": e["demon"]["assess"]["D"], "calls": e["demon"]["assess"]["calls"],
                       "days": e["demon"]["assess"]["days"], "steps": e["demon"]["assess"]["steps"]} for e in data["entries"]}
     return {"summary": summ, "changes": changes, "backup": backup, "focus_bytes": n, "at": C.now_s()}
+
+
+def candidate_hits(new_lines: list[dict], state: dict) -> list[str]:
+    """Cheap per-line check on just the newly landed lines: which would bump a tracked entry (Drayden-side, landing
+    level set, keyword match, key not yet counted)."""
+    counted = set(state.get("wb_counted") or [])
+    out = []
+    for ln in new_lines:
+        if ln.get("role") not in ("drayden", "drayden_via_call_agent") or not (ln.get("weight") or {}).get("level"):
+            continue
+        low = ln["text"].lower()
+        for eid, kws in KEYWORDS.items():
+            if f"{eid}|{ln['key']}" not in counted and any(w in low for w in kws):
+                out.append(f"{eid}|{ln['key']}")
+    return out
+
+
+def bookkeep_lines(new_lines: list[dict], state: dict) -> dict | None:
+    """Live path: runs only when this tick's new lines would bump an entry, or an end-of-call line landed (distance).
+    One map save + focus write per tick, never per line. The same bookkeep() logic (keys, cap 0.05) does the write, so
+    the live path and the reconcile pass cannot disagree."""
+    hits = candidate_hits(new_lines, state)
+    ended = any(ln.get("kind") == "end" for ln in new_lines)
+    if not hits and not ended:
+        return None
+    res = bookkeep(None, state)
+    res["trigger"] = {"hits": hits, "call_end": ended}
+    return res

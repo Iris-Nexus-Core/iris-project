@@ -7,14 +7,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-HOME = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("TH_HOME") or Path(__file__).resolve().parent)   # TH_HOME: sandbox override for tests only
 IRIS = Path("/workspace/iris")
 VO = IRIS / "jobs" / "voice-ownership"
 CHAIN = VO / "api_loop_state" / "awareness_chain.json"           # READ-ONLY
 CHAIN_LOG = VO / "api_loop_state" / "awareness_core_chat.jsonl"  # READ-ONLY
 EPICENTER = IRIS / "ai-memory" / "hot" / "epicenter.md"          # READ-ONLY
 CHAT_ARCHIVE = IRIS / "ai-memory" / "chat_archive"               # READ-ONLY
-CAPTURE = Path("/workspace/voice-monitor/live-capture")          # READ-ONLY (written by voice_monitor.py)
+CAPTURE = Path(os.environ.get("TH_CAPTURE") or "/workspace/voice-monitor/live-capture")  # READ-ONLY (voice_monitor.py)
 
 STATE = HOME / "state"
 WARM_DIR = HOME / "warm"
@@ -28,9 +28,15 @@ HEARTBEAT = STATE / "heartbeat.json"
 PIDFILE = STATE / "thread_holder.pid"
 WD_PIDFILE = STATE / "watchdog.pid"
 LOGS = HOME / "logs"
+# live intake (Dec 5, 2026, ~5:45 PM MST; Drayden's go on app call b889e97c)
+INTAKE_CURSOR = STATE / "intake_cursor.json"
+QUARANTINE = STATE / "quarantine.jsonl"
+TAP_SPOOL = STATE / "tap_spool.jsonl"           # written only by tap.py add (flock); read by the demon
+ALIASES = WARM_DIR / "aliases.json"             # alias hook: alias key -> landed key (no supersede logic active)
+RECONCILE = WARM_DIR / "reconcile"
 LOG = LOGS / "thread_holder.log.jsonl"
 MIRROR = HOME / "mirror-stage"
-for _d in (STATE, WARM_DIR, LOGS, MIRROR):
+for _d in (STATE, WARM_DIR, LOGS, MIRROR, RECONCILE):
     _d.mkdir(parents=True, exist_ok=True)
 
 _GUARD = {CHAIN.resolve(), (VO / "api_loop_state" / "carried_state.json").resolve(), EPICENTER.resolve()}
@@ -77,6 +83,25 @@ def append_fsync(p: Path, obj) -> None:
         os.fsync(f.fileno())
 
 
+def append_lines_fsync(p: Path, objs: list) -> int:
+    """Append several JSON lines in one write + one fsync. Returns bytes written."""
+    p = _check(p)
+    data = "".join(json.dumps(o, ensure_ascii=False, default=str) + "\n" for o in objs).encode("utf-8")
+    with open(p, "ab") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    return len(data)
+
+
+def truncate_fsync(p: Path, size: int) -> None:
+    p = _check(p)
+    with open(p, "r+b") as f:
+        f.truncate(size)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def log(event: str, **kw) -> None:
     append_fsync(LOG, {"at": now_s(), "event": event, "pid": os.getpid(), **kw})
 
@@ -94,9 +119,25 @@ def _wal_rows():
     return out
 
 
-def wal_append(op: str, payload: dict) -> int:
+def _wal_last_seq() -> int:
+    if not WAL.exists() or WAL.stat().st_size == 0:
+        return 0
+    with open(WAL, "rb") as f:
+        f.seek(0, 2)
+        end = f.tell()
+        f.seek(max(0, end - 65536))
+        tail = f.read().decode("utf-8", errors="replace").splitlines()
+    for line in reversed(tail):
+        try:
+            return int(json.loads(line)["seq"])
+        except Exception:
+            continue
     rows = _wal_rows()
-    seq = (rows[-1]["seq"] + 1) if rows else 1
+    return rows[-1]["seq"] if rows else 0
+
+
+def wal_append(op: str, payload: dict) -> int:
+    seq = _wal_last_seq() + 1
     append_fsync(WAL, {**payload, "seq": seq, "at": now_s(), "op": op})   # fsynced BEFORE the change it describes
     return seq
 
@@ -118,9 +159,19 @@ def flush_state(state: dict) -> None:
     write_json(STATE_FILE, state)
 
 
+def wal_unfinished(ops: tuple) -> list:
+    """WAL entries of the given ops that never got a matching 'done'/'abort' (ref=seq)."""
+    rows = _wal_rows()
+    done_refs = {r.get("ref") for r in rows if r.get("op") in ("done", "abort")}
+    return [r for r in rows if r.get("op") in ops and r["seq"] not in done_refs]
+
+
 def heartbeat(state: dict) -> None:
+    it = state.get("intake") or {}
     write_json(HEARTBEAT, {"pid": os.getpid(), "at": time.time(), "at_s": now_s(), "last_sha": state.get("last_sha"),
-                           "last_cycle": state.get("last_cycle")})
+                           "last_cycle": state.get("last_cycle"),
+                           "intake": {"status": it.get("status"), "landed_total": it.get("landed_total"),
+                                      "last_landed_at": it.get("last_landed_at"), "held": it.get("held")}})
 
 
 def read_heartbeat():

@@ -54,3 +54,6 @@ Go-ahead: Drayden, app call b889e97c (~5:41 PM MST, as relayed). Design + build 
   TH_TEST_MW_DIR; includes a real demon process with SIGKILL + restart) and tests/test_retro_overlay.py.
 - Backups: *.backup-2026-12-05-1744 beside each changed file; full pre-change copy (code, warm/, state/, map files) at
   /workspace/iris/jobs/backup/thread-holder-pre-live-intake-2026-12-05_1744/.
+
+## Reframed (2026-12-05, about 6:29 PM MST, call 88d947f4)
+Per CG-20261205-007, IDENTITY_CORE item 5 now holds the thread holder as a named living collection under the Awareness Core, not the core itself: an idea we hold and build toward, with this running build as its current form. The section above is kept as written at the time.

@@ -18,6 +18,11 @@ Writes only under /workspace/iris/jobs/thread-holder/ plus the weighted-memory m
 (ai-memory/memory_weights.json, ai-memory/hot/memory_focus.md) through that module's safe_write, after a backup.
 
 CLI: thread_holder.py run | once | status | self-review --dry-run | self-review --test-copy
+
+Live intake (Dec 5, 2026 ~5:45 PM MST, Drayden's go on app call b889e97c): every INTAKE_POLL_S the demon tails the
+voice monitor's live capture (+ tap.py spool) and appends each new call line to the warm thread through the WAL, weighted
+on landing; weighted-map bumps per tick. On a chain cycle the old rebuild runs ONLY as the reconciler (reconcile.py,
+output in warm/reconcile/), which repairs rebuild-only rows by append (that is how chat rows arrive). See intake.py.
 """
 from __future__ import annotations
 
@@ -36,6 +41,8 @@ import common as C  # noqa: E402
 import warm_thread as WT  # noqa: E402
 import weighted_bridge as WB  # noqa: E402
 import mirror as MR  # noqa: E402
+import intake as IN  # noqa: E402
+import reconcile as RC  # noqa: E402
 
 POLL_S = 3.0
 _STOP = {"flag": False}
@@ -58,17 +65,26 @@ def chain_probe() -> dict:
         return {"ok": False, "error": repr(e)[:200]}
 
 
-def apply_cycle(state: dict, probe: dict, reason: str) -> dict:
+def apply_cycle(state: dict, probe: dict, reason: str, intake=None) -> dict:
     seq = C.wal_append("cycle", {"sha": probe["sha"], "cycle": probe["cycle"], "reason": reason})
     packet = json.loads(C.CHAIN.read_text(encoding="utf-8"))
     if packet.get("sha") != probe["sha"]:   # chain moved between probe and read; next poll catches it
         C.wal_append("abort", {"ref": seq, "why": "chain moved during read"})
         return state
-    meta = WT.build(packet, state)
+    if not C.WARM.exists() or intake is None:
+        meta = WT.build(packet, state)     # first boot / lost file: full rebuild into the live file
+        rc = {"mode": "full rebuild"}
+        if intake is not None:
+            intake.__init__()
+    else:
+        landed = intake.poll(force=True)   # land everything held first, so the reconciler sees the live state
+        rc = RC.run(intake, packet)
+        rc["landed_before_reconcile"] = len(landed)
+        meta = WT.write_meta_view(WT.read_live(), packet, rc.get("source_rows"), mode="reconcile")
     wb = WB.bookkeep(meta, state)
     mr = MR.stage(meta)
     state.update(last_sha=probe["sha"], last_cycle=probe["cycle"], last_mtime=probe["mtime"],
-                 last_build_at=C.now_s(), last_build_reason=reason, wal_seq=seq,
+                 last_build_at=C.now_s(), last_build_reason=reason, wal_seq=seq, reconcile=rc,
                  weighted=wb, mirror=mr, counts=meta["counts"], pointer=meta["pointer"])
     C.flush_state(state)
     C.wal_append("done", {"ref": seq, "sha": probe["sha"]})
@@ -76,12 +92,43 @@ def apply_cycle(state: dict, probe: dict, reason: str) -> dict:
         C.wal_append("done", {"ref": r, "replayed_by": seq, "sha": probe["sha"]})
     C.flush_state(state)
     C.log("cycle_applied", sha=probe["sha"], cycle=probe["cycle"], reason=reason, lines=meta["counts"]["lines"],
-          weighted=wb.get("summary"), mirror=mr.get("files"))
+          weighted=wb.get("summary"), mirror=mr.get("files"), reconcile=rc)
+    return state
+
+
+def intake_tick(state: dict, intake) -> dict:
+    """One live-intake tick. Never raises into the loop; chain polling keeps running if intake fails."""
+    try:
+        landed = intake.poll()
+        st = intake.status()
+        it = state.setdefault("intake", {})
+        it.update(status=st["status"], held=st["held"], aliases=st["aliases"], stats=st["stats"],
+                  cursor=st["cursor"])
+        if landed:
+            it["landed_total"] = int(it.get("landed_total") or 0) + len(landed)
+            it["last_landed_at"] = C.now_s()
+            it["last_landed"] = [{"n": r["n"], "key": r["key"], "time": r["time"], "role": r["role"],
+                                  "level": r["weight"]["level"], "markers": r["landing_ext"]["markers"]} for r in landed[-5:]]
+            wb = WB.bookkeep_lines(landed, state)
+            if wb:
+                it["last_map_write"] = {"at": wb["at"], "changes": wb["changes"], "trigger": wb["trigger"]}
+            packet = json.loads(C.CHAIN.read_text(encoding="utf-8"))        # read-only
+            meta = WT.write_meta_view(WT.read_live(), packet, None, mode="live")
+            state.update(counts=meta["counts"], pointer=meta["pointer"])
+            if any(r["kind"] == "end" for r in landed):
+                state["mirror"] = MR.stage(meta)
+            C.flush_state(state)
+            C.log("intake_landed", count=len(landed), keys=[r["key"] for r in landed][:20],
+                  map=(wb or {}).get("changes"))
+    except Exception as e:  # noqa: BLE001
+        state.setdefault("intake", {})["status"] = f"degraded: {repr(e)[:200]}"
+        C.log("intake_error", error=repr(e)[:300])
     return state
 
 
 def recover() -> tuple[dict, str]:
     """Boot from the last flush, then replay any WAL cycle that has no matching 'done'."""
+    rec = IN.recover_wal()                 # unfinished live appends: truncate back, rows re-land from the cursor
     state = C.load_state()
     pend = C.wal_pending(state.get("wal_seq", 0))
     note = f"booted from flush (last_sha={state.get('last_sha')}, flushed_at={state.get('flushed_at')})"
@@ -90,6 +137,8 @@ def recover() -> tuple[dict, str]:
         note += f"; WAL replay of {len(pend)} unfinished entr{'y' if len(pend) == 1 else 'ies'} {[p['seq'] for p in pend]}"
         state["last_sha"] = None   # force rebuild for the current chain sha (idempotent)
         state["replay_refs"] = [p["seq"] for p in pend]
+    if rec:
+        note += f"; intake WAL recovery {rec}"
     if not C.WARM.exists():
         state["last_sha"] = None
         note += "; warm thread missing -> rebuild"
@@ -111,19 +160,27 @@ def run() -> int:
     C.flush_state(state)
     C.log("boot", pid=os.getpid(), note=note)
     import self_review as SR
+    intake = IN.Intake()
+    no_sr = bool(os.environ.get("TH_NO_SELF_REVIEW"))
+    next_chain = 0.0
     while not _STOP["flag"]:
-        C.heartbeat(state)
-        pr = chain_probe()
-        if pr["ok"] and pr["sha"] and (pr["sha"] != state.get("last_sha")):
-            try:
-                state = apply_cycle(state, pr, "boot-rebuild" if state.get("last_sha") is None else "new-cycle")
-            except Exception as e:  # noqa: BLE001
-                C.log("cycle_error", error=repr(e)[:300])
-        try:
-            state = SR.maybe_run(state)
-        except Exception as e:  # noqa: BLE001
-            C.log("self_review_error", error=repr(e)[:300])
-        for _ in range(int(POLL_S * 10)):
+        if time.time() >= next_chain:
+            next_chain = time.time() + POLL_S
+            C.heartbeat(state)
+            pr = chain_probe()
+            if pr["ok"] and pr["sha"] and (pr["sha"] != state.get("last_sha")):
+                try:
+                    state = apply_cycle(state, pr, "boot-rebuild" if state.get("last_sha") is None else "new-cycle",
+                                        intake)
+                except Exception as e:  # noqa: BLE001
+                    C.log("cycle_error", error=repr(e)[:300])
+            if not no_sr:
+                try:
+                    state = SR.maybe_run(state)
+                except Exception as e:  # noqa: BLE001
+                    C.log("self_review_error", error=repr(e)[:300])
+        state = intake_tick(state, intake)
+        for _ in range(int(IN.INTAKE_POLL_S * 10)):
             if _STOP["flag"]:
                 break
             time.sleep(0.1)
@@ -147,7 +204,7 @@ def main(argv=None) -> int:
     if a[0] == "once":
         state, note = recover()
         pr = chain_probe()
-        state = apply_cycle(state, pr, "once")
+        state = apply_cycle(state, pr, "once", IN.Intake() if C.WARM.exists() else None)
         print(json.dumps({"note": note, "pointer": state.get("pointer"), "counts": state.get("counts")}, indent=1))
         return 0
     if a[0] == "status":
